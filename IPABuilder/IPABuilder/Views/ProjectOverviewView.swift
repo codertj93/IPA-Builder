@@ -1,0 +1,944 @@
+import SwiftUI
+import AppKit
+
+struct ProjectOverviewView: View {
+    @Bindable var store: AppStore
+    let project: IOSProjectRecord
+
+    @State private var showVersionEditor = false
+    @State private var editVersion = ""
+    @State private var editBuild = ""
+    @State private var showAllQuerySchemes = false
+    @State private var inspectingProfile: ProvisioningProfileInfo?
+
+    private var readiness: BuildReadinessReport {
+        store.readinessReport(for: project)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if let scan = project.lastScan {
+                    heroHeaderCard(scan: scan)
+
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 18, alignment: .top),
+                            GridItem(.flexible(), spacing: 18, alignment: .top)
+                        ],
+                        spacing: 18
+                    ) {
+                        readinessAndSigningCard(scan: scan)
+                        projectStructureAndEcosystemCard(scan: scan)
+                    }
+
+                    if scan.entitlements.hasAnyDiscoverableConfig || scan.infoPlist.hasAnyDiscoverableConfig {
+                        dynamicCapabilitiesAndPlistCard(scan: scan)
+                    }
+
+                    if scan.gitInfo.isGitRepo {
+                        gitHistoryCard(scan: scan)
+                    }
+                } else {
+                    SurfaceCard(padding: 44) {
+                        VStack(spacing: 14) {
+                            ProgressView().controlSize(.large)
+                            Text("正在深度扫描 iOS 工程与 Git 上下文...")
+                                .font(AppFont.sectionTitle)
+                            Text(project.rootPath)
+                                .font(AppFont.mono)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .padding(22)
+        }
+        .sheet(isPresented: $showVersionEditor) {
+            versionEditorSheet
+        }
+        .sheet(item: $inspectingProfile) { profile in
+            profileDetailSheet(profile)
+        }
+    }
+
+    // MARK: - Hero Header Card
+
+    private func heroHeaderCard(scan: ProjectScanResult) -> some View {
+        let readinessTint: Color = {
+            switch readiness.status {
+            case .ready: return .green
+            case .readyWithWarnings: return .orange
+            case .blocked: return .red
+            }
+        }()
+
+        return SurfaceCard(padding: 20) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top, spacing: 18) {
+                    ProjectAppIconView(
+                        iconPath: scan.appIconPath,
+                        fallbackTitle: scan.effectiveDisplayName,
+                        size: 68
+                    )
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text(scan.effectiveDisplayName)
+                            .font(AppFont.heroTitle)
+                            .lineLimit(1)
+
+                        FlowLayout(spacing: 7) {
+                            StatusPill(text: scan.dependencyStatus.techStack.title, icon: scan.dependencyStatus.techStack.iconName, tint: .indigo)
+                            if !scan.marketingVersion.isEmpty {
+                                StatusPill(text: "v\(scan.marketingVersion) (\(scan.buildNumber))", icon: "tag.fill", tint: .accentColor)
+                            }
+                            StatusPill(
+                                text: readiness.status.title,
+                                icon: readiness.canBuild ? "checkmark.shield.fill" : "exclamationmark.shield.fill",
+                                tint: readinessTint
+                            )
+                            if !scan.deploymentTarget.isEmpty {
+                                StatusPill(text: "iOS \(scan.deploymentTarget)+", icon: "iphone", tint: .teal)
+                            }
+                            if !scan.swiftVersion.isEmpty {
+                                StatusPill(text: "Swift \(scan.swiftVersion)", icon: "swift", tint: .orange)
+                            }
+                        }
+
+                        HStack(spacing: 10) {
+                            if !scan.bundleIdentifier.isEmpty {
+                                Button {
+                                    ClipboardHelper.copy(scan.bundleIdentifier)
+                                    store.showToast("已复制 Bundle ID：\(scan.bundleIdentifier)")
+                                } label: {
+                                    Label(scan.bundleIdentifier, systemImage: "doc.on.doc")
+                                        .font(AppFont.mono)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("点击复制 Bundle ID")
+                            }
+
+                            if !scan.buildContainerDescription.isEmpty {
+                                if !scan.bundleIdentifier.isEmpty { Text("·").foregroundStyle(.tertiary) }
+                                Text(scan.buildContainerDescription)
+                                    .font(AppFont.secondary)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 12)
+
+                    Button {
+                        store.navigate(to: .build)
+                    } label: {
+                        Label("前往打包", systemImage: "shippingbox.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                }
+
+                Divider()
+
+                // 开发者高频快捷操作栏（路径 + Xcode / 终端 / Finder / 版本修改）
+                HStack(spacing: 10) {
+                    Text(scan.projectRootPath)
+                        .font(AppFont.monoSmall)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer()
+
+                    Button {
+                        store.openInXcode(project: project)
+                    } label: {
+                        Label("Xcode", systemImage: "hammer")
+                            .font(AppFont.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        store.openInTerminal(path: scan.projectRootPath)
+                    } label: {
+                        Label("终端", systemImage: "terminal")
+                            .font(AppFont.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: scan.projectRootPath)
+                    } label: {
+                        Label("Finder", systemImage: "folder")
+                            .font(AppFont.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    if scan.xcodeprojPath != nil {
+                        Button {
+                            editVersion = scan.marketingVersion
+                            editBuild = scan.buildNumber
+                            showVersionEditor = true
+                        } label: {
+                            Label("修改版本", systemImage: "pencil")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Card 1: 动态就绪度诊断与签名详情
+
+    private func readinessAndSigningCard(scan: ProjectScanResult) -> some View {
+        let validProfiles = scan.matchedProfiles.filter { !$0.isExpired }
+
+        return SurfaceCard {
+            VStack(alignment: .leading, spacing: 13) {
+                SectionHeaderRow(
+                    title: "打包就绪度与签名状态",
+                    subtitle: "按当前工程实际配置动态体检，点击描述文件可查看详情",
+                    icon: "checkmark.seal.fill"
+                ) {
+                    StatusPill(text: project.signingMode.shortTitle, tint: .accentColor)
+                }
+
+                Divider()
+
+                VStack(spacing: 8) {
+                    ForEach(readiness.items) { item in
+                        HStack(alignment: .top, spacing: 9) {
+                            Image(systemName: iconForSeverity(item.severity))
+                                .font(.system(size: 14))
+                                .foregroundStyle(colorForSeverity(item.severity))
+                                .padding(.top, 1.5)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.title)
+                                    .font(AppFont.bodySemibold)
+                                Text(item.detail)
+                                    .font(AppFont.secondary)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            if let action = item.quickAction {
+                                Button(labelForQuickAction(action)) {
+                                    store.performQuickAction(action, for: project.id)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(store.repairingProjectIDs.contains(project.id))
+                            }
+                        }
+                        .padding(10)
+                        .background(colorForSeverity(item.severity).opacity(item.severity == .passed ? 0.045 : 0.085), in: RoundedRectangle(cornerRadius: 9))
+                    }
+                }
+
+                if let team = scan.matchedXcodeTeam {
+                    HStack(spacing: 8) {
+                        Image(systemName: "person.badge.shield.checkmark.fill")
+                            .foregroundStyle(team.isPaidDeveloperAccount ? .green : .orange)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Xcode 已登录开发者团队：\(team.teamName)")
+                                .font(AppFont.bodyMedium)
+                                .lineLimit(1)
+                            Text("\(team.teamType) · \(team.isPaidDeveloperAccount ? "支持自动托管云端签名 (Dev / Ad-Hoc / TestFlight)" : "个人免费调试账号（仅支持 Development）")")
+                                .font(AppFont.captionRegular)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background((team.isPaidDeveloperAccount ? Color.green : Color.orange).opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+                }
+
+                if !scan.developmentTeam.isEmpty || !scan.signingIdentities.isEmpty || !scan.matchedProfiles.isEmpty {
+                    Divider()
+                    HStack(spacing: 18) {
+                        if !scan.developmentTeam.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Team ID").font(AppFont.captionRegular).foregroundStyle(.secondary)
+                                Text(scan.developmentTeam).font(AppFont.mono)
+                            }
+                        }
+                        if !scan.codeSignStyle.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("签名模式").font(AppFont.captionRegular).foregroundStyle(.secondary)
+                                Text(scan.codeSignStyle).font(AppFont.bodySemibold)
+                            }
+                        }
+                        if !scan.signingIdentities.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("本机证书").font(AppFont.captionRegular).foregroundStyle(.secondary)
+                                Text("\(scan.signingIdentities.count) 个有效").font(AppFont.bodySemibold)
+                            }
+                        }
+                        if !validProfiles.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("匹配描述文件").font(AppFont.captionRegular).foregroundStyle(.secondary)
+                                Text("\(validProfiles.count) 个有效").font(AppFont.bodySemibold)
+                            }
+                        }
+                        Spacer()
+                    }
+                }
+
+                if !scan.matchedProfiles.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(scan.matchedProfiles.prefix(4)) { prof in
+                            Button {
+                                inspectingProfile = prof
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(prof.isExpired ? Color.red : Color.green)
+                                        .frame(width: 7, height: 7)
+                                    Text(prof.name)
+                                        .font(AppFont.bodyMedium)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(prof.profileType.rawValue)
+                                        .font(AppFont.caption)
+                                        .foregroundStyle(Color.accentColor)
+                                    if let days = prof.daysUntilExpiration {
+                                        Text(prof.isExpired ? "已过期" : "剩 \(days) 天")
+                                            .font(AppFont.captionRegular)
+                                            .foregroundStyle(prof.isExpired ? .red : (days <= 14 ? .orange : .secondary))
+                                    }
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .hoverHighlight(cornerRadius: 8)
+                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+    }
+
+    // MARK: - Card 2: 工程编译结构与已集成生态
+
+    private func projectStructureAndEcosystemCard(scan: ProjectScanResult) -> some View {
+        let dep = scan.dependencyStatus
+
+        return SurfaceCard {
+            VStack(alignment: .leading, spacing: 13) {
+                SectionHeaderRow(
+                    title: "工程结构与已集成生态",
+                    subtitle: "按工程实际扫描结果动态展示，无多余占位",
+                    icon: "square.stack.3d.up.fill"
+                )
+
+                Divider()
+
+                if !scan.primarySchemes.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("主工程 Schemes")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        FlowChipWrap(items: scan.primarySchemes) { s in
+                            StatusPill(text: s, icon: "hammer", tint: .teal)
+                        }
+                    }
+                }
+
+                if !scan.configurations.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Build Configurations")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        FlowChipWrap(items: scan.configurations) { cfg in
+                            StatusPill(text: cfg, icon: "gearshape", tint: cfg.lowercased().contains("release") ? .indigo : .blue)
+                        }
+                    }
+                }
+
+                if scan.targets.count > 1 {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Targets / Extensions (\(scan.targets.count))")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        FlowChipWrap(items: scan.targets) { t in
+                            StatusPill(text: t, icon: "target", tint: .purple)
+                        }
+                    }
+                }
+
+                if scan.iosProjectDirectory != scan.projectRootPath {
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Text("iOS 子目录：\(scan.iosProjectDirectory)")
+                            .font(AppFont.monoSmall)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                if dep.hasAnyEcosystemIntegration || !scan.discoveredP8Paths.isEmpty {
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 9) {
+                        Text("已识别依赖与集成组件")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+
+                        FlowLayout(spacing: 7) {
+                            if dep.techStack == .flutter {
+                                StatusPill(
+                                    text: dep.flutterVersionHint.map { "Flutter (\($0))" } ?? "Flutter",
+                                    icon: "wind",
+                                    tint: .cyan
+                                )
+                            }
+                            if dep.techStack == .reactNative {
+                                StatusPill(
+                                    text: dep.reactNativeVersion.map { "React Native \($0)" } ?? "React Native",
+                                    icon: "atom",
+                                    tint: .blue
+                                )
+                            }
+                            if dep.usesCocoaPods {
+                                StatusPill(
+                                    text: "CocoaPods · \(dep.podCount) Pods",
+                                    icon: "cube.fill",
+                                    tint: dep.cocoaPodsHealth == .healthy ? .green : .orange
+                                )
+                            }
+                            if dep.usesSPM {
+                                StatusPill(
+                                    text: dep.spmPackageNames.isEmpty ? "SwiftPM" : "SwiftPM · \(dep.spmPackageNames.count)",
+                                    icon: "swift",
+                                    tint: .orange
+                                )
+                            }
+                            if dep.usesCarthage {
+                                StatusPill(text: "Carthage", icon: "shippingbox", tint: .brown)
+                            }
+                            if dep.usesFastlane {
+                                StatusPill(
+                                    text: dep.fastlaneLanes.isEmpty ? "Fastlane" : "Fastlane · \(dep.fastlaneLanes.count) Lanes",
+                                    icon: "bolt.fill",
+                                    tint: .purple
+                                )
+                            }
+                            if !scan.discoveredP8Paths.isEmpty {
+                                StatusPill(
+                                    text: "ASC API Key (.p8 ×\(scan.discoveredP8Paths.count))",
+                                    icon: "key.fill",
+                                    tint: .indigo
+                                )
+                            }
+                        }
+
+                        if !dep.localFrameworks.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("本地嵌入 Frameworks / SDKs (\(dep.localFrameworks.count))")
+                                    .font(AppFont.caption)
+                                    .foregroundStyle(.secondary)
+                                FlowChipWrap(items: Array(dep.localFrameworks.prefix(12))) { fw in
+                                    StatusPill(text: fw, tint: .secondary)
+                                }
+                            }
+                        }
+
+                        if !dep.spmPackageNames.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Swift Packages (\(dep.spmPackageNames.count))")
+                                    .font(AppFont.caption)
+                                    .foregroundStyle(.secondary)
+                                FlowChipWrap(items: Array(dep.spmPackageNames.prefix(10))) { pkg in
+                                    StatusPill(text: pkg, tint: .blue)
+                                }
+                            }
+                        }
+
+                        if !dep.fastlaneLanes.isEmpty {
+                            HStack(spacing: 6) {
+                                Text("Fastlane Lanes:")
+                                    .font(AppFont.captionRegular)
+                                    .foregroundStyle(.secondary)
+                                Text(dep.fastlaneLanes.joined(separator: ", "))
+                                    .font(AppFont.monoSmall)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+    }
+
+    // MARK: - Card 3: 动态应用能力与 Info.plist 配置
+
+    private func dynamicCapabilitiesAndPlistCard(scan: ProjectScanResult) -> some View {
+        let info = scan.infoPlist
+        let ent = scan.entitlements
+
+        return SurfaceCard {
+            VStack(alignment: .leading, spacing: 14) {
+                SectionHeaderRow(
+                    title: "已配置系统能力与 Info.plist 明细",
+                    subtitle: "动态呈现该工程实际声明的权限、能力、路由与运行策略",
+                    icon: "lock.shield.fill"
+                )
+
+                Divider()
+
+                let policyBadges = buildPolicyBadges(info: info)
+                if !policyBadges.isEmpty {
+                    FlowLayout(spacing: 7) {
+                        ForEach(policyBadges, id: \.text) { badge in
+                            StatusPill(text: badge.text, icon: badge.icon, tint: badge.tint)
+                        }
+                    }
+                }
+
+                if ent.hasAnyDiscoverableConfig {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("Entitlements 系统能力")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        FlowChipWrap(items: ent.capabilities) { cap in
+                            StatusPill(text: cap, icon: "checkmark.seal", tint: .green)
+                        }
+                        if !ent.associatedDomains.isEmpty {
+                            FlowChipWrap(items: ent.associatedDomains) { domain in
+                                StatusPill(text: domain, icon: "link", tint: .indigo)
+                            }
+                        }
+                        if !ent.appGroups.isEmpty {
+                            FlowChipWrap(items: ent.appGroups) { group in
+                                StatusPill(text: group, icon: "square.grid.2x2", tint: .teal)
+                            }
+                        }
+                    }
+                }
+
+                if !info.privacyPermissions.isEmpty {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("隐私权限声明 (\(info.privacyPermissions.count))")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        FlowChipWrap(items: info.privacyPermissions) { perm in
+                            StatusPill(text: perm, icon: "hand.raised.fill", tint: .blue)
+                        }
+                    }
+                }
+
+                if !info.backgroundModes.isEmpty {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("后台运行模式 (\(info.backgroundModes.count))")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        FlowChipWrap(items: info.backgroundModes) { mode in
+                            StatusPill(text: mode, icon: "waveform.path.ecg", tint: .purple)
+                        }
+                    }
+                }
+
+                if !info.urlSchemes.isEmpty {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("注册 URL Schemes (\(info.urlSchemes.count))")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        FlowChipWrap(items: info.urlSchemes) { scheme in
+                            StatusPill(text: "\(scheme)://", tint: .indigo)
+                        }
+                    }
+                }
+
+                if !info.applicationQueriesSchemes.isEmpty {
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack {
+                            Text("白名单跳转 Schemes (\(info.applicationQueriesSchemes.count))")
+                                .font(AppFont.caption)
+                                .foregroundStyle(.secondary)
+                            if info.applicationQueriesSchemes.count > 12 {
+                                Button(showAllQuerySchemes ? "收起" : "展开全部") {
+                                    showAllQuerySchemes.toggle()
+                                }
+                                .buttonStyle(.link)
+                                .font(AppFont.caption)
+                            }
+                        }
+                        let shown = showAllQuerySchemes ? info.applicationQueriesSchemes : Array(info.applicationQueriesSchemes.prefix(12))
+                        FlowChipWrap(items: shown) { qs in
+                            StatusPill(text: qs, tint: .secondary)
+                        }
+                    }
+                }
+
+                if !info.supportedOrientations.isEmpty || !info.requiredDeviceCapabilities.isEmpty {
+                    HStack(alignment: .top, spacing: 24) {
+                        if !info.supportedOrientations.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("支持屏幕方向")
+                                    .font(AppFont.caption)
+                                    .foregroundStyle(.secondary)
+                                FlowChipWrap(items: info.supportedOrientations) { ori in
+                                    StatusPill(text: ori, icon: "rotate.right", tint: .teal)
+                                }
+                            }
+                        }
+                        if !info.requiredDeviceCapabilities.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("设备能力要求")
+                                    .font(AppFont.caption)
+                                    .foregroundStyle(.secondary)
+                                FlowChipWrap(items: info.requiredDeviceCapabilities) { cap in
+                                    StatusPill(text: cap, icon: "cpu", tint: .secondary)
+                                }
+                            }
+                        }
+                        Spacer()
+                    }
+                }
+            }
+        }
+    }
+
+    private struct PolicyBadge {
+        let text: String
+        let icon: String
+        let tint: Color
+    }
+
+    private func buildPolicyBadges(info: InfoPlistSummary) -> [PolicyBadge] {
+        var badges: [PolicyBadge] = []
+        if let allowHTTP = info.allowsArbitraryLoads {
+            badges.append(PolicyBadge(
+                text: allowHTTP ? "ATS 允许 HTTP 明文" : "ATS 严格 HTTPS",
+                icon: allowHTTP ? "network.badge.shield.half.filled" : "lock.fill",
+                tint: allowHTTP ? .orange : .green
+            ))
+        }
+        if let style = info.userInterfaceStyle {
+            badges.append(PolicyBadge(text: "界面模式：\(style)", icon: "circle.lefthalf.filled", tint: .indigo))
+        }
+        if let enc = info.usesNonExemptEncryption {
+            badges.append(PolicyBadge(
+                text: enc ? "含非豁免加密" : "免出口合规加密声明",
+                icon: "checkmark.shield",
+                tint: enc ? .orange : .green
+            ))
+        }
+        if info.supportsSceneManifest {
+            badges.append(PolicyBadge(text: "Scene 生命周期", icon: "macwindow.on.rectangle", tint: .blue))
+        }
+        if let region = info.developmentRegion {
+            badges.append(PolicyBadge(text: "默认语言区：\(region)", icon: "globe", tint: .secondary))
+        }
+        return badges
+    }
+
+    // MARK: - Card 4: Git 仓库与近期提交记录
+
+    private func gitHistoryCard(scan: ProjectScanResult) -> some View {
+        SurfaceCard {
+            VStack(alignment: .leading, spacing: 13) {
+                SectionHeaderRow(
+                    title: "Git 仓库与近期提交记录",
+                    subtitle: scan.gitInfo.remoteURL.isEmpty ? nil : scan.gitInfo.remoteURL,
+                    icon: "arrow.triangle.branch"
+                ) {
+                    HStack(spacing: 8) {
+                        if !scan.gitInfo.currentBranch.isEmpty {
+                            StatusPill(text: scan.gitInfo.currentBranch, icon: "arrow.triangle.branch", tint: .accentColor)
+                        }
+                        if !scan.gitInfo.latestTag.isEmpty {
+                            StatusPill(text: scan.gitInfo.latestTag, icon: "tag", tint: .purple)
+                        }
+                        if scan.gitInfo.hasUncommittedChanges {
+                            StatusPill(text: "\(scan.gitInfo.modifiedFileCount) 处未提交", icon: "pencil.circle", tint: .orange)
+                        } else {
+                            StatusPill(text: "工作区干净", icon: "checkmark.circle", tint: .green)
+                        }
+                        if !scan.gitInfo.recentCommits.isEmpty {
+                            Button("生成更新日志") {
+                                store.changelogDraft = scan.gitInfo.recentCommits.prefix(5).joined(separator: "\n")
+                                store.navigate(to: .build)
+                                store.showToast("已将最近 5 条提交填入打包更新日志")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                if !scan.gitInfo.commitHistory.isEmpty {
+                    Divider()
+                    VStack(spacing: 2) {
+                        ForEach(Array(scan.gitInfo.commitHistory.prefix(10).enumerated()), id: \.element.id) { idx, commit in
+                            HStack(spacing: 12) {
+                                Button {
+                                    ClipboardHelper.copy(commit.hash)
+                                    store.showToast("已复制 Commit Hash：\(commit.hash)")
+                                } label: {
+                                    Text(commit.hash)
+                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(Color.accentColor)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 6))
+                                }
+                                .buttonStyle(.plain)
+                                .help("点击复制提交哈希")
+
+                                Text(commit.message)
+                                    .font(AppFont.body)
+                                    .lineLimit(1)
+
+                                Spacer(minLength: 8)
+
+                                Text(commit.author)
+                                    .font(AppFont.captionRegular)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 96, alignment: .trailing)
+                                    .lineLimit(1)
+
+                                Text(commit.relativeDate)
+                                    .font(AppFont.captionRegular)
+                                    .foregroundStyle(.tertiary)
+                                    .frame(width: 96, alignment: .trailing)
+                                    .lineLimit(1)
+                            }
+                            .padding(.vertical, 7)
+                            .padding(.horizontal, 8)
+                            .hoverHighlight(cornerRadius: 7)
+
+                            if idx < min(9, scan.gitInfo.commitHistory.count - 1) {
+                                Divider().opacity(0.45)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Provisioning Profile Inspector Sheet
+
+    private func profileDetailSheet(_ profile: ProvisioningProfileInfo) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(profile.name)
+                        .font(AppFont.pageTitle)
+                    Text("\(profile.profileType.rawValue) · Team \(profile.teamName) (\(profile.teamID))")
+                        .font(AppFont.secondary)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                StatusPill(
+                    text: profile.isExpired ? "已过期" : "有效",
+                    tint: profile.isExpired ? .red : .green
+                )
+            }
+
+            Divider()
+
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 9) {
+                GridRow {
+                    Text("UUID").foregroundStyle(.secondary)
+                    Text(profile.uuid).font(AppFont.monoSmall).textSelection(.enabled)
+                }
+                GridRow {
+                    Text("App ID 模式").foregroundStyle(.secondary)
+                    Text(profile.appIDPattern).font(AppFont.monoSmall).textSelection(.enabled)
+                }
+                if let created = profile.creationDate {
+                    GridRow {
+                        Text("创建时间").foregroundStyle(.secondary)
+                        Text(created.formatted(date: .long, time: .shortened))
+                    }
+                }
+                if let exp = profile.expirationDate {
+                    GridRow {
+                        Text("过期时间").foregroundStyle(.secondary)
+                        Text(exp.formatted(date: .long, time: .shortened))
+                            .foregroundStyle(profile.isExpired ? .red : .primary)
+                    }
+                }
+                if profile.provisionedDeviceCount > 0 {
+                    GridRow {
+                        Text("包含测试设备").foregroundStyle(.secondary)
+                        Text("\(profile.provisionedDeviceCount) 台注册设备")
+                    }
+                }
+                GridRow {
+                    Text("本地路径").foregroundStyle(.secondary)
+                    Text(profile.filePath)
+                        .font(AppFont.monoSmall)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
+            }
+            .font(AppFont.body)
+
+            Divider()
+
+            HStack {
+                if !profile.filePath.isEmpty {
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: profile.filePath)])
+                    } label: {
+                        Label("在 Finder 中定位", systemImage: "folder")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                Spacer()
+                Button("关闭") { inspectingProfile = nil }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 500)
+    }
+
+    // MARK: - Version Editor Sheet
+
+    private var versionEditorSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("修改应用版本号")
+                .font(AppFont.pageTitle)
+            Text("将直接安全更新 project.pbxproj 中的 MARKETING_VERSION 与 CURRENT_PROJECT_VERSION。")
+                .font(AppFont.secondary)
+                .foregroundStyle(.secondary)
+
+            Form {
+                TextField("Version (如 1.2.0)", text: $editVersion)
+                TextField("Build (如 15)", text: $editBuild)
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("取消") { showVersionEditor = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("保存更新") {
+                    showVersionEditor = false
+                    Task {
+                        await store.saveVersionAndBuild(for: project.id, version: editVersion, build: editBuild)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 400)
+    }
+
+    // MARK: - Helpers
+
+    private func iconForSeverity(_ severity: ReadinessSeverity) -> String {
+        switch severity {
+        case .passed: return "checkmark.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .blocker: return "xmark.octagon.fill"
+        }
+    }
+
+    private func colorForSeverity(_ severity: ReadinessSeverity) -> Color {
+        switch severity {
+        case .passed: return .green
+        case .warning: return .orange
+        case .blocker: return .red
+        }
+    }
+
+    private func labelForQuickAction(_ action: ReadinessQuickAction) -> String {
+        switch action {
+        case .podInstall: return "pod install"
+        case .flutterPubGet: return "flutter pub get"
+        case .nodeInstall: return "安装依赖"
+        case .switchToManualSigning: return "切换手动签名"
+        case .switchToSupportedPackagingType: return "切回可用类型"
+        case .importProvisioningProfile: return "导入描述文件"
+        case .rescan: return "重新扫描"
+        }
+    }
+}
+
+struct FlowChipWrap<Content: View>: View {
+    let items: [String]
+    @ViewBuilder let content: (String) -> Content
+
+    var body: some View {
+        FlowLayout(spacing: 7) {
+            ForEach(items, id: \.self) { item in
+                content(item)
+            }
+        }
+    }
+}
+
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? 600
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX + size.width > maxWidth && currentX > 0 {
+                currentX = 0
+                currentY += lineHeight + spacing
+                lineHeight = 0
+            }
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+        return CGSize(width: maxWidth, height: currentY + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX + size.width > bounds.maxX && currentX > bounds.minX {
+                currentX = bounds.minX
+                currentY += lineHeight + spacing
+                lineHeight = 0
+            }
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: .unspecified)
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+    }
+}

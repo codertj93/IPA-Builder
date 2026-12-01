@@ -1,0 +1,995 @@
+import Foundation
+import SwiftUI
+import Observation
+import AppKit
+import UniformTypeIdentifiers
+
+enum WorkspaceTab: String, CaseIterable, Identifiable {
+    case overview
+    case build
+    case history
+    case ipaInspector
+    case distribute
+    case settings
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .overview: return "工程概览"
+        case .build: return "打包与日志"
+        case .history: return "产物与历史"
+        case .ipaInspector: return "IPA 体检仪"
+        case .distribute: return "分发与机器人"
+        case .settings: return "环境与设置"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .overview: return "doc.text.magnifyingglass"
+        case .build: return "shippingbox.fill"
+        case .history: return "archivebox.fill"
+        case .ipaInspector: return "magnifyingglass.circle.fill"
+        case .distribute: return "paperplane.fill"
+        case .settings: return "gearshape.fill"
+        }
+    }
+
+    static var projectTabs: [WorkspaceTab] { [.overview, .build, .history] }
+    static var globalTabs: [WorkspaceTab] { [.ipaInspector, .distribute, .settings] }
+}
+
+nonisolated struct NavigationRoute: Equatable, Hashable, Sendable {
+    var tab: WorkspaceTab
+    var projectID: UUID?
+}
+
+nonisolated private struct PersistedState: Codable, Sendable {
+    var projects: [IOSProjectRecord] = []
+    var distributionProfiles: [DistributionProfile] = []
+    var botConfigs: [BotConfig] = []
+    var buildHistory: [BuildRecord] = []
+    var themeMode: AppThemeMode = .system
+}
+
+@Observable
+final class AppStore {
+    var projects: [IOSProjectRecord] = []
+    var selectedProjectID: UUID?
+    var selectedTab: WorkspaceTab = .overview
+
+    // 导航历史栈：支持「返回上一级 / 上一步」与「前进」交互 (⌘[ / ⌘])
+    var backStack: [NavigationRoute] = []
+    var forwardStack: [NavigationRoute] = []
+
+    var distributionProfiles: [DistributionProfile] = []
+    var botConfigs: [BotConfig] = []
+    var buildHistory: [BuildRecord] = []
+
+    var themeMode: AppThemeMode = .system {
+        didSet {
+            themeMode.applyToApplication()
+            persist()
+        }
+    }
+
+    // 实时任务状态
+    var scanningProjectIDs: Set<UUID> = []
+    var repairingProjectIDs: Set<UUID> = []
+    var toolchainInfo = ToolchainEnvironmentInfo()
+    var isRefreshingToolchain = false
+
+    // 构建进度与日志状态
+    var activeBuildProjectID: UUID?
+    var currentBuildStage: BuildStage = .prepare
+    var currentStageSubtitle: String = ""
+    var buildProgress: Double = 0
+    var buildStartedAt: Date?
+    var buildStatus: BuildStatus = .idle
+    var liveLogs: [BuildLogLine] = []
+    var latestBuildError: String?
+    var latestBuildRecord: BuildRecord?
+    var changelogDraft: String = ""
+    private var activeCancellationBox: ProcessCancellationBox?
+
+    // 打包前就绪度拦截弹窗
+    var showReadinessBlockerSheet: Bool = false
+
+    // IPA 静态体检状态
+    var ipaInspection: IPAInspectionResult?
+    var isInspectingIPA: Bool = false
+    var ipaInspectionError: String?
+
+    // UI 反馈
+    var toastMessage: String?
+    var toastIsError: Bool = false
+
+    private let storageURL: URL
+    private let inMemoryOnly: Bool
+
+    init(inMemoryOnly: Bool = false) {
+        self.inMemoryOnly = inMemoryOnly
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = appSupport.appendingPathComponent("IPABuilder", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.storageURL = dir.appendingPathComponent("state.json")
+
+        if !inMemoryOnly {
+            loadPersistedState()
+            if selectedProjectID == nil {
+                selectedProjectID = projects.first?.id
+            }
+            themeMode.applyToApplication()
+            NotificationService.requestAuthorizationIfNeeded()
+
+            Task {
+                await refreshToolchain()
+            }
+        }
+    }
+
+    var selectedProject: IOSProjectRecord? {
+        guard let id = selectedProjectID else { return nil }
+        return projects.first(where: { $0.id == id })
+    }
+
+    var isBuilding: Bool {
+        buildStatus == .running
+    }
+
+    var canGoBack: Bool { !backStack.isEmpty }
+    var canGoForward: Bool { !forwardStack.isEmpty }
+
+    var backDestinationTitle: String? {
+        guard let last = backStack.last else { return nil }
+        return routeDisplayName(last)
+    }
+
+    var forwardDestinationTitle: String? {
+        guard let last = forwardStack.last else { return nil }
+        return routeDisplayName(last)
+    }
+
+    private func routeDisplayName(_ route: NavigationRoute) -> String {
+        if let pid = route.projectID,
+           let proj = projects.first(where: { $0.id == pid }),
+           WorkspaceTab.projectTabs.contains(route.tab) {
+            return "\(proj.displayTitle) · \(route.tab.title)"
+        }
+        return route.tab.title
+    }
+
+    /// 统一导航入口：记录访问历史栈，支持随时返回上一步或切换工程
+    func navigate(to tab: WorkspaceTab? = nil, projectID: UUID? = nil, keepCurrentProjectIfNil: Bool = true) {
+        let targetTab = tab ?? selectedTab
+        let targetProjectID = keepCurrentProjectIfNil ? (projectID ?? selectedProjectID) : projectID
+        let current = NavigationRoute(tab: selectedTab, projectID: selectedProjectID)
+        let target = NavigationRoute(tab: targetTab, projectID: targetProjectID)
+        guard current != target else { return }
+
+        backStack.append(current)
+        if backStack.count > 40 {
+            backStack.removeFirst(backStack.count - 40)
+        }
+        forwardStack.removeAll()
+
+        selectedTab = targetTab
+        selectedProjectID = targetProjectID
+    }
+
+    func goBack() {
+        guard let previous = backStack.popLast() else { return }
+        let current = NavigationRoute(tab: selectedTab, projectID: selectedProjectID)
+        forwardStack.append(current)
+        selectedTab = previous.tab
+        if let pid = previous.projectID, projects.contains(where: { $0.id == pid }) {
+            selectedProjectID = pid
+        }
+    }
+
+    func goForward() {
+        guard let next = forwardStack.popLast() else { return }
+        let current = NavigationRoute(tab: selectedTab, projectID: selectedProjectID)
+        backStack.append(current)
+        selectedTab = next.tab
+        if let pid = next.projectID, projects.contains(where: { $0.id == pid }) {
+            selectedProjectID = pid
+        }
+    }
+
+    // MARK: - Developer Quick Open Actions
+
+    func openInXcode(project: IOSProjectRecord) {
+        let targetPath = project.lastScan?.workspacePath ?? project.lastScan?.xcodeprojPath
+        guard let path = targetPath else {
+            showToast("未找到可打开的 .xcworkspace 或 .xcodeproj 文件", isError: true)
+            return
+        }
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
+
+    func openInTerminal(path: String) {
+        let url = URL(fileURLWithPath: path)
+        if let terminalURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") {
+            let config = NSWorkspace.OpenConfiguration()
+            NSWorkspace.shared.open([url], withApplicationAt: terminalURL, configuration: config)
+        } else {
+            NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
+        }
+    }
+
+    func historyForSelectedProject() -> [BuildRecord] {
+        guard let id = selectedProjectID else { return buildHistory }
+        return buildHistory.filter { $0.projectID == id }
+    }
+
+    /// 动态评估指定工程在当前签名模式下 4 种打包类型各自是否可执行
+    func packagingAvailabilities(for project: IOSProjectRecord) -> [PackagingTypeAvailability] {
+        guard let scan = project.lastScan else {
+            return PackagingType.allCases.map {
+                PackagingTypeAvailability(
+                    type: $0,
+                    recommendedConfiguration: $0 == .development ? "Debug" : "Release",
+                    canPackage: false,
+                    isRecommended: false,
+                    hasMatchingProfile: false,
+                    statusHint: "等待工程扫描...",
+                    blockingReason: "请等待工程扫描完成"
+                )
+            }
+        }
+        return ProjectScanner.evaluatePackagingTypes(
+            scan: scan,
+            signingMode: project.signingMode,
+            manualIdentity: project.manualSigningIdentityName,
+            manualProfileUUID: project.manualProfileUUID
+        )
+    }
+
+    /// 动态计算指定工程在当前签名模式与当前所选打包类型下的实时就绪度
+    func readinessReport(for project: IOSProjectRecord) -> BuildReadinessReport {
+        guard let scan = project.lastScan else {
+            return BuildReadinessReport(
+                status: .blocked,
+                items: [
+                    BuildReadinessItem(
+                        id: "unscanned",
+                        title: "尚未完成工程扫描",
+                        detail: "请等待工程扫描完成后再执行打包",
+                        severity: .blocker,
+                        quickAction: .rescan
+                    )
+                ]
+            )
+        }
+        return ProjectScanner.evaluateReadiness(
+            scan: scan,
+            packagingType: project.selectedPackagingType,
+            signingMode: project.signingMode,
+            manualIdentity: project.manualSigningIdentityName,
+            manualProfileUUID: project.manualProfileUUID,
+            hasXcodebuild: toolchainInfo.hasXcodebuild || scan.readinessReport.items.first(where: { $0.id == "xcode" })?.severity == .passed
+        )
+    }
+
+    // MARK: - Toast
+
+    func showToast(_ message: String, isError: Bool = false) {
+        toastMessage = message
+        toastIsError = isError
+        Task {
+            try? await Task.sleep(for: .seconds(3.2))
+            if self.toastMessage == message {
+                withAnimation(.easeOut(duration: 0.25)) {
+                    self.toastMessage = nil
+                }
+            }
+        }
+    }
+
+    // MARK: - Project Management
+
+    func presentAddProjectPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "选择 iOS 工程目录（支持原生 / Flutter / React Native）"
+        panel.message = "支持选择仓库根目录、ios 目录、.xcworkspace 或 .xcodeproj"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "导入工程"
+        if panel.runModal() == .OK, let url = panel.url {
+            Task {
+                await addProject(at: url.path)
+            }
+        }
+    }
+
+    func addProject(at rawPath: String) async {
+        let normalized = ProjectScanner.normalizeProjectRoot(from: rawPath)
+        if let existing = projects.first(where: { $0.rootPath == normalized }) {
+            navigate(to: .overview, projectID: existing.id)
+            showToast("该工程已在列表中，正在刷新扫描...")
+            await rescanProject(id: existing.id)
+            return
+        }
+
+        let newRecord = IOSProjectRecord(rootPath: normalized)
+        projects.insert(newRecord, at: 0)
+        navigate(to: .overview, projectID: newRecord.id)
+        persist()
+
+        await rescanProject(id: newRecord.id)
+    }
+
+    func removeProject(id: UUID) {
+        if activeBuildProjectID == id && isBuilding {
+            showToast("该工程正在打包中，请先中止打包后再移除", isError: true)
+            return
+        }
+        projects.removeAll { $0.id == id }
+        backStack.removeAll { $0.projectID == id }
+        forwardStack.removeAll { $0.projectID == id }
+        if selectedProjectID == id {
+            selectedProjectID = projects.first?.id
+        }
+        persist()
+    }
+
+    func rescanProject(id: UUID) async {
+        guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
+        let proj = projects[idx]
+        scanningProjectIDs.insert(id)
+        defer { scanningProjectIDs.remove(id) }
+
+        do {
+            let result = try await ProjectScanner.scanProject(
+                at: proj.rootPath,
+                preferredScheme: proj.selectedScheme.isEmpty ? nil : proj.selectedScheme,
+                preferredConfiguration: proj.selectedConfiguration.isEmpty ? nil : proj.selectedConfiguration
+            )
+
+            guard let freshIdx = projects.firstIndex(where: { $0.id == id }) else { return }
+            let isFirstScan = projects[freshIdx].lastScan == nil
+            projects[freshIdx].rootPath = result.projectRootPath
+            projects[freshIdx].lastScan = result
+
+            if isFirstScan, let firstSupported = result.availablePackagingTypes.first(where: \.canPackage) {
+                projects[freshIdx].selectedPackagingType = firstSupported.type
+            }
+
+            if projects[freshIdx].selectedScheme.isEmpty || !result.allSchemes.contains(projects[freshIdx].selectedScheme) {
+                projects[freshIdx].selectedScheme = result.primarySchemes.first ?? result.allSchemes.first ?? ""
+            }
+            if projects[freshIdx].selectedConfiguration.isEmpty || !result.configurations.contains(projects[freshIdx].selectedConfiguration) {
+                if let avail = result.availablePackagingTypes.first(where: { $0.type == projects[freshIdx].selectedPackagingType }) {
+                    projects[freshIdx].selectedConfiguration = avail.recommendedConfiguration
+                } else {
+                    projects[freshIdx].selectedConfiguration = result.configurations.first ?? "Debug"
+                }
+            }
+            // 若手动签名尚未选定证书/描述文件，预填最匹配的一项方便一键切换
+            if projects[freshIdx].manualSigningIdentityName.isEmpty, let firstCert = result.signingIdentities.first {
+                projects[freshIdx].manualSigningIdentityName = firstCert.name
+            }
+            if projects[freshIdx].manualProfileUUID.isEmpty, let firstProfile = result.matchedProfiles.first(where: { !$0.isExpired }) ?? result.allLocalProfiles.first(where: { !$0.isExpired }) {
+                projects[freshIdx].manualProfileUUID = firstProfile.uuid
+            }
+
+            persist()
+            showToast("已完成「\(result.effectiveDisplayName)」全面扫描")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+            if let freshIdx = projects.firstIndex(where: { $0.id == id }), projects[freshIdx].lastScan == nil {
+                projects.remove(at: freshIdx)
+                if selectedProjectID == id {
+                    selectedProjectID = projects.first?.id
+                }
+                persist()
+            }
+        }
+    }
+
+    func updateProject(_ id: UUID, mutate: (inout IOSProjectRecord) -> Void) {
+        guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&projects[idx])
+        persist()
+    }
+
+    func updatePackagingType(for projectID: UUID, to newType: PackagingType) {
+        var clearedIncompatDistName: String? = nil
+        updateProject(projectID) { project in
+            project.selectedPackagingType = newType
+            if let scan = project.lastScan,
+               let avail = scan.availablePackagingTypes.first(where: { $0.type == newType }),
+               scan.configurations.contains(avail.recommendedConfiguration) {
+                project.selectedConfiguration = avail.recommendedConfiguration
+            }
+            // 若原选中的分发渠道与新的打包类型不兼容（例如 TestFlight 与蒲公英互斥），自动取消选择
+            if let distID = project.selectedDistributionID,
+               let profile = distributionProfiles.first(where: { $0.id == distID }),
+               !profile.platform.compatibility(with: newType).compatible {
+                clearedIncompatDistName = profile.name
+                project.selectedDistributionID = nil
+            }
+        }
+        if let name = clearedIncompatDistName {
+            showToast("「\(name)」与 \(newType.title) 不兼容，已自动切换为「仅本地导出」")
+        }
+    }
+
+    func selectDistribution(_ distributionID: UUID?, for projectID: UUID) {
+        guard let project = projects.first(where: { $0.id == projectID }) else { return }
+        if let id = distributionID, let profile = distributionProfiles.first(where: { $0.id == id }) {
+            let compat = profile.platform.compatibility(with: project.selectedPackagingType)
+            guard compat.compatible else {
+                showToast(compat.reason ?? "该分发渠道与当前打包类型不兼容", isError: true)
+                return
+            }
+            guard profile.isConfigured else {
+                showToast("请先前往「分发与机器人」完善并保存「\(profile.name)」的配置参数", isError: true)
+                return
+            }
+        }
+        updateProject(projectID) { $0.selectedDistributionID = distributionID }
+    }
+
+    // MARK: - Build Presets (快捷打包方案)
+
+    func saveCurrentConfigAsPreset(name: String, for projectID: UUID) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let proj = projects.first(where: { $0.id == projectID }) else { return }
+
+        let preset = BuildPreset(
+            name: trimmed,
+            packagingType: proj.selectedPackagingType,
+            scheme: proj.selectedScheme,
+            configuration: proj.selectedConfiguration,
+            signingMode: proj.signingMode,
+            fastPackForDev: proj.fastPackForDev,
+            cleanBeforeBuild: proj.cleanBeforeBuild,
+            autoIncrementBuild: proj.autoIncrementBuild,
+            namingRule: proj.namingRule,
+            selectedDistributionID: proj.selectedDistributionID,
+            selectedBotIDs: proj.selectedBotIDs
+        )
+        updateProject(projectID) { p in
+            p.presets.removeAll { $0.name == trimmed }
+            p.presets.insert(preset, at: 0)
+        }
+        showToast("已保存快捷打包方案「\(trimmed)」")
+    }
+
+    func applyPreset(_ preset: BuildPreset, for projectID: UUID) {
+        updateProject(projectID) { p in
+            p.selectedPackagingType = preset.packagingType
+            if !preset.scheme.isEmpty { p.selectedScheme = preset.scheme }
+            if !preset.configuration.isEmpty { p.selectedConfiguration = preset.configuration }
+            p.signingMode = preset.signingMode
+            p.fastPackForDev = preset.fastPackForDev
+            p.cleanBeforeBuild = preset.cleanBeforeBuild
+            p.autoIncrementBuild = preset.autoIncrementBuild
+            p.namingRule = preset.namingRule
+            if let distID = preset.selectedDistributionID,
+               let dist = distributionProfiles.first(where: { $0.id == distID }),
+               dist.platform.compatibility(with: preset.packagingType).compatible {
+                p.selectedDistributionID = distID
+            } else {
+                p.selectedDistributionID = nil
+            }
+            p.selectedBotIDs = preset.selectedBotIDs.filter { id in
+                botConfigs.contains(where: { $0.id == id })
+            }
+        }
+        showToast("已应用打包方案「\(preset.name)」")
+    }
+
+    func deletePreset(id: UUID, for projectID: UUID) {
+        updateProject(projectID) { p in
+            p.presets.removeAll { $0.id == id }
+        }
+        showToast("已删除打包方案")
+    }
+
+    // MARK: - IPA Static Inspector
+
+    func presentOpenIPAPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要深度体检的 .ipa 安装包"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.item]
+        if panel.runModal() == .OK, let url = panel.url {
+            inspectIPA(at: url.path)
+        }
+    }
+
+    func inspectIPA(at path: String) {
+        navigate(to: .ipaInspector)
+        isInspectingIPA = true
+        ipaInspectionError = nil
+        Task {
+            do {
+                let result = try await IPAInspectorService.inspect(ipaPath: path)
+                self.ipaInspection = result
+                self.isInspectingIPA = false
+                self.showToast("已完成 \(result.fileName) 静态体检")
+            } catch {
+                self.ipaInspectionError = error.localizedDescription
+                self.isInspectingIPA = false
+                self.showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    // MARK: - Quick Fix & Provisioning Profile Import
+
+    func performQuickAction(_ action: ReadinessQuickAction, for projectID: UUID) {
+        switch action {
+        case .podInstall:
+            Task { await runPodInstall(for: projectID) }
+        case .flutterPubGet:
+            Task { await runFlutterPubGet(for: projectID) }
+        case .nodeInstall:
+            Task { await runNodeInstall(for: projectID) }
+        case .switchToManualSigning:
+            updateProject(projectID) { $0.signingMode = .manual }
+            navigate(to: .build, projectID: projectID)
+            showReadinessBlockerSheet = false
+            showToast("已切换为手动签名模式，请选择本地证书与描述文件")
+        case .switchToSupportedPackagingType:
+            if let proj = projects.first(where: { $0.id == projectID }),
+               let supported = packagingAvailabilities(for: proj).first(where: \.canPackage) {
+                updatePackagingType(for: projectID, to: supported.type)
+                showReadinessBlockerSheet = false
+                showToast("已切换为本机支持的「\(supported.type.title)」打包类型")
+            }
+        case .importProvisioningProfile:
+            importProvisioningProfile(for: projectID)
+            showReadinessBlockerSheet = false
+        case .rescan:
+            Task { await rescanProject(id: projectID) }
+        }
+    }
+
+    func importProvisioningProfile(for projectID: UUID) {
+        let panel = NSOpenPanel()
+        panel.title = "导入本地描述文件 (.mobileprovision)"
+        panel.message = "导入后将自动安装至本机 Xcode 描述文件目录并关联到当前手动签名"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.item]
+        if panel.runModal() == .OK, let url = panel.url {
+            Task {
+                if let profile = await ProjectScanner.importProvisioningProfile(from: url.path) {
+                    updateProject(projectID) { proj in
+                        proj.signingMode = .manual
+                        proj.manualProfileUUID = profile.uuid
+                        if !profile.teamID.isEmpty {
+                            proj.manualTeamID = profile.teamID
+                        }
+                    }
+                    await rescanProject(id: projectID)
+                    showToast("已导入描述文件「\(profile.name)」(\(profile.profileType.rawValue))")
+                } else {
+                    showToast("无法解析所选描述文件，请确认是有效的 .mobileprovision 文件", isError: true)
+                }
+            }
+        }
+    }
+
+    func runPodInstall(for projectID: UUID) async {
+        guard let proj = projects.first(where: { $0.id == projectID }) else { return }
+        let iosDir = proj.lastScan?.iosProjectDirectory ?? proj.rootPath
+        repairingProjectIDs.insert(projectID)
+        defer { repairingProjectIDs.remove(projectID) }
+
+        showToast("正在执行 pod install...")
+        let res = await ShellRunner.runShell("env -u BUNDLE_GEMFILE -u RUBYOPT pod install", workingDirectory: iosDir)
+        if res.succeeded {
+            showToast("pod install 完成，正在重新体检")
+            await rescanProject(id: projectID)
+        } else {
+            showToast("pod install 失败，请检查 Podfile 或网络环境", isError: true)
+        }
+    }
+
+    func runFlutterPubGet(for projectID: UUID) async {
+        guard let proj = projects.first(where: { $0.id == projectID }) else { return }
+        repairingProjectIDs.insert(projectID)
+        defer { repairingProjectIDs.remove(projectID) }
+
+        showToast("正在执行 flutter pub get...")
+        let res = await ShellRunner.runShell("flutter pub get", workingDirectory: proj.rootPath)
+        if res.succeeded {
+            showToast("flutter pub get 完成，正在重新体检")
+            await rescanProject(id: projectID)
+        } else {
+            showToast("flutter pub get 失败，请确认本机已安装 Flutter SDK", isError: true)
+        }
+    }
+
+    func runNodeInstall(for projectID: UUID) async {
+        guard let proj = projects.first(where: { $0.id == projectID }) else { return }
+        let pm = proj.lastScan?.dependencyStatus.reactNativePackageManager ?? "npm"
+        repairingProjectIDs.insert(projectID)
+        defer { repairingProjectIDs.remove(projectID) }
+
+        showToast("正在执行 \(pm) install...")
+        let res = await ShellRunner.runShell("\(pm) install", workingDirectory: proj.rootPath)
+        if res.succeeded {
+            showToast("\(pm) install 完成，正在重新体检")
+            await rescanProject(id: projectID)
+        } else {
+            showToast("\(pm) install 失败，请确认 Node 环境", isError: true)
+        }
+    }
+
+    func saveVersionAndBuild(for projectID: UUID, version: String, build: String) async {
+        guard let proj = projects.first(where: { $0.id == projectID }),
+              let xcodeproj = proj.lastScan?.xcodeprojPath else {
+            showToast("未找到可修改的 .xcodeproj 文件", isError: true)
+            return
+        }
+        let ok = await ProjectScanner.updateVersionAndBuild(
+            projectRoot: proj.rootPath,
+            xcodeprojPath: xcodeproj,
+            newVersion: version,
+            newBuild: build
+        )
+        if ok {
+            showToast("已更新版本号为 v\(version) (Build \(build))")
+            await rescanProject(id: projectID)
+        } else {
+            showToast("更新版本号失败", isError: true)
+        }
+    }
+
+    // MARK: - Build Execution with Readiness Guard
+
+    /// 带就绪度门禁的打包触发入口：当工程不具备打包能力时弹出清晰的诊断拦截卡片
+    func requestStartBuild(for projectID: UUID, bypassWarnings: Bool = false) {
+        guard !isBuilding else {
+            showToast("当前已有打包任务正在运行", isError: true)
+            return
+        }
+        guard let proj = projects.first(where: { $0.id == projectID }) else { return }
+        let report = readinessReport(for: proj)
+        if !report.canBuild && !bypassWarnings {
+            showReadinessBlockerSheet = true
+            return
+        }
+        startBuild(for: projectID)
+    }
+
+    func startBuild(for projectID: UUID) {
+        guard !isBuilding else { return }
+        guard let proj = projects.first(where: { $0.id == projectID }),
+              let scan = proj.lastScan else {
+            showToast("请先完成工程扫描", isError: true)
+            return
+        }
+
+        let scheme = proj.selectedScheme.isEmpty ? (scan.primarySchemes.first ?? "") : proj.selectedScheme
+        let config = proj.selectedConfiguration.isEmpty ? (scan.configurations.first ?? "Release") : proj.selectedConfiguration
+        guard !scheme.isEmpty else {
+            showToast("请选择有效的编译 Scheme", isError: true)
+            return
+        }
+
+        let manualProfile: ProvisioningProfileInfo? = {
+            if proj.signingMode == .manual {
+                return scan.allLocalProfiles.first(where: { $0.uuid == proj.manualProfileUUID })
+            }
+            return scan.matchedProfiles.first {
+                !$0.isExpired && $0.profileType == proj.selectedPackagingType.matchingProfileType
+            }
+        }()
+
+        // 单选分发渠道：仅携带唯一选中的、已配置且与当前打包类型兼容的分发通道
+        let selectedDists: [DistributionProfile] = {
+            guard let distID = proj.selectedDistributionID,
+                  let profile = distributionProfiles.first(where: { $0.id == distID }),
+                  profile.isEnabled,
+                  profile.isConfigured,
+                  profile.platform.compatibility(with: proj.selectedPackagingType).compatible else {
+                return []
+            }
+            return [profile]
+        }()
+        let selectedBots = botConfigs.filter { proj.selectedBotIDs.contains($0.id) }
+
+        let managedVaultDir = ProjectScanner.managedProjectArchiveDirectory(projectName: scan.projectName)
+
+        let request = BuildRequest(
+            projectID: proj.id,
+            projectRootPath: proj.rootPath,
+            iosProjectDirectory: scan.iosProjectDirectory,
+            techStack: scan.dependencyStatus.techStack,
+            workspacePath: scan.workspacePath,
+            xcodeprojPath: scan.xcodeprojPath,
+            appDisplayName: scan.effectiveDisplayName,
+            projectName: scan.projectName,
+            bundleIdentifier: scan.bundleIdentifier,
+            scheme: scheme,
+            configuration: config,
+            packagingType: proj.selectedPackagingType,
+            signingMode: proj.signingMode,
+            projectDefaultSignStyle: scan.codeSignStyle,
+            developmentTeam: proj.manualTeamID.isEmpty ? scan.developmentTeam : proj.manualTeamID,
+            manualSigningIdentityName: proj.manualSigningIdentityName,
+            manualProfile: manualProfile,
+            fastPackForDev: proj.fastPackForDev,
+            cleanBeforeBuild: proj.cleanBeforeBuild,
+            autoIncrementBuild: proj.autoIncrementBuild,
+            allowProvisioningUpdates: proj.allowProvisioningUpdates,
+            includeSymbols: proj.exportIncludeSymbols,
+            extraXcodebuildArgs: proj.extraXcodebuildArgs,
+            managedVaultDirectory: managedVaultDir,
+            namingRule: proj.namingRule,
+            marketingVersion: scan.marketingVersion,
+            buildNumber: scan.buildNumber,
+            gitBranch: scan.gitInfo.currentBranch,
+            changelog: changelogDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            distributions: selectedDists,
+            bots: selectedBots
+        )
+
+        let cancelBox = ProcessCancellationBox()
+        activeCancellationBox = cancelBox
+        activeBuildProjectID = projectID
+        currentBuildStage = .prepare
+        currentStageSubtitle = "正在初始化构建环境..."
+        buildProgress = 0.03
+        buildStartedAt = Date()
+        buildStatus = .running
+        liveLogs = []
+        latestBuildError = nil
+        latestBuildRecord = nil
+
+        let callbacks = BuildEngineCallbacks(
+            onStageChange: { [weak self] stage, subtitle in
+                let weakStore = self
+                Task { @MainActor in
+                    weakStore?.currentBuildStage = stage
+                    weakStore?.currentStageSubtitle = subtitle
+                }
+            },
+            onProgress: { [weak self] progress in
+                let weakStore = self
+                Task { @MainActor in
+                    weakStore?.buildProgress = max(weakStore?.buildProgress ?? 0, min(1.0, progress))
+                }
+            },
+            onLog: { [weak self] level, text in
+                let weakStore = self
+                Task { @MainActor in
+                    guard let store = weakStore else { return }
+                    store.liveLogs.append(BuildLogLine(level: level, text: text))
+                    if store.liveLogs.count > 4000 {
+                        store.liveLogs.removeFirst(500)
+                    }
+                }
+            }
+        )
+
+        Task {
+            let record = await BuildEngine.execute(
+                request: request,
+                cancellationBox: cancelBox,
+                callbacks: callbacks
+            )
+            self.activeCancellationBox = nil
+            self.activeBuildProjectID = nil
+            self.buildStatus = record.status
+            self.latestBuildError = record.errorSummary
+            self.latestBuildRecord = record
+            self.buildProgress = record.status == .succeeded ? 1.0 : self.buildProgress
+            self.buildHistory.insert(record, at: 0)
+            if self.buildHistory.count > 100 {
+                self.buildHistory = Array(self.buildHistory.prefix(100))
+            }
+            self.persist()
+
+            await self.refreshToolchain()
+            NotificationService.notifyBuildFinished(record: record)
+
+            switch record.status {
+            case .succeeded:
+                self.showToast("🎉 \(record.ipaFileName) 打包成功 (\(record.formattedFileSize))")
+                if proj.autoIncrementBuild {
+                    await self.rescanProject(id: projectID)
+                }
+            case .failed:
+                self.showToast("打包失败，请查看关键错误诊断与实时日志", isError: true)
+            case .cancelled:
+                self.showToast("已中止当前打包任务")
+            default:
+                break
+            }
+        }
+    }
+
+    func cancelActiveBuild() {
+        activeCancellationBox?.cancel()
+        showToast("正在终止打包进程...")
+    }
+
+    // MARK: - Managed IPA Vault Access & Export
+
+    func exportIPA(at sourcePath: String) {
+        let sourceURL = URL(fileURLWithPath: sourcePath)
+        guard FileManager.default.fileExists(atPath: sourcePath) else {
+            showToast("IPA 文件不存在或已被移除", isError: true)
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "导出 IPA 安装包"
+        panel.nameFieldStringValue = sourceURL.lastPathComponent
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let destURL = panel.url {
+            do {
+                if FileManager.default.fileExists(atPath: destURL.path) {
+                    try FileManager.default.removeItem(at: destURL)
+                }
+                try FileManager.default.copyItem(at: sourceURL, to: destURL)
+                showToast("已成功导出至：\(destURL.lastPathComponent)")
+                NSWorkspace.shared.activateFileViewerSelecting([destURL])
+            } catch {
+                showToast("导出失败：\(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func openManagedVaultFolder() {
+        let path = ProjectScanner.managedArchivesRootDirectory()
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
+    }
+
+    // MARK: - Distribution & Bots CRUD
+
+    func addDistributionProfile(platform: DistributionPlatform) -> DistributionProfile {
+        let count = distributionProfiles.filter { $0.platform == platform }.count + 1
+        let name = count == 1 ? platform.shortTitle : "\(platform.shortTitle) #\(count)"
+        let profile = DistributionProfile(name: name, platform: platform)
+        distributionProfiles.append(profile)
+        persist()
+        return profile
+    }
+
+    func updateDistributionProfile(_ profile: DistributionProfile) {
+        if let idx = distributionProfiles.firstIndex(where: { $0.id == profile.id }) {
+            distributionProfiles[idx] = profile
+            persist()
+        }
+    }
+
+    func deleteDistributionProfile(id: UUID) {
+        distributionProfiles.removeAll { $0.id == id }
+        for i in projects.indices {
+            if projects[i].selectedDistributionID == id {
+                projects[i].selectedDistributionID = nil
+            }
+        }
+        persist()
+    }
+
+    func addBotConfig(platform: BotPlatform) -> BotConfig {
+        let count = botConfigs.filter { $0.platform == platform }.count + 1
+        let name = count == 1 ? "\(platform.shortTitle)通知群" : "\(platform.shortTitle)通知群 #\(count)"
+        let bot = BotConfig(name: name, platform: platform)
+        botConfigs.append(bot)
+        persist()
+        return bot
+    }
+
+    func updateBotConfig(_ bot: BotConfig) {
+        if let idx = botConfigs.firstIndex(where: { $0.id == bot.id }) {
+            botConfigs[idx] = bot
+            persist()
+        }
+    }
+
+    func deleteBotConfig(id: UUID) {
+        botConfigs.removeAll { $0.id == id }
+        for i in projects.indices {
+            projects[i].selectedBotIDs.removeAll { $0 == id }
+        }
+        persist()
+    }
+
+    func sendTestBot(_ bot: BotConfig) async -> BotNotificationOutcome {
+        let outcome = await BotNotifierService.sendTestMessage(bot: bot)
+        showToast(outcome.succeeded ? "✅ 测试消息已发送至「\(bot.name)」" : "❌ 测试失败：\(outcome.message)", isError: !outcome.succeeded)
+        return outcome
+    }
+
+    func resendBotNotifications(for record: BuildRecord) async {
+        let targetBots: [BotConfig]
+        if let proj = projects.first(where: { $0.id == record.projectID }) {
+            let selected = botConfigs.filter { proj.selectedBotIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
+            targetBots = selected.isEmpty ? botConfigs.filter { $0.isEnabled && $0.isConfigured } : selected
+        } else {
+            targetBots = botConfigs.filter { $0.isEnabled && $0.isConfigured }
+        }
+
+        guard !targetBots.isEmpty else {
+            showToast("请先在「分发与机器人」中配置至少一个群机器人", isError: true)
+            return
+        }
+
+        let context = BotMessageContext(
+            appName: record.projectName,
+            bundleID: record.bundleIdentifier,
+            version: record.version,
+            buildNumber: record.buildNumber,
+            branch: record.gitBranch,
+            packType: record.packagingType.title,
+            configuration: record.configuration,
+            ipaSize: record.formattedFileSize,
+            duration: record.formattedDuration,
+            changelog: record.changelog,
+            downloadURL: record.primaryDownloadURL,
+            succeeded: record.status == .succeeded,
+            errorSummary: record.errorSummary
+        )
+
+        var okCount = 0
+        for bot in targetBots {
+            let res = await BotNotifierService.send(bot: bot, context: context)
+            if res.succeeded { okCount += 1 }
+        }
+        showToast("已重新推送通知：成功 \(okCount)/\(targetBots.count)", isError: okCount == 0)
+    }
+
+    func deleteHistoryRecord(id: UUID, deleteFile: Bool = false) {
+        if deleteFile, let rec = buildHistory.first(where: { $0.id == id }), let path = rec.ipaPath {
+            try? FileManager.default.removeItem(atPath: path)
+            Task { await refreshToolchain() }
+        }
+        buildHistory.removeAll { $0.id == id }
+        persist()
+    }
+
+    func clearHistoryForSelectedProject() {
+        guard let id = selectedProjectID else { return }
+        buildHistory.removeAll { $0.projectID == id }
+        persist()
+    }
+
+    func refreshToolchain() async {
+        isRefreshingToolchain = true
+        defer { isRefreshingToolchain = false }
+        toolchainInfo = await ProjectScanner.inspectToolchainEnvironment()
+    }
+
+    // MARK: - Persistence
+
+    private func loadPersistedState() {
+        guard let data = try? Data(contentsOf: storageURL),
+              let state = try? JSONDecoder().decode(PersistedState.self, from: data) else {
+            return
+        }
+        self.projects = state.projects
+        self.distributionProfiles = state.distributionProfiles
+        self.botConfigs = state.botConfigs
+        self.buildHistory = state.buildHistory
+        self.themeMode = state.themeMode
+    }
+
+    func persist() {
+        guard !inMemoryOnly else { return }
+        let state = PersistedState(
+            projects: projects,
+            distributionProfiles: distributionProfiles,
+            botConfigs: botConfigs,
+            buildHistory: buildHistory,
+            themeMode: themeMode
+        )
+        if let data = try? JSONEncoder().encode(state) {
+            try? data.write(to: storageURL, options: .atomic)
+        }
+    }
+}

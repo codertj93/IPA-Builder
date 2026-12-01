@@ -1,0 +1,50 @@
+# macOS & System
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Xcode & Swift
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+DerivedData/
+*.hmap
+*.ipa
+*.xcarchive
+*.dSYM.zip
+*.dSYM
+timeline.xctimeline
+playground.xcworkspace
+.build/
+.swiftpm/xcode/xcuserdata/
+
+# Build Outputs & Temp Artifacts
+build/
+dist/
+*.dmg
+!releases/*.dmg
+*.pkg
+*.zip
+
+# Secrets, Signing Keys & Private Configs (Never commit!)
+*.p8
+*.p12
+*.cer
+*.mobileprovision
+asc_api_key.json
+PrivateKeys/
+PrivateKyes/
+.env
+.env.local
+
+# IDE & Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

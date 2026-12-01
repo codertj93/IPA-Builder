@@ -1,0 +1,627 @@
+import Foundation
+
+nonisolated struct BuildEngineCallbacks: Sendable {
+    var onStageChange: @Sendable (BuildStage, String) -> Void
+    var onProgress: @Sendable (Double) -> Void
+    var onLog: @Sendable (BuildLogLevel, String) -> Void
+}
+
+nonisolated enum BuildEngine {
+    /// 执行完整的 5 阶段 iOS 打包流水线（支持混编前置校验、自动/手动证书签名、沙盒归档与实时进度反馈）
+    static func execute(
+        request: BuildRequest,
+        cancellationBox: ProcessCancellationBox,
+        callbacks: BuildEngineCallbacks
+    ) async -> BuildRecord {
+        let startedAt = Date()
+        var effectiveBuildNumber = request.buildNumber
+        let collectedErrors = ErrorCollector()
+        let logSnippetCollector = SnippetCollector()
+
+        let emit: @Sendable (BuildLogLevel, String) -> Void = { level, text in
+            if level == .error {
+                collectedErrors.append(text)
+            }
+            logSnippetCollector.append(text)
+            callbacks.onLog(level, text)
+        }
+
+        func finishRecord(
+            status: BuildStatus,
+            ipaPath: String? = nil,
+            ipaSize: Int64? = nil,
+            errorSummary: String? = nil,
+            distOutcomes: [DistributionOutcome] = [],
+            botOutcomes: [BotNotificationOutcome] = []
+        ) -> BuildRecord {
+            BuildRecord(
+                projectID: request.projectID,
+                projectName: request.appDisplayName,
+                bundleIdentifier: request.bundleIdentifier,
+                scheme: request.scheme,
+                configuration: request.configuration,
+                packagingType: request.packagingType,
+                version: request.marketingVersion,
+                buildNumber: effectiveBuildNumber,
+                gitBranch: request.gitBranch,
+                changelog: request.changelog,
+                startedAt: startedAt,
+                finishedAt: Date(),
+                status: status,
+                ipaPath: ipaPath,
+                ipaSizeBytes: ipaSize,
+                errorSummary: errorSummary,
+                distributionOutcomes: distOutcomes,
+                botOutcomes: botOutcomes,
+                logSnippet: logSnippetCollector.snapshot()
+            )
+        }
+
+        // MARK: - Stage 1: 环境与依赖检查
+        callbacks.onStageChange(.prepare, "正在检查工程环境与依赖完整性...")
+        callbacks.onProgress(0.05)
+        emit(.info, "🚀 开始打包：\(request.appDisplayName) [\(request.packagingType.title) / \(request.configuration)] · 技术栈：\(request.techStack.title)")
+        emit(.info, "📂 工程路径：\(request.iosProjectDirectory)")
+
+        if cancellationBox.isCancelled {
+            return finishRecord(status: .cancelled, errorSummary: "用户已取消任务")
+        }
+
+        let fm = FileManager.default
+
+        // 混编前置校验：Flutter
+        if request.techStack == .flutter {
+            let genXcconfig = URL(fileURLWithPath: request.iosProjectDirectory).appendingPathComponent("Flutter/Generated.xcconfig").path
+            if !fm.fileExists(atPath: genXcconfig) {
+                callbacks.onStageChange(.prepare, "正在执行 flutter pub get 初始化混编配置...")
+                emit(.warning, "⚠️ 未检测到 ios/Flutter/Generated.xcconfig，自动执行 flutter pub get...")
+                let res = await ShellRunner.stream(
+                    executable: "/bin/zsh",
+                    arguments: ["-c", "flutter pub get"],
+                    workingDirectory: request.projectRootPath,
+                    cancellationBox: cancellationBox
+                ) { line, isErr in
+                    emit(isErr ? .warning : .info, "[flutter] \(line)")
+                }
+                if !res.succeeded {
+                    emit(.error, "❌ flutter pub get 失败，无法继续编译")
+                    return finishRecord(status: .failed, errorSummary: "Flutter 依赖初始化失败")
+                }
+            }
+        }
+
+        // CocoaPods 完整性校验与自动修复（位于 iosProjectDirectory 下）
+        var didRepairPods = false
+        let podfilePath = URL(fileURLWithPath: request.iosProjectDirectory).appendingPathComponent("Podfile").path
+        if fm.fileExists(atPath: podfilePath) {
+            let podsPbx = URL(fileURLWithPath: request.iosProjectDirectory).appendingPathComponent("Pods/Pods.xcodeproj/project.pbxproj").path
+            let podLock = URL(fileURLWithPath: request.iosProjectDirectory).appendingPathComponent("Podfile.lock").path
+            let manifestLock = URL(fileURLWithPath: request.iosProjectDirectory).appendingPathComponent("Pods/Manifest.lock").path
+
+            let lockMismatch: Bool = {
+                guard let a = try? String(contentsOfFile: podLock, encoding: .utf8),
+                      let b = try? String(contentsOfFile: manifestLock, encoding: .utf8) else {
+                    return true
+                }
+                return a != b
+            }()
+
+            if !fm.fileExists(atPath: podsPbx) || lockMismatch {
+                callbacks.onStageChange(.prepare, "检测到 CocoaPods 不完整，正在执行 pod install...")
+                emit(.warning, "⚠️ 检测到 CocoaPods 依赖不完整或锁文件不一致，正在自动执行 pod install...")
+                let podRes = await ShellRunner.stream(
+                    executable: "/bin/zsh",
+                    arguments: ["-c", "env -u BUNDLE_GEMFILE -u RUBYOPT pod install"],
+                    workingDirectory: request.iosProjectDirectory,
+                    cancellationBox: cancellationBox
+                ) { line, isErr in
+                    emit(isErr ? .warning : .info, "[pod] \(line)")
+                }
+                if cancellationBox.isCancelled {
+                    return finishRecord(status: .cancelled, errorSummary: "在 pod install 阶段被取消")
+                }
+                if podRes.succeeded {
+                    didRepairPods = true
+                    emit(.success, "✅ CocoaPods 依赖修复完成")
+                } else {
+                    emit(.error, "❌ pod install 执行失败 (exit=\(podRes.exitCode))")
+                    return finishRecord(status: .failed, errorSummary: "CocoaPods 依赖修复失败")
+                }
+            } else {
+                emit(.success, "✅ CocoaPods 依赖完整性校验通过")
+            }
+        }
+
+        callbacks.onProgress(0.14)
+
+        // 可选：自动自增 Build 号
+        if request.autoIncrementBuild {
+            let nextStr = String((Int(effectiveBuildNumber) ?? 0) + 1)
+            let updated = await ProjectScanner.updateVersionAndBuild(
+                projectRoot: request.projectRootPath,
+                xcodeprojPath: request.xcodeprojPath,
+                newVersion: nil,
+                newBuild: nextStr
+            )
+            if updated {
+                effectiveBuildNumber = nextStr
+                emit(.success, "🔢 Build 号已自动自增为：\(effectiveBuildNumber)")
+            }
+        }
+
+        // 准备软件专属沙盒 IPA 存储目录
+        do {
+            try fm.createDirectory(atPath: request.managedVaultDirectory, withIntermediateDirectories: true)
+        } catch {
+            emit(.error, "❌ 无法创建软件产物目录：\(error.localizedDescription)")
+            return finishRecord(status: .failed, errorSummary: "创建软件存储目录失败")
+        }
+
+        let workTempDir = fm.temporaryDirectory.appendingPathComponent("IPABuilder-\(UUID().uuidString)")
+        try? fm.createDirectory(at: workTempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workTempDir) }
+
+        let archivePath = workTempDir.appendingPathComponent("\(request.scheme).xcarchive").path
+
+        // MARK: - Stage 2: 编译归档 (xcodebuild archive)
+        callbacks.onStageChange(.archive, "正在执行 xcodebuild archive 编译源码...")
+        callbacks.onProgress(0.20)
+
+        var archiveArgs: [String] = []
+        if let ws = request.workspacePath, !ws.isEmpty {
+            archiveArgs += ["-workspace", ws]
+        } else if let proj = request.xcodeprojPath, !proj.isEmpty {
+            archiveArgs += ["-project", proj]
+        } else {
+            emit(.error, "❌ 缺少 .xcworkspace 或 .xcodeproj 路径")
+            return finishRecord(status: .failed, errorSummary: "缺少有效工程容器")
+        }
+
+        archiveArgs += [
+            "-scheme", request.scheme,
+            "-configuration", request.configuration,
+            "-destination", "generic/platform=iOS",
+            "-archivePath", archivePath
+        ]
+
+        // 签名模式参数注入：支持无 Apple 账号登录的手动证书与描述文件签名！
+        let isManualSigning = request.signingMode == .manual
+        if isManualSigning {
+            archiveArgs.append("CODE_SIGN_STYLE=Manual")
+            if !request.manualSigningIdentityName.isEmpty {
+                archiveArgs.append("CODE_SIGN_IDENTITY=\(request.manualSigningIdentityName)")
+            }
+            if let profile = request.manualProfile {
+                archiveArgs.append("PROVISIONING_PROFILE_SPECIFIER=\(profile.name)")
+                if !profile.teamID.isEmpty {
+                    archiveArgs.append("DEVELOPMENT_TEAM=\(profile.teamID)")
+                }
+                emit(.info, "🔐 使用手动签名：证书「\(request.manualSigningIdentityName)」+ 描述文件「\(profile.name)」")
+            }
+        } else {
+            if request.signingMode == .automatic {
+                archiveArgs.append("CODE_SIGN_STYLE=Automatic")
+            }
+            if request.allowProvisioningUpdates {
+                archiveArgs.append("-allowProvisioningUpdates")
+            }
+        }
+
+        for token in parseExtraArgs(request.extraXcodebuildArgs) where !archiveArgs.contains(token) {
+            archiveArgs.append(token)
+        }
+
+        if request.cleanBeforeBuild || didRepairPods {
+            archiveArgs.append("clean")
+        }
+        archiveArgs.append("archive")
+
+        let progressTracker = ArchiveProgressTracker(onUpdate: { progress, subtitle in
+            callbacks.onProgress(progress)
+            if let subtitle {
+                callbacks.onStageChange(.archive, subtitle)
+            }
+        })
+
+        emit(.command, "$ xcodebuild \(archiveArgs.joined(separator: " "))")
+        let archiveRes = await ShellRunner.stream(
+            executable: "/usr/bin/xcodebuild",
+            arguments: archiveArgs,
+            workingDirectory: request.iosProjectDirectory,
+            cancellationBox: cancellationBox
+        ) { line, isErr in
+            progressTracker.observe(line: line)
+            emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
+        }
+
+        if cancellationBox.isCancelled {
+            emit(.warning, "🛑 打包任务已被用户取消")
+            return finishRecord(status: .cancelled, errorSummary: "用户已取消编译任务")
+        }
+
+        guard archiveRes.succeeded, fm.fileExists(atPath: archivePath) else {
+            let summary = collectedErrors.summary() ?? "xcodebuild archive 编译失败 (exit=\(archiveRes.exitCode))"
+            emit(.error, "❌ Archive 编译归档失败：\(summary)")
+            return finishRecord(status: .failed, errorSummary: summary)
+        }
+        callbacks.onProgress(0.66)
+        emit(.success, "✅ Archive 编译归档成功")
+
+        // MARK: - Stage 3: 导出封装 IPA 到软件沙盒产物目录
+        callbacks.onStageChange(.exportIPA, "正在封装并签名 IPA 安装包...")
+        callbacks.onProgress(0.70)
+
+        let baseFileName = request.namingRule.resolveFileName(
+            appName: request.projectName,
+            version: request.marketingVersion,
+            build: effectiveBuildNumber,
+            branch: request.gitBranch,
+            packType: request.packagingType
+        )
+        let finalIPAPath = resolveUniqueIPAPath(in: request.managedVaultDirectory, preferredName: baseFileName)
+
+        var exportedSuccessfully = false
+
+        // Dev 包极速封装模式
+        if request.packagingType == .development && request.fastPackForDev {
+            if let appURL = findAppBundle(inArchive: archivePath) {
+                let embeddedProfile = appURL.appendingPathComponent("embedded.mobileprovision").path
+                let verifyRes = await ShellRunner.run(
+                    executable: "/usr/bin/codesign",
+                    arguments: ["--verify", "--deep", "--strict", appURL.path]
+                )
+                if fm.fileExists(atPath: embeddedProfile) && verifyRes.succeeded {
+                    callbacks.onStageChange(.exportIPA, "签名校验通过，正在极速封装 Dev IPA...")
+                    emit(.info, "⚡ 签名与描述文件校验通过，启用极速 IPA 封装模式...")
+                    let payloadRoot = workTempDir.appendingPathComponent("FastPayload")
+                    let payloadDir = payloadRoot.appendingPathComponent("Payload")
+                    try? fm.createDirectory(at: payloadDir, withIntermediateDirectories: true)
+
+                    let cpRes = await ShellRunner.run(
+                        executable: "/bin/cp",
+                        arguments: ["-a", appURL.path, payloadDir.path + "/"]
+                    )
+                    if cpRes.succeeded {
+                        let zipRes = await ShellRunner.run(
+                            executable: "/usr/bin/zip",
+                            arguments: ["-qry", finalIPAPath, "Payload"],
+                            workingDirectory: payloadRoot.path
+                        )
+                        if zipRes.succeeded && fm.fileExists(atPath: finalIPAPath) {
+                            exportedSuccessfully = true
+                            emit(.success, "⚡ 极速封装完成：\(URL(fileURLWithPath: finalIPAPath).lastPathComponent)")
+                        }
+                    }
+                } else {
+                    emit(.warning, "⚠️ 极速封装签名条件未满足，自动回退至标准 xcodebuild -exportArchive...")
+                }
+            }
+        }
+
+        // 标准 xcodebuild -exportArchive
+        if !exportedSuccessfully {
+            let exportOptionsURL = workTempDir.appendingPathComponent("ExportOptions.plist")
+            let exportOutputDir = workTempDir.appendingPathComponent("Exported")
+            try? fm.createDirectory(at: exportOutputDir, withIntermediateDirectories: true)
+
+            do {
+                try writeExportOptionsPlist(to: exportOptionsURL, request: request)
+            } catch {
+                emit(.error, "❌ 生成 ExportOptions.plist 失败：\(error.localizedDescription)")
+                return finishRecord(status: .failed, errorSummary: "生成导出配置失败")
+            }
+
+            var exportArgs = [
+                "-exportArchive",
+                "-archivePath", archivePath,
+                "-exportPath", exportOutputDir.path,
+                "-exportOptionsPlist", exportOptionsURL.path
+            ]
+            if !isManualSigning && request.allowProvisioningUpdates {
+                exportArgs.append("-allowProvisioningUpdates")
+            }
+
+            callbacks.onStageChange(.exportIPA, "正在执行 xcodebuild -exportArchive...")
+            emit(.command, "$ xcodebuild \(exportArgs.joined(separator: " "))")
+            let exportRes = await ShellRunner.stream(
+                executable: "/usr/bin/xcodebuild",
+                arguments: exportArgs,
+                workingDirectory: request.iosProjectDirectory,
+                cancellationBox: cancellationBox
+            ) { line, isErr in
+                emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
+            }
+
+            if cancellationBox.isCancelled {
+                return finishRecord(status: .cancelled, errorSummary: "在导出 IPA 阶段被取消")
+            }
+
+            guard exportRes.succeeded else {
+                let summary = collectedErrors.summary() ?? "xcodebuild -exportArchive 导出失败 (exit=\(exportRes.exitCode))"
+                emit(.error, "❌ 导出 IPA 失败：\(summary)")
+                return finishRecord(status: .failed, errorSummary: summary)
+            }
+
+            if let producedIPA = findFirstIPA(in: exportOutputDir.path) {
+                try? fm.removeItem(atPath: finalIPAPath)
+                do {
+                    try fm.moveItem(atPath: producedIPA, toPath: finalIPAPath)
+                    exportedSuccessfully = true
+                    emit(.success, "📦 标准导出 IPA 完成：\(URL(fileURLWithPath: finalIPAPath).lastPathComponent)")
+                } catch {
+                    emit(.error, "❌ 保存 IPA 至软件产物目录失败：\(error.localizedDescription)")
+                    return finishRecord(status: .failed, errorSummary: "保存 IPA 文件失败")
+                }
+            } else {
+                emit(.error, "❌ 导出完成但未在输出目录找到 .ipa 文件")
+                return finishRecord(status: .failed, errorSummary: "未找到导出的 .ipa 文件")
+            }
+        }
+
+        callbacks.onProgress(0.82)
+        let ipaSize: Int64 = (try? fm.attributesOfItem(atPath: finalIPAPath)[.size] as? Int64) ?? 0
+        let formattedSize = ByteCountFormatter.string(fromByteCount: ipaSize, countStyle: .file)
+        emit(.success, "🎉 IPA 已归档至软件沙盒目录：\(finalIPAPath) (\(formattedSize))")
+
+        // MARK: - Stage 4: 云端分发上传
+        callbacks.onStageChange(.distribute, "正在上传安装包至云端分发平台...")
+        var distOutcomes: [DistributionOutcome] = []
+        let enabledDists = request.distributions.filter { $0.isEnabled && $0.isConfigured }
+
+        if enabledDists.isEmpty {
+            emit(.info, "📁 未勾选云端分发渠道，IPA 已安全保存在软件产物库中（支持随时导出）")
+        } else {
+            for (idx, dist) in enabledDists.enumerated() {
+                if cancellationBox.isCancelled { break }
+                callbacks.onStageChange(.distribute, "正在上传至 \(dist.name) (\(idx + 1)/\(enabledDists.count))...")
+                let outcome = await DistributionService.distribute(
+                    ipaPath: finalIPAPath,
+                    bundleID: request.bundleIdentifier,
+                    appName: request.appDisplayName,
+                    version: request.marketingVersion,
+                    buildNumber: effectiveBuildNumber,
+                    changelog: request.changelog,
+                    profile: dist,
+                    onLog: emit
+                )
+                distOutcomes.append(outcome)
+                if !outcome.succeeded {
+                    emit(.error, "❌ [\(dist.name)] 分发失败：\(outcome.message)")
+                }
+            }
+        }
+        callbacks.onProgress(0.92)
+
+        // MARK: - Stage 5: 办公群机器人通知
+        callbacks.onStageChange(.notify, "正在向群机器人推送构建消息...")
+        var botOutcomes: [BotNotificationOutcome] = []
+        let enabledBots = request.bots.filter { $0.isEnabled && $0.isConfigured }
+
+        if enabledBots.isEmpty {
+            emit(.info, "🔕 未勾选群机器人，跳过消息推送")
+        } else {
+            let durationSec = Int(max(0, Date().timeIntervalSince(startedAt)))
+            let mins = durationSec / 60
+            let secs = durationSec % 60
+            let durationText = mins > 0 ? "\(mins)分\(secs)秒" : "\(secs)秒"
+            let primaryLink = distOutcomes.first(where: { $0.succeeded && ($0.downloadURL?.isEmpty == false) })?.downloadURL
+
+            let context = BotMessageContext(
+                appName: request.appDisplayName,
+                bundleID: request.bundleIdentifier,
+                version: request.marketingVersion,
+                buildNumber: effectiveBuildNumber,
+                branch: request.gitBranch,
+                packType: request.packagingType.title,
+                configuration: request.configuration,
+                ipaSize: formattedSize,
+                duration: durationText,
+                changelog: request.changelog,
+                downloadURL: primaryLink,
+                succeeded: true,
+                errorSummary: nil
+            )
+
+            for bot in enabledBots {
+                emit(.info, "🔔 正在向「\(bot.name)」(\(bot.platform.shortTitle)) 发送打包通知...")
+                let outcome = await BotNotifierService.send(bot: bot, context: context)
+                botOutcomes.append(outcome)
+                if outcome.succeeded {
+                    emit(.success, "✅ \(outcome.message) (\(bot.name))")
+                } else {
+                    emit(.warning, "⚠️ \(outcome.message) (\(bot.name))")
+                }
+            }
+        }
+
+        callbacks.onProgress(1.0)
+        let anyDistFailed = distOutcomes.contains(where: { !$0.succeeded })
+        emit(anyDistFailed ? .warning : .success, anyDistFailed ? "⚠️ IPA 已生成，但部分分发渠道上传失败" : "✨ 全部打包与分发流程已顺利完成！")
+
+        return finishRecord(
+            status: .succeeded,
+            ipaPath: finalIPAPath,
+            ipaSize: ipaSize,
+            errorSummary: anyDistFailed ? "IPA 已生成，但部分分发上传失败" : nil,
+            distOutcomes: distOutcomes,
+            botOutcomes: botOutcomes
+        )
+    }
+
+    // MARK: - Helpers
+
+    /// 若同名文件已存在，自动生成简洁序号后缀（如 App_1.0.0_dev_2.ipa），防止覆盖历史产物
+    private static func resolveUniqueIPAPath(in directory: String, preferredName: String) -> String {
+        let fm = FileManager.default
+        let dirURL = URL(fileURLWithPath: directory)
+        let candidate = dirURL.appendingPathComponent(preferredName)
+        if !fm.fileExists(atPath: candidate.path) {
+            return candidate.path
+        }
+        let stem = candidate.deletingPathExtension().lastPathComponent
+        let ext = candidate.pathExtension
+        for idx in 2...999 {
+            let next = dirURL.appendingPathComponent("\(stem)_\(idx).\(ext)")
+            if !fm.fileExists(atPath: next.path) {
+                return next.path
+            }
+        }
+        return candidate.path
+    }
+
+    private static func writeExportOptionsPlist(to url: URL, request: BuildRequest) throws {
+        let isManual = request.signingMode == .manual || (request.signingMode == .projectDefault && request.projectDefaultSignStyle.lowercased() == "manual")
+        var dict: [String: Any] = [
+            "method": request.packagingType.exportMethod,
+            "signingStyle": isManual ? "manual" : "automatic",
+            "compileBitcode": false,
+            "stripSwiftSymbols": true,
+            "uploadSymbols": request.includeSymbols
+        ]
+        let effectiveTeam: String = {
+            if let profTeam = request.manualProfile?.teamID, !profTeam.isEmpty {
+                return profTeam
+            }
+            return request.developmentTeam
+        }()
+        if !effectiveTeam.isEmpty {
+            dict["teamID"] = effectiveTeam
+        }
+        if request.packagingType == .testFlight {
+            dict["manageAppVersionAndBuildNumber"] = false
+        }
+        if isManual {
+            if !request.manualSigningIdentityName.isEmpty {
+                dict["signingCertificate"] = request.manualSigningIdentityName
+            }
+            if let prof = request.manualProfile, !request.bundleIdentifier.isEmpty {
+                dict["provisioningProfiles"] = [request.bundleIdentifier: prof.name]
+            }
+        }
+        let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+        try data.write(to: url)
+    }
+
+    private static func findAppBundle(inArchive archivePath: String) -> URL? {
+        let appsDir = URL(fileURLWithPath: archivePath).appendingPathComponent("Products/Applications")
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: appsDir.path) else {
+            return nil
+        }
+        guard let appName = entries.first(where: { $0.hasSuffix(".app") }) else { return nil }
+        return appsDir.appendingPathComponent(appName)
+    }
+
+    private static func findFirstIPA(in dirPath: String) -> String? {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dirPath) else { return nil }
+        guard let name = entries.first(where: { $0.lowercased().hasSuffix(".ipa") }) else { return nil }
+        return URL(fileURLWithPath: dirPath).appendingPathComponent(name).path
+    }
+
+    private static func parseExtraArgs(_ raw: String) -> [String] {
+        raw.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { !$0.isEmpty }
+    }
+
+    private static func classifyXcodebuildLine(_ line: String, isStdErr: Bool) -> BuildLogLevel {
+        let lower = line.lowercased()
+        if lower.contains(" error:") || lower.hasPrefix("error:") || lower.contains("** archive failed **") || lower.contains("** export failed **") || lower.contains("fatal error:") {
+            return .error
+        }
+        if lower.contains(" warning:") || lower.hasPrefix("warning:") {
+            return .warning
+        }
+        if lower.contains("** archive succeeded **") || lower.contains("** export succeeded **") {
+            return .success
+        }
+        return isStdErr && lower.contains("failed") ? .error : .info
+    }
+}
+
+/// 根据 xcodebuild 编译阶段实时估算平滑进度（0.20 -> 0.65）
+nonisolated private final class ArchiveProgressTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var progress: Double = 0.20
+    private var lastSubtitle: String = ""
+    private let onUpdate: @Sendable (Double, String?) -> Void
+
+    init(onUpdate: @escaping @Sendable (Double, String?) -> Void) {
+        self.onUpdate = onUpdate
+    }
+
+    func observe(line: String) {
+        var newProgress: Double?
+        var newSubtitle: String?
+
+        lock.lock()
+        if line.contains("CompileSwift") || line.contains("CompileC") {
+            progress = min(0.54, progress + 0.004)
+            newProgress = progress
+            if lastSubtitle != "正在编译源码..." {
+                lastSubtitle = "正在编译源码..."
+                newSubtitle = lastSubtitle
+            }
+        } else if line.contains("Ld ") || line.contains("LinkStoryboards") {
+            if progress < 0.56 { progress = 0.56 }
+            newProgress = progress
+            if lastSubtitle != "正在链接二进制目标..." {
+                lastSubtitle = "正在链接二进制目标..."
+                newSubtitle = lastSubtitle
+            }
+        } else if line.contains("CodeSign ") || line.contains("ProcessProductPackaging") {
+            if progress < 0.61 { progress = 0.61 }
+            newProgress = progress
+            if lastSubtitle != "正在执行代码签名与描述文件嵌入..." {
+                lastSubtitle = "正在执行代码签名与描述文件嵌入..."
+                newSubtitle = lastSubtitle
+            }
+        } else if line.contains("Touch ") || line.contains("Validate ") {
+            if progress < 0.64 { progress = 0.64 }
+            newProgress = progress
+            if lastSubtitle != "正在验证归档产物..." {
+                lastSubtitle = "正在验证归档产物..."
+                newSubtitle = lastSubtitle
+            }
+        }
+        lock.unlock()
+
+        if let p = newProgress {
+            onUpdate(p, newSubtitle)
+        }
+    }
+}
+
+nonisolated private final class ErrorCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var errors: [String] = []
+
+    func append(_ line: String) {
+        lock.lock()
+        if errors.count < 12 { errors.append(line) }
+        lock.unlock()
+    }
+
+    func summary() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !errors.isEmpty else { return nil }
+        return errors.prefix(3).joined(separator: "\n")
+    }
+}
+
+nonisolated private final class SnippetCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    private let maxLines = 180
+
+    func append(_ line: String) {
+        lock.lock()
+        lines.append(line)
+        if lines.count > maxLines { lines.removeFirst(lines.count - maxLines) }
+        lock.unlock()
+    }
+
+    func snapshot() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return lines.joined(separator: "\n")
+    }
+}

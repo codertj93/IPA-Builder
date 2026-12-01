@@ -1,0 +1,198 @@
+import SwiftUI
+import AppKit
+
+struct SettingsView: View {
+    @Bindable var store: AppStore
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                // 1. 外观主题设置（白天 / 夜间 / 跟随系统）
+                SurfaceCard {
+                    VStack(alignment: .leading, spacing: 12) {
+                        SectionHeaderRow(
+                            title: "外观与主题设置",
+                            subtitle: "支持白天、夜间以及跟随 macOS 系统外观自动切换",
+                            icon: "paintbrush.fill"
+                        )
+                        Divider()
+                        HStack(spacing: 12) {
+                            ForEach(AppThemeMode.allCases) { mode in
+                                themeCard(mode: mode)
+                            }
+                        }
+                    }
+                }
+
+                // 2. 软件专属沙盒 IPA 存储目录管理
+                SurfaceCard {
+                    VStack(alignment: .leading, spacing: 12) {
+                        SectionHeaderRow(
+                            title: "软件沙盒产物存储库",
+                            subtitle: "所有打包生成的 IPA 均统一归档于此，整洁隔离且可随时导出或访问",
+                            icon: "archivebox.fill"
+                        ) {
+                            Button {
+                                store.openManagedVaultFolder()
+                            } label: {
+                                Label("在 Finder 中打开", systemImage: "folder")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Divider()
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(store.toolchainInfo.managedVaultPath.isEmpty ? ProjectScanner.managedArchivesRootDirectory() : store.toolchainInfo.managedVaultPath)
+                                    .font(AppFont.monoSmall)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                let sizeStr = ByteCountFormatter.string(fromByteCount: store.toolchainInfo.managedVaultSizeBytes, countStyle: .file)
+                                Text("当前产物库磁盘占用：\(sizeStr)")
+                                    .font(AppFont.bodyMedium)
+                            }
+                            Spacer()
+                        }
+                    }
+                }
+
+                // 3. 本机工具链与跨端混编环境自检
+                SurfaceCard {
+                    VStack(alignment: .leading, spacing: 12) {
+                        SectionHeaderRow(
+                            title: "本机 iOS 与混编工具链诊断",
+                            subtitle: "自动检测 Xcode、altool、Git、CocoaPods、Flutter、Node.js 与签名环境",
+                            icon: "stethoscope"
+                        ) {
+                            Button {
+                                Task { await store.refreshToolchain() }
+                            } label: {
+                                if store.isRefreshingToolchain {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Label("重新检测", systemImage: "arrow.clockwise")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Divider()
+                        Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 10) {
+                            envRow("Xcode 版本", value: store.toolchainInfo.xcodeVersion, ok: store.toolchainInfo.hasXcodebuild)
+                            envRow("TestFlight altool", value: store.toolchainInfo.hasAltool ? "已就绪" : "未找到", ok: store.toolchainInfo.hasAltool)
+                            envRow("Git 版本控制", value: store.toolchainInfo.hasGit ? "已安装" : "未安装", ok: store.toolchainInfo.hasGit)
+                            envRow("CocoaPods", value: store.toolchainInfo.hasCocoaPods ? "v\(store.toolchainInfo.cocoaPodsVersion)" : "未安装（原生非必需）", ok: store.toolchainInfo.hasCocoaPods)
+                            envRow("Flutter SDK", value: store.toolchainInfo.hasFlutter ? store.toolchainInfo.flutterVersion : "未安装（Flutter 混编需要）", ok: store.toolchainInfo.hasFlutter)
+                            envRow("Node.js (RN)", value: store.toolchainInfo.hasNode ? store.toolchainInfo.nodeVersion : "未安装（RN 混编需要）", ok: store.toolchainInfo.hasNode)
+                            envRow("本机签名证书", value: "\(store.toolchainInfo.signingIdentityCount) 个有效签名证书", ok: store.toolchainInfo.signingIdentityCount > 0)
+                            envRow("本地描述文件", value: "\(store.toolchainInfo.provisioningProfileCount) 个 .mobileprovision", ok: store.toolchainInfo.provisioningProfileCount > 0)
+                        }
+                        .font(AppFont.body)
+                    }
+                }
+
+                // 4. 关于
+                SurfaceCard {
+                    HStack(spacing: 14) {
+                        if let icon = NSApp.applicationIconImage {
+                            Image(nsImage: icon)
+                                .resizable()
+                                .interpolation(.high)
+                                .frame(width: 48, height: 48)
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("IPA Builder · 开源 macOS iOS 打包与分发工作台")
+                                .font(AppFont.sectionTitle)
+                            Text("纯原生 SwiftUI 构建，支持原生/Flutter/React Native 工程动态体检、自动与手动证书签名、沙盒产物管理与主流办公群机器人推送。")
+                                .font(AppFont.secondary)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    private func themeCard(mode: AppThemeMode) -> some View {
+        let isSelected = store.themeMode == mode
+        return Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                store.themeMode = mode
+            }
+        } label: {
+            VStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(previewBackground(for: mode))
+                        .frame(height: 52)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                        )
+                    Image(systemName: mode.iconName)
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(previewIconColor(for: mode))
+                }
+                HStack(spacing: 4) {
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Text(mode.title)
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(.primary)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.03))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(0.08), lineWidth: isSelected ? 1.5 : 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func previewBackground(for mode: AppThemeMode) -> AnyShapeStyle {
+        switch mode {
+        case .light:
+            return AnyShapeStyle(LinearGradient(colors: [Color(white: 0.97), Color(white: 0.91)], startPoint: .top, endPoint: .bottom))
+        case .dark:
+            return AnyShapeStyle(LinearGradient(colors: [Color(red: 0.11, green: 0.14, blue: 0.24), Color(red: 0.06, green: 0.08, blue: 0.15)], startPoint: .top, endPoint: .bottom))
+        case .system:
+            return AnyShapeStyle(LinearGradient(colors: [Color(white: 0.94), Color(red: 0.10, green: 0.14, blue: 0.24)], startPoint: .leading, endPoint: .trailing))
+        }
+    }
+
+    private func previewIconColor(for mode: AppThemeMode) -> Color {
+        switch mode {
+        case .light: return .orange
+        case .dark: return .cyan
+        case .system: return .accentColor
+        }
+    }
+
+    private func envRow(_ label: String, value: String, ok: Bool) -> some View {
+        GridRow {
+            Text(label)
+                .foregroundStyle(.secondary)
+                .frame(width: 128, alignment: .leading)
+            HStack(spacing: 7) {
+                Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                    .foregroundStyle(ok ? .green : .orange)
+                Text(value)
+                    .font(AppFont.monoSmall)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+    }
+}

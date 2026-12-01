@@ -1,0 +1,226 @@
+import Foundation
+
+/// 规范、简短、无冗余的 IPA 命名规则
+nonisolated enum IPANamingRule: String, CaseIterable, Identifiable, Codable, Sendable, Hashable {
+    case appVersionChannel
+    case branchChannel
+    case appVersionBuild
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .appVersionChannel: return "应用名_版本_类型 (推荐)"
+        case .branchChannel: return "分支名_类型"
+        case .appVersionBuild: return "应用名_版本_Build"
+        }
+    }
+
+    var example: String {
+        switch self {
+        case .appVersionChannel: return "App_1.0.0_dev.ipa"
+        case .branchChannel: return "main_dev.ipa"
+        case .appVersionBuild: return "App_1.0.0_b12.ipa"
+        }
+    }
+
+    /// 生成规范简短的 IPA 文件名（自动清理特殊字符并限制单段长度，杜绝过长与冗余）
+    func resolveFileName(
+        appName: String,
+        version: String,
+        build: String,
+        branch: String,
+        packType: PackagingType
+    ) -> String {
+        let cleanToken: (String, Int) -> String = { raw, maxLen in
+            let asciiSafe = raw
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "/", with: "-")
+                .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "-{2,}", with: "-", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "._-"))
+            let truncated = asciiSafe.count > maxLen ? String(asciiSafe.prefix(maxLen)) : asciiSafe
+            return truncated
+        }
+
+        let safeApp = {
+            let token = cleanToken(appName, 20)
+            return token.isEmpty ? "iOSApp" : token
+        }()
+        let safeVer = {
+            let token = cleanToken(version, 14)
+            return token.isEmpty ? "1.0" : token
+        }()
+        let safeBuild = {
+            let token = cleanToken(build, 8)
+            return token.isEmpty ? "1" : token
+        }()
+        let safeBranch = {
+            let b = (branch.isEmpty || branch == "HEAD") ? safeApp : branch
+            let token = cleanToken(b, 22)
+            return token.isEmpty ? safeApp : token
+        }()
+        let channel = packType.fileSlug
+
+        let stem: String
+        switch self {
+        case .appVersionChannel:
+            stem = "\(safeApp)_\(safeVer)_\(channel)"
+        case .branchChannel:
+            stem = "\(safeBranch)_\(channel)"
+        case .appVersionBuild:
+            stem = "\(safeApp)_\(safeVer)_b\(safeBuild)"
+        }
+        return "\(stem).ipa"
+    }
+}
+
+nonisolated enum BuildStage: Int, CaseIterable, Identifiable, Codable, Sendable {
+    case prepare = 0
+    case archive = 1
+    case exportIPA = 2
+    case distribute = 3
+    case notify = 4
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .prepare: return "环境检查"
+        case .archive: return "编译归档"
+        case .exportIPA: return "封装 IPA"
+        case .distribute: return "云端分发"
+        case .notify: return "群通知"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .prepare: return "checkmark.shield"
+        case .archive: return "hammer"
+        case .exportIPA: return "shippingbox"
+        case .distribute: return "icloud.and.arrow.up"
+        case .notify: return "bell.and.waves.left.and.right"
+        }
+    }
+}
+
+nonisolated enum BuildLogLevel: String, Codable, Sendable {
+    case info
+    case command
+    case success
+    case warning
+    case error
+}
+
+nonisolated struct BuildLogLine: Identifiable, Codable, Sendable, Hashable {
+    var id: UUID = UUID()
+    var timestamp: Date = Date()
+    var level: BuildLogLevel
+    var text: String
+}
+
+nonisolated enum BuildStatus: String, Codable, Sendable, Hashable {
+    case idle
+    case running
+    case succeeded
+    case failed
+    case cancelled
+
+    var title: String {
+        switch self {
+        case .idle: return "就绪"
+        case .running: return "打包中"
+        case .succeeded: return "打包成功"
+        case .failed: return "打包失败"
+        case .cancelled: return "已取消"
+        }
+    }
+}
+
+nonisolated struct BuildRequest: Sendable {
+    var projectID: UUID
+    var projectRootPath: String
+    var iosProjectDirectory: String
+    var techStack: ProjectTechStack
+    var workspacePath: String?
+    var xcodeprojPath: String?
+    var appDisplayName: String
+    var projectName: String
+    var bundleIdentifier: String
+    var scheme: String
+    var configuration: String
+    var packagingType: PackagingType
+
+    // 签名配置（支持自动 & 手动证书/描述文件）
+    var signingMode: SigningMode
+    var projectDefaultSignStyle: String
+    var developmentTeam: String
+    var manualSigningIdentityName: String
+    var manualProfile: ProvisioningProfileInfo?
+
+    var fastPackForDev: Bool
+    var cleanBeforeBuild: Bool
+    var autoIncrementBuild: Bool
+    var allowProvisioningUpdates: Bool
+    var includeSymbols: Bool
+    var extraXcodebuildArgs: String
+
+    /// 统一写入软件专属沙盒存储目录
+    var managedVaultDirectory: String
+    var namingRule: IPANamingRule
+    var marketingVersion: String
+    var buildNumber: String
+    var gitBranch: String
+    var changelog: String
+    var distributions: [DistributionProfile]
+    var bots: [BotConfig]
+}
+
+nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
+    var id: UUID = UUID()
+    var projectID: UUID
+    var projectName: String
+    var bundleIdentifier: String
+    var scheme: String
+    var configuration: String
+    var packagingType: PackagingType
+    var version: String
+    var buildNumber: String
+    var gitBranch: String
+    var changelog: String
+    var startedAt: Date
+    var finishedAt: Date
+    var status: BuildStatus
+    var ipaPath: String?
+    var ipaSizeBytes: Int64?
+    var errorSummary: String?
+    var distributionOutcomes: [DistributionOutcome] = []
+    var botOutcomes: [BotNotificationOutcome] = []
+    var logSnippet: String = ""
+
+    var durationSeconds: TimeInterval {
+        max(0, finishedAt.timeIntervalSince(startedAt))
+    }
+
+    var formattedDuration: String {
+        let total = Int(durationSeconds)
+        let mins = total / 60
+        let secs = total % 60
+        return mins > 0 ? "\(mins)分\(secs)秒" : "\(secs)秒"
+    }
+
+    var formattedFileSize: String {
+        guard let bytes = ipaSizeBytes, bytes > 0 else { return "--" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    var ipaFileName: String {
+        guard let ipaPath else { return "--" }
+        return URL(fileURLWithPath: ipaPath).lastPathComponent
+    }
+
+    var primaryDownloadURL: String? {
+        distributionOutcomes.first(where: { $0.succeeded && ($0.downloadURL?.isEmpty == false) })?.downloadURL
+    }
+}
