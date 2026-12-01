@@ -761,14 +761,33 @@ nonisolated enum ProjectScanner {
             }
         }
 
-        // 7. Git 工作区提示（仅提醒，不阻塞）
-        if scan.gitInfo.isGitRepo && scan.gitInfo.hasUncommittedChanges {
-            items.append(BuildReadinessItem(
-                id: "git-dirty",
-                title: "Git 工作区有未提交修改",
-                detail: "检测到 \(scan.gitInfo.modifiedFileCount) 个文件存在本地变更",
-                severity: .warning
-            ))
+        // 7. Git 工作区与远端同步提示（未提交 / 未拉取提醒）
+        if scan.gitInfo.isGitRepo {
+            if scan.gitInfo.hasOngoingGitOperation {
+                items.append(BuildReadinessItem(
+                    id: "git-ongoing-op",
+                    title: "Git 处于 Merge / Rebase 中间状态",
+                    detail: "检测到当前仓库存在未完成的合并或变基操作，直接编译可能包含冲突标记",
+                    severity: .warning
+                ))
+            }
+            if scan.gitInfo.behindCount > 0 {
+                let upstreamLabel = scan.gitInfo.upstreamBranch.isEmpty ? "远端分支" : scan.gitInfo.upstreamBranch
+                items.append(BuildReadinessItem(
+                    id: "git-behind",
+                    title: "有 \(scan.gitInfo.behindCount) 个远端提交未拉取",
+                    detail: "当前分支落后 \(upstreamLabel) 共 \(scan.gitInfo.behindCount) 个提交，建议先拉取最新代码再打包",
+                    severity: .warning
+                ))
+            }
+            if scan.gitInfo.hasUncommittedChanges {
+                items.append(BuildReadinessItem(
+                    id: "git-dirty",
+                    title: "Git 工作区有未提交修改",
+                    detail: "检测到 \(scan.gitInfo.modifiedFileCount) 处本地变更（\(scan.gitInfo.stagedOrModifiedCount) 处已修改、\(scan.gitInfo.untrackedCount) 个未跟踪）",
+                    severity: .warning
+                ))
+            }
         }
 
         let status: BuildReadinessStatus
@@ -1036,19 +1055,15 @@ nonisolated enum ProjectScanner {
     }
 
     private static func inspectGitRepository(at rootPath: String) async -> GitRepositoryInfo {
-        let check = await ShellRunner.run(executable: "/usr/bin/git", arguments: ["-C", rootPath, "rev-parse", "--is-inside-work-tree"])
-        guard check.succeeded, check.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true" else {
+        let wtStatus = await GitService.inspectWorkingTree(at: rootPath)
+        guard wtStatus.isGitRepo else {
             return GitRepositoryInfo(isGitRepo: false)
         }
 
-        async let branchTask = ShellRunner.run(executable: "/usr/bin/git", arguments: ["-C", rootPath, "rev-parse", "--abbrev-ref", "HEAD"])
-        async let statusTask = ShellRunner.run(executable: "/usr/bin/git", arguments: ["-C", rootPath, "status", "--porcelain"])
         async let remoteTask = ShellRunner.run(executable: "/usr/bin/git", arguments: ["-C", rootPath, "remote", "get-url", "origin"])
         async let tagTask = ShellRunner.run(executable: "/usr/bin/git", arguments: ["-C", rootPath, "describe", "--tags", "--abbrev=0"])
         async let historyTask = ShellRunner.run(executable: "/usr/bin/git", arguments: ["-C", rootPath, "log", "-15", "--pretty=format:%h\u{1F}%s\u{1F}%an\u{1F}%ar\u{1F}%ad", "--date=short"])
 
-        let branch = (await branchTask).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        let statusLines = (await statusTask).stdout.split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         let remoteURL = (await remoteTask).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         let latestTag = (await tagTask).succeeded ? (await tagTask).stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
 
@@ -1072,13 +1087,20 @@ nonisolated enum ProjectScanner {
 
         return GitRepositoryInfo(
             isGitRepo: true,
-            currentBranch: branch,
+            currentBranch: wtStatus.currentBranch,
             shortCommitHash: latest?.hash ?? "",
             latestCommitMessage: latest?.message ?? "",
             latestCommitAuthor: latest?.author ?? "",
             latestCommitDate: latest?.relativeDate ?? "",
-            hasUncommittedChanges: !statusLines.isEmpty,
-            modifiedFileCount: statusLines.count,
+            hasUncommittedChanges: wtStatus.hasUncommittedChanges,
+            modifiedFileCount: wtStatus.totalDirtyCount,
+            stagedOrModifiedCount: wtStatus.stagedOrModifiedCount,
+            untrackedCount: wtStatus.untrackedCount,
+            changedFiles: wtStatus.changedFiles,
+            upstreamBranch: wtStatus.upstreamBranch,
+            behindCount: wtStatus.behindCount,
+            aheadCount: wtStatus.aheadCount,
+            hasOngoingGitOperation: wtStatus.hasOngoingGitOperation,
             remoteURL: remoteURL,
             latestTag: latestTag,
             recentCommits: recentBulletLines,

@@ -65,6 +65,14 @@ nonisolated enum VaultPrunePolicy: Hashable, Sendable {
     }
 }
 
+nonisolated struct PreBuildGitAlertContext: Identifiable, Sendable, Hashable {
+    var id: UUID { projectID }
+    var projectID: UUID
+    var projectName: String
+    var rootPath: String
+    var status: GitWorkingTreeStatus
+}
+
 @Observable
 final class AppStore {
     var projects: [IOSProjectRecord] = []
@@ -105,8 +113,11 @@ final class AppStore {
     var changelogDraft: String = ""
     private var activeCancellationBox: ProcessCancellationBox?
 
-    // 打包前就绪度拦截弹窗
+    // 打包前就绪度拦截弹窗 & 打包前 Git 状态提醒弹窗
     var showReadinessBlockerSheet: Bool = false
+    var isCheckingPreBuildGit: Bool = false
+    var pendingPreBuildGitAlert: PreBuildGitAlertContext? = nil
+    var isOperatingGit: Bool = false
 
     // IPA 静态体检与双版本对比状态
     var ipaInspection: IPAInspectionResult?
@@ -125,6 +136,7 @@ final class AppStore {
     // UI 反馈
     var toastMessage: String?
     var toastIsError: Bool = false
+    var pendingDistributionFocusID: UUID? = nil
 
     private let storageURL: URL
     private let inMemoryOnly: Bool
@@ -269,6 +281,98 @@ final class AppStore {
         )
     }
 
+    /// 是否已配置并启用至少一个云端分发平台（群机器人推送依赖分发平台生成 iOS 在线安装链接）
+    var hasAnyConfiguredDistribution: Bool {
+        distributionProfiles.contains { $0.isEnabled && $0.isConfigured }
+    }
+
+    /// 返回当前工程实际生效的群机器人列表（强依赖云端分发通道：仅本地打包时不触发无安装链接的群推送）
+    func effectiveSelectedBots(for project: IOSProjectRecord) -> [BotConfig] {
+        guard effectiveSelectedDistribution(for: project) != nil else {
+            return []
+        }
+        return botConfigs.filter { project.selectedBotIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
+    }
+
+    /// 返回当前打包类型允许展示的分发渠道（严格按打包类型过滤：TestFlight 仅展示 TestFlight，内测/企业仅展示内测渠道）
+    func compatibleDistributions(for packagingType: PackagingType) -> [DistributionProfile] {
+        let allowed = Set(DistributionPlatform.supportedPlatforms(for: packagingType))
+        return distributionProfiles.filter { $0.isEnabled && allowed.contains($0.platform) }
+    }
+
+    /// 返回当前工程实际生效的分发渠道（若原选渠道已被禁用、未完善或与当前打包类型不兼容，则返回 nil 即「仅本地导出」）
+    func effectiveSelectedDistribution(for project: IOSProjectRecord) -> DistributionProfile? {
+        guard let distID = project.selectedDistributionID,
+              let profile = distributionProfiles.first(where: { $0.id == distID }),
+              profile.isEnabled,
+              profile.isConfigured,
+              profile.platform.compatibility(with: project.selectedPackagingType).compatible else {
+            return nil
+        }
+        return profile
+    }
+
+    /// 一键跳转到「分发与机器人」并聚焦/新建与当前打包类型匹配的分发渠道
+    func navigateToConfigureDistribution(for packagingType: PackagingType) {
+        let preferredPlatform: DistributionPlatform = (packagingType == .testFlight) ? .testFlight : .pgyer
+        if let existing = distributionProfiles.first(where: { $0.platform == preferredPlatform }) {
+            pendingDistributionFocusID = existing.id
+        } else {
+            let created = addDistributionProfile(platform: preferredPlatform)
+            pendingDistributionFocusID = created.id
+        }
+        navigate(to: .distribute)
+    }
+
+    /// 当工程处于手动签名模式时，按当前打包类型自动匹配最合适的本地证书与有效描述文件
+    private func autoMatchManualSigning(for project: inout IOSProjectRecord) {
+        guard project.signingMode == .manual, let scan = project.lastScan else { return }
+        let needsDistribution = project.selectedPackagingType != .development
+
+        // 1. 若当前证书为空或证书类型与当前打包类型不匹配，自动切换为匹配类型的本地证书
+        let currentCertMatches = !project.manualSigningIdentityName.isEmpty
+            && scan.signingIdentities.contains(where: { $0.name == project.manualSigningIdentityName && $0.isDistribution == needsDistribution })
+        if !currentCertMatches,
+           let matchedCert = scan.signingIdentities.first(where: { $0.isDistribution == needsDistribution }) {
+            project.manualSigningIdentityName = matchedCert.name
+        }
+
+        // 2. 若当前描述文件为空、已过期、类型不匹配或与新分支 Bundle ID 不匹配，优先从匹配当前 Bundle ID 的有效描述文件中自动挑选
+        let targetProfileType = project.selectedPackagingType.matchingProfileType
+        let currentProfileValid: Bool = {
+            guard let prof = scan.allLocalProfiles.first(where: { $0.uuid == project.manualProfileUUID }) else { return false }
+            let bundleOK = scan.bundleIdentifier.isEmpty || prof.matches(bundleIdentifier: scan.bundleIdentifier)
+            return !prof.isExpired && prof.profileType == targetProfileType && bundleOK
+        }()
+        if !currentProfileValid {
+            if let matchedProf = scan.matchedProfiles.first(where: { !$0.isExpired && $0.profileType == targetProfileType })
+                ?? scan.allLocalProfiles.first(where: { !$0.isExpired && $0.profileType == targetProfileType }) {
+                project.manualProfileUUID = matchedProf.uuid
+                if !matchedProf.teamID.isEmpty {
+                    project.manualTeamID = matchedProf.teamID
+                }
+            } else {
+                // 新分支若无任何匹配描述文件，清空旧分支遗留的无效 UUID，防止错误使用旧分支配置
+                if let existing = scan.allLocalProfiles.first(where: { $0.uuid == project.manualProfileUUID }),
+                   existing.isExpired || (!scan.bundleIdentifier.isEmpty && !existing.matches(bundleIdentifier: scan.bundleIdentifier)) {
+                    project.manualProfileUUID = ""
+                }
+            }
+        }
+    }
+
+    /// 清理单个工程中已失效或不兼容的分发渠道引用
+    private func sanitizeDistributionSelection(for project: inout IOSProjectRecord) {
+        guard let distID = project.selectedDistributionID else { return }
+        guard let profile = distributionProfiles.first(where: { $0.id == distID }),
+              profile.isEnabled,
+              profile.isConfigured,
+              profile.platform.compatibility(with: project.selectedPackagingType).compatible else {
+            project.selectedDistributionID = nil
+            return
+        }
+    }
+
     /// 动态计算指定工程在当前签名模式与当前所选打包类型下的实时就绪度
     func readinessReport(for project: IOSProjectRecord) -> BuildReadinessReport {
         guard let scan = project.lastScan else {
@@ -285,7 +389,7 @@ final class AppStore {
                 ]
             )
         }
-        return ProjectScanner.evaluateReadiness(
+        var report = ProjectScanner.evaluateReadiness(
             scan: scan,
             packagingType: project.selectedPackagingType,
             signingMode: project.signingMode,
@@ -293,6 +397,21 @@ final class AppStore {
             manualProfileUUID: project.manualProfileUUID,
             hasXcodebuild: toolchainInfo.hasXcodebuild || scan.readinessReport.items.first(where: { $0.id == "xcode" })?.severity == .passed
         )
+        // 若勾选了 TestFlight 云端上传，提前校验本机 altool 是否就绪（避免编译 5 分钟后上传阶段报错）
+        if let activeDist = effectiveSelectedDistribution(for: project),
+           activeDist.platform == .testFlight,
+           !toolchainInfo.hasAltool,
+           !inMemoryOnly {
+            report.items.append(BuildReadinessItem(
+                id: "altool-missing",
+                title: "缺少 TestFlight 上传工具 (altool)",
+                detail: "当前已选择自动上传至「\(activeDist.name)」，但本机未检测到 xcrun altool",
+                severity: .blocker,
+                suggestion: "请确认已安装完整版 Xcode，或暂时切换分发模式为「仅本地导出」"
+            ))
+            report.status = .blocked
+        }
+        return report
     }
 
     // MARK: - Toast
@@ -358,17 +477,18 @@ final class AppStore {
         persist()
     }
 
-    func rescanProject(id: UUID) async {
+    func rescanProject(id: UUID, afterBranchChange: Bool = false) async {
         guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
         let proj = projects[idx]
         scanningProjectIDs.insert(id)
         defer { scanningProjectIDs.remove(id) }
 
         do {
+            // 切换分支或拉取代码后，不做旧 Scheme/Config 强假设，全量重新探测新分支真实工程配置
             let result = try await ProjectScanner.scanProject(
                 at: proj.rootPath,
-                preferredScheme: proj.selectedScheme.isEmpty ? nil : proj.selectedScheme,
-                preferredConfiguration: proj.selectedConfiguration.isEmpty ? nil : proj.selectedConfiguration
+                preferredScheme: afterBranchChange || proj.selectedScheme.isEmpty ? nil : proj.selectedScheme,
+                preferredConfiguration: afterBranchChange || proj.selectedConfiguration.isEmpty ? nil : proj.selectedConfiguration
             )
 
             guard let freshIdx = projects.firstIndex(where: { $0.id == id }) else { return }
@@ -376,30 +496,62 @@ final class AppStore {
             projects[freshIdx].rootPath = result.projectRootPath
             projects[freshIdx].lastScan = result
 
-            if isFirstScan, let firstSupported = result.availablePackagingTypes.first(where: \.canPackage) {
+            // 1. 重算打包类型可用性：首次扫描或切换分支后若原打包类型在新分支下不可用，自动切为新分支支持的打包类型
+            let liveAvailabilities = packagingAvailabilities(for: projects[freshIdx])
+            let currentTypeStillSupported = liveAvailabilities.first(where: { $0.type == projects[freshIdx].selectedPackagingType })?.canPackage ?? false
+            if (isFirstScan || (afterBranchChange && !currentTypeStillSupported)),
+               let firstSupported = liveAvailabilities.first(where: \.canPackage) {
                 projects[freshIdx].selectedPackagingType = firstSupported.type
             }
 
+            // 2. 重校验 Scheme（若新分支移除了旧 Scheme，自动切换为新分支主 Scheme）
             if projects[freshIdx].selectedScheme.isEmpty || !result.allSchemes.contains(projects[freshIdx].selectedScheme) {
                 projects[freshIdx].selectedScheme = result.primarySchemes.first ?? result.allSchemes.first ?? ""
             }
+
+            // 3. 重校验 Build Configuration
             if projects[freshIdx].selectedConfiguration.isEmpty || !result.configurations.contains(projects[freshIdx].selectedConfiguration) {
-                if let avail = result.availablePackagingTypes.first(where: { $0.type == projects[freshIdx].selectedPackagingType }) {
+                if let avail = liveAvailabilities.first(where: { $0.type == projects[freshIdx].selectedPackagingType }),
+                   result.configurations.contains(avail.recommendedConfiguration) {
                     projects[freshIdx].selectedConfiguration = avail.recommendedConfiguration
                 } else {
                     projects[freshIdx].selectedConfiguration = result.configurations.first ?? "Debug"
                 }
             }
-            // 若手动签名尚未选定证书/描述文件，预填最匹配的一项方便一键切换
-            if projects[freshIdx].manualSigningIdentityName.isEmpty, let firstCert = result.signingIdentities.first {
-                projects[freshIdx].manualSigningIdentityName = firstCert.name
+
+            // 4. 重校验手动签名证书与描述文件（针对新分支可能的 Bundle ID / Team 变化重新匹配）
+            if projects[freshIdx].signingMode == .manual {
+                autoMatchManualSigning(for: &projects[freshIdx])
+            } else {
+                if projects[freshIdx].manualSigningIdentityName.isEmpty, let firstCert = result.signingIdentities.first {
+                    projects[freshIdx].manualSigningIdentityName = firstCert.name
+                }
+                if afterBranchChange || projects[freshIdx].manualProfileUUID.isEmpty {
+                    if let matched = result.matchedProfiles.first(where: { !$0.isExpired }) ?? result.allLocalProfiles.first(where: { !$0.isExpired }) {
+                        projects[freshIdx].manualProfileUUID = matched.uuid
+                    }
+                }
             }
-            if projects[freshIdx].manualProfileUUID.isEmpty, let firstProfile = result.matchedProfiles.first(where: { !$0.isExpired }) ?? result.allLocalProfiles.first(where: { !$0.isExpired }) {
-                projects[freshIdx].manualProfileUUID = firstProfile.uuid
+
+            // 5. 重校验分发渠道合法性（防止旧配置与新分支打包类型不兼容）
+            sanitizeDistributionSelection(for: &projects[freshIdx])
+
+            // 6. 切换分支后清空旧分支遗留的更新说明草稿与历史报错横幅，避免错发旧分支变更说明
+            if afterBranchChange && selectedProjectID == id {
+                changelogDraft = ""
+                if !isBuilding {
+                    buildStatus = .idle
+                    latestBuildError = nil
+                }
             }
 
             persist()
-            showToast("已完成「\(result.effectiveDisplayName)」全面扫描")
+            if afterBranchChange {
+                let branchLabel = result.gitInfo.currentBranch.isEmpty ? "目标分支" : result.gitInfo.currentBranch
+                showToast("已切换至「\(branchLabel)」并完成工程与配置全量重扫 (v\(result.marketingVersion))")
+            } else {
+                showToast("已完成「\(result.effectiveDisplayName)」全面扫描")
+            }
         } catch {
             showToast(error.localizedDescription, isError: true)
             if let freshIdx = projects.firstIndex(where: { $0.id == id }), projects[freshIdx].lastScan == nil {
@@ -418,8 +570,17 @@ final class AppStore {
         persist()
     }
 
+    func updateSigningMode(for projectID: UUID, to newMode: SigningMode) {
+        updateProject(projectID) { project in
+            project.signingMode = newMode
+            if newMode == .manual {
+                autoMatchManualSigning(for: &project)
+            }
+        }
+    }
+
     func updatePackagingType(for projectID: UUID, to newType: PackagingType) {
-        var clearedIncompatDistName: String? = nil
+        var toastNote: String? = nil
         updateProject(projectID) { project in
             project.selectedPackagingType = newType
             if let scan = project.lastScan,
@@ -427,29 +588,52 @@ final class AppStore {
                scan.configurations.contains(avail.recommendedConfiguration) {
                 project.selectedConfiguration = avail.recommendedConfiguration
             }
-            // 若原选中的分发渠道与新的打包类型不兼容（例如 TestFlight 与蒲公英互斥），自动取消选择
-            if let distID = project.selectedDistributionID,
-               let profile = distributionProfiles.first(where: { $0.id == distID }),
-               !profile.platform.compatibility(with: newType).compatible {
-                clearedIncompatDistName = profile.name
+
+            // 手动签名模式下，切换打包类型后自动匹配对应类型的证书与描述文件
+            if project.signingMode == .manual {
+                autoMatchManualSigning(for: &project)
+            }
+
+            // 严格按「先选打包类型 -> 分发方式可选」规则处理：
+            // 1. 若原选分发渠道与新打包类型不兼容（例如 TestFlight ↔ 蒲公英），安全回退为「仅本地打包（不上传）」
+            //    绝不擅自替用户勾选云端上传，由用户按本次发版需求自主决定是否上传
+            let currentDist = project.selectedDistributionID.flatMap { id in
+                distributionProfiles.first(where: { $0.id == id && $0.isEnabled && $0.isConfigured })
+            }
+            let currentCompatible = currentDist?.platform.compatibility(with: newType).compatible ?? false
+
+            if !currentCompatible && currentDist != nil {
+                project.selectedDistributionID = nil
+                let hasCompatibleReady = compatibleDistributions(for: newType).contains(where: \.isConfigured)
+                if hasCompatibleReady {
+                    toastNote = "已切换为 \(newType.title) 打包，原渠道不适用已重置为「仅本地打包」，如需上传可在下方按需选择"
+                } else {
+                    toastNote = "已切换为 \(newType.title) 打包，原渠道不适用，本次将「仅本地打包」"
+                }
+            } else if currentDist == nil {
+                // 若此前原本就是「仅本地打包」，切换打包类型后继续尊重用户选择，保持「仅本地打包」
                 project.selectedDistributionID = nil
             }
         }
-        if let name = clearedIncompatDistName {
-            showToast("「\(name)」与 \(newType.title) 不兼容，已自动切换为「仅本地导出」")
+        if let toastNote {
+            showToast(toastNote)
         }
     }
 
     func selectDistribution(_ distributionID: UUID?, for projectID: UUID) {
         guard let project = projects.first(where: { $0.id == projectID }) else { return }
         if let id = distributionID, let profile = distributionProfiles.first(where: { $0.id == id }) {
+            guard profile.isEnabled else {
+                showToast("「\(profile.name)」当前已停用，请先在「分发与机器人」启用", isError: true)
+                return
+            }
             let compat = profile.platform.compatibility(with: project.selectedPackagingType)
             guard compat.compatible else {
                 showToast(compat.reason ?? "该分发渠道与当前打包类型不兼容", isError: true)
                 return
             }
-            guard profile.isConfigured else {
-                showToast("请先前往「分发与机器人」完善并保存「\(profile.name)」的配置参数", isError: true)
+            if let warn = profile.configurationWarning {
+                showToast("无法选中「\(profile.name)」：\(warn)", isError: true)
                 return
             }
         }
@@ -489,12 +673,17 @@ final class AppStore {
             if !preset.scheme.isEmpty { p.selectedScheme = preset.scheme }
             if !preset.configuration.isEmpty { p.selectedConfiguration = preset.configuration }
             p.signingMode = preset.signingMode
+            if p.signingMode == .manual {
+                autoMatchManualSigning(for: &p)
+            }
             p.fastPackForDev = preset.fastPackForDev
             p.cleanBeforeBuild = preset.cleanBeforeBuild
             p.autoIncrementBuild = preset.autoIncrementBuild
             p.namingRule = preset.namingRule
             if let distID = preset.selectedDistributionID,
                let dist = distributionProfiles.first(where: { $0.id == distID }),
+               dist.isEnabled,
+               dist.isConfigured,
                dist.platform.compatibility(with: preset.packagingType).compatible {
                 p.selectedDistributionID = distID
             } else {
@@ -596,10 +785,10 @@ final class AppStore {
         case .nodeInstall:
             Task { await runNodeInstall(for: projectID) }
         case .switchToManualSigning:
-            updateProject(projectID) { $0.signingMode = .manual }
+            updateSigningMode(for: projectID, to: .manual)
             navigate(to: .build, projectID: projectID)
             showReadinessBlockerSheet = false
-            showToast("已切换为手动签名模式，请选择本地证书与描述文件")
+            showToast("已切换为手动签名模式，已尝试自动匹配本地证书与描述文件")
         case .switchToSupportedPackagingType:
             if let proj = projects.first(where: { $0.id == projectID }),
                let supported = packagingAvailabilities(for: proj).first(where: \.canPackage) {
@@ -708,12 +897,106 @@ final class AppStore {
         }
     }
 
-    // MARK: - Build Execution with Readiness Guard
+    // MARK: - Git 分支切换、远端同步与安全拉取
 
-    /// 带就绪度门禁的打包触发入口：当工程不具备打包能力时弹出清晰的诊断拦截卡片
+    func refreshGitStatus(for projectID: UUID, fetchRemote: Bool = true) async -> GitWorkingTreeStatus? {
+        guard let proj = projects.first(where: { $0.id == projectID }) else { return nil }
+        isOperatingGit = true
+        defer { isOperatingGit = false }
+
+        let status: GitWorkingTreeStatus
+        if fetchRemote {
+            status = await GitService.preBuildCheck(at: proj.rootPath, fetchTimeout: 6.0)
+        } else {
+            status = await GitService.inspectWorkingTree(at: proj.rootPath)
+        }
+        applyGitStatusToProject(projectID: projectID, status: status)
+
+        if fetchRemote {
+            if !status.fetchSucceeded {
+                showToast("未能连接远端仓库，已刷新本地 Git 状态")
+            } else if status.behindCount > 0 {
+                showToast("检测到远端有 \(status.behindCount) 个新提交尚未拉取", isError: true)
+            } else {
+                showToast("已同步远端状态，当前分支无落后提交")
+            }
+        }
+        return status
+    }
+
+    @discardableResult
+    func pullLatestGit(for projectID: UUID) async -> (Bool, String) {
+        if isBuilding && activeBuildProjectID == projectID {
+            let msg = "当前工程正在打包中，禁止拉取代码"
+            showToast(msg, isError: true)
+            return (false, msg)
+        }
+        guard let proj = projects.first(where: { $0.id == projectID }) else {
+            return (false, "未找到目标工程")
+        }
+        isOperatingGit = true
+        defer { isOperatingGit = false }
+
+        let res = await GitService.pullLatest(at: proj.rootPath)
+        showToast(res.succeeded ? "✅ \(res.message)" : "❌ \(res.message)", isError: !res.succeeded)
+        if res.succeeded {
+            await rescanProject(id: projectID, afterBranchChange: true)
+        }
+        return res
+    }
+
+    @discardableResult
+    func switchGitBranch(
+        for projectID: UUID,
+        to target: GitBranchItem,
+        stashFirst: Bool = false
+    ) async -> (Bool, String) {
+        if isBuilding && activeBuildProjectID == projectID {
+            let msg = "当前工程正在打包中，禁止切换 Git 分支"
+            showToast(msg, isError: true)
+            return (false, msg)
+        }
+        guard let proj = projects.first(where: { $0.id == projectID }) else {
+            return (false, "未找到目标工程")
+        }
+        isOperatingGit = true
+        defer { isOperatingGit = false }
+
+        let res = await GitService.switchBranch(at: proj.rootPath, target: target, stashFirst: stashFirst)
+        if res.succeeded {
+            // 切换分支成功后立即对新分支执行全量工程扫描与配置重校验
+            await rescanProject(id: projectID, afterBranchChange: true)
+        } else {
+            showToast("❌ \(res.message)", isError: true)
+        }
+        return res
+    }
+
+    private func applyGitStatusToProject(projectID: UUID, status: GitWorkingTreeStatus) {
+        guard let idx = projects.firstIndex(where: { $0.id == projectID }),
+              var scan = projects[idx].lastScan else { return }
+        scan.gitInfo.isGitRepo = status.isGitRepo
+        if !status.currentBranch.isEmpty { scan.gitInfo.currentBranch = status.currentBranch }
+        scan.gitInfo.upstreamBranch = status.upstreamBranch
+        scan.gitInfo.hasUncommittedChanges = status.hasUncommittedChanges
+        scan.gitInfo.modifiedFileCount = status.totalDirtyCount
+        scan.gitInfo.stagedOrModifiedCount = status.stagedOrModifiedCount
+        scan.gitInfo.untrackedCount = status.untrackedCount
+        scan.gitInfo.changedFiles = status.changedFiles
+        scan.gitInfo.behindCount = status.behindCount
+        scan.gitInfo.aheadCount = status.aheadCount
+        scan.gitInfo.hasOngoingGitOperation = status.hasOngoingGitOperation
+        projects[idx].lastScan = scan
+    }
+
+    // MARK: - Build Execution with Readiness & Pre-Build Git Guard
+
+    /// 带就绪度门禁与打包前 Git 代码卫士的打包触发入口：
+    /// 1) 工程不具备打包能力时弹出阻断诊断；
+    /// 2) Git 仓库打包前实时检查「未提交修改」与「未拉取远端提交」，有风险时弹窗提醒由用户确认或先拉取。
     func requestStartBuild(for projectID: UUID, bypassWarnings: Bool = false) {
-        guard !isBuilding else {
-            showToast("当前已有打包任务正在运行", isError: true)
+        guard !isBuilding && !isCheckingPreBuildGit else {
+            showToast("当前已有任务正在运行", isError: true)
             return
         }
         guard let proj = projects.first(where: { $0.id == projectID }) else { return }
@@ -722,6 +1005,30 @@ final class AppStore {
             showReadinessBlockerSheet = true
             return
         }
+
+        if !bypassWarnings, proj.lastScan?.gitInfo.isGitRepo == true {
+            isCheckingPreBuildGit = true
+            let rootPath = proj.rootPath
+            let displayName = proj.displayTitle
+            Task {
+                let liveStatus = await GitService.preBuildCheck(at: rootPath, fetchTimeout: 4.5)
+                self.isCheckingPreBuildGit = false
+                self.applyGitStatusToProject(projectID: projectID, status: liveStatus)
+
+                if liveStatus.needsPreBuildAttention {
+                    self.pendingPreBuildGitAlert = PreBuildGitAlertContext(
+                        projectID: projectID,
+                        projectName: displayName,
+                        rootPath: rootPath,
+                        status: liveStatus
+                    )
+                } else {
+                    self.startBuild(for: projectID)
+                }
+            }
+            return
+        }
+
         startBuild(for: projectID)
     }
 
@@ -750,17 +1057,9 @@ final class AppStore {
         }()
 
         // 单选分发渠道：仅携带唯一选中的、已配置且与当前打包类型兼容的分发通道
-        let selectedDists: [DistributionProfile] = {
-            guard let distID = proj.selectedDistributionID,
-                  let profile = distributionProfiles.first(where: { $0.id == distID }),
-                  profile.isEnabled,
-                  profile.isConfigured,
-                  profile.platform.compatibility(with: proj.selectedPackagingType).compatible else {
-                return []
-            }
-            return [profile]
-        }()
-        let selectedBots = botConfigs.filter { proj.selectedBotIDs.contains($0.id) }
+        let selectedDists: [DistributionProfile] = effectiveSelectedDistribution(for: proj).map { [$0] } ?? []
+        // 群机器人推送强依赖云端分发通道（推送的是在线安装链接而非原始 .ipa 文件）；仅本地打包时不触发群推送
+        let selectedBots = effectiveSelectedBots(for: proj)
 
         let managedVaultDir = ProjectScanner.managedProjectArchiveDirectory(projectName: scan.projectName)
 
@@ -1192,6 +1491,12 @@ final class AppStore {
     func updateDistributionProfile(_ profile: DistributionProfile) {
         if let idx = distributionProfiles.firstIndex(where: { $0.id == profile.id }) {
             distributionProfiles[idx] = profile
+            // 若渠道被停用或配置不再完整，自动从关联工程中解绑，防止出现「界面无选中态」的幽灵状态
+            for i in projects.indices where projects[i].selectedDistributionID == profile.id {
+                if !profile.isEnabled || !profile.isConfigured || !profile.platform.compatibility(with: projects[i].selectedPackagingType).compatible {
+                    projects[i].selectedDistributionID = nil
+                }
+            }
             persist()
         }
     }
@@ -1237,6 +1542,13 @@ final class AppStore {
     }
 
     func resendBotNotifications(for record: BuildRecord) async {
+        let hasCloudLink = record.primaryDownloadURL != nil
+            || record.distributionOutcomes.contains(where: { $0.platform == .testFlight && $0.succeeded })
+        guard hasCloudLink else {
+            showToast("该历史产物尚未上传至分发平台，暂无可供 iOS 安装的分发链接，请先点击「补传分发」", isError: true)
+            return
+        }
+
         let targetBots: [BotConfig]
         if let proj = projects.first(where: { $0.id == record.projectID }) {
             let selected = botConfigs.filter { proj.selectedBotIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
@@ -1327,6 +1639,9 @@ final class AppStore {
         } else {
             self.distributionProfiles = state.distributionProfiles
             self.botConfigs = state.botConfigs
+        }
+        for i in self.projects.indices {
+            sanitizeDistributionSelection(for: &self.projects[i])
         }
     }
 

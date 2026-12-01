@@ -176,6 +176,9 @@ struct MainWorkbenchView: View {
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: store.toastMessage)
         .preferredColorScheme(store.themeMode.preferredColorScheme)
+        .sheet(item: $store.pendingPreBuildGitAlert) { context in
+            PreBuildGitAlertSheet(store: store, context: context)
+        }
     }
 
     @ViewBuilder

@@ -10,6 +10,7 @@ struct ProjectOverviewView: View {
     @State private var editBuild = ""
     @State private var showAllQuerySchemes = false
     @State private var inspectingProfile: ProvisioningProfileInfo?
+    @State private var showBranchSwitcher = false
 
     private var readiness: BuildReadinessReport {
         store.readinessReport(for: project)
@@ -60,6 +61,9 @@ struct ProjectOverviewView: View {
         }
         .sheet(item: $inspectingProfile) { profile in
             profileDetailSheet(profile)
+        }
+        .sheet(isPresented: $showBranchSwitcher) {
+            GitBranchSwitcherSheet(store: store, project: project)
         }
     }
 
@@ -182,6 +186,18 @@ struct ProjectOverviewView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
+                    if scan.gitInfo.isGitRepo {
+                        Button {
+                            showBranchSwitcher = true
+                        } label: {
+                            Label("切换分支", systemImage: "arrow.triangle.branch")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("当前分支：\(scan.gitInfo.currentBranch) · 点击切换 Git 分支")
+                    }
+
                     if scan.xcodeprojPath != nil {
                         Button {
                             editVersion = scan.marketingVersion
@@ -208,7 +224,7 @@ struct ProjectOverviewView: View {
             VStack(alignment: .leading, spacing: 13) {
                 SectionHeaderRow(
                     title: "打包就绪度与签名状态",
-                    subtitle: "按当前工程实际配置动态体检，点击描述文件可查看详情",
+                    subtitle: "动态体检依赖与签名环境，点击描述文件查看详情",
                     icon: "checkmark.seal.fill"
                 ) {
                     StatusPill(text: project.signingMode.shortTitle, tint: .accentColor)
@@ -269,32 +285,36 @@ struct ProjectOverviewView: View {
 
                 if !scan.developmentTeam.isEmpty || !scan.signingIdentities.isEmpty || !scan.matchedProfiles.isEmpty {
                     Divider()
-                    HStack(spacing: 18) {
+                    HStack(alignment: .top, spacing: 18) {
                         if !scan.developmentTeam.isEmpty {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("Team ID").font(AppFont.captionRegular).foregroundStyle(.secondary)
-                                Text(scan.developmentTeam).font(AppFont.mono)
+                                Text("Team ID").font(AppFont.captionRegular).foregroundStyle(.secondary).lineLimit(1)
+                                Text(scan.developmentTeam).font(AppFont.mono).lineLimit(1)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                         if !scan.codeSignStyle.isEmpty {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("签名模式").font(AppFont.captionRegular).foregroundStyle(.secondary)
-                                Text(scan.codeSignStyle).font(AppFont.bodySemibold)
+                                Text("签名模式").font(AppFont.captionRegular).foregroundStyle(.secondary).lineLimit(1)
+                                Text(scan.codeSignStyle).font(AppFont.bodySemibold).lineLimit(1)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                         if !scan.signingIdentities.isEmpty {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("本机证书").font(AppFont.captionRegular).foregroundStyle(.secondary)
-                                Text("\(scan.signingIdentities.count) 个有效").font(AppFont.bodySemibold)
+                                Text("本机证书").font(AppFont.captionRegular).foregroundStyle(.secondary).lineLimit(1)
+                                Text("\(scan.signingIdentities.count) 个有效").font(AppFont.bodySemibold).lineLimit(1)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                         if !validProfiles.isEmpty {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("匹配描述文件").font(AppFont.captionRegular).foregroundStyle(.secondary)
-                                Text("\(validProfiles.count) 个有效").font(AppFont.bodySemibold)
+                                Text("描述文件").font(AppFont.captionRegular).foregroundStyle(.secondary).lineLimit(1)
+                                Text("\(validProfiles.count) 个有效").font(AppFont.bodySemibold).lineLimit(1)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                         }
-                        Spacer()
+                        Spacer(minLength: 0)
                     }
                 }
 
@@ -668,20 +688,45 @@ struct ProjectOverviewView: View {
                     subtitle: scan.gitInfo.remoteURL.isEmpty ? nil : scan.gitInfo.remoteURL,
                     icon: "arrow.triangle.branch"
                 ) {
-                    HStack(spacing: 8) {
-                        if !scan.gitInfo.currentBranch.isEmpty {
-                            StatusPill(text: scan.gitInfo.currentBranch, icon: "arrow.triangle.branch", tint: .accentColor)
+                    HStack(spacing: 7) {
+                        Button {
+                            showBranchSwitcher = true
+                        } label: {
+                            Label("切换分支", systemImage: "arrow.triangle.branch")
+                                .font(AppFont.caption)
                         }
-                        if !scan.gitInfo.latestTag.isEmpty {
-                            StatusPill(text: scan.gitInfo.latestTag, icon: "tag", tint: .purple)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            Task { _ = await store.refreshGitStatus(for: project.id, fetchRemote: true) }
+                        } label: {
+                            if store.isOperatingGit {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Label("检查远程", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(AppFont.caption)
+                            }
                         }
-                        if scan.gitInfo.hasUncommittedChanges {
-                            StatusPill(text: "\(scan.gitInfo.modifiedFileCount) 处未提交", icon: "pencil.circle", tint: .orange)
-                        } else {
-                            StatusPill(text: "工作区干净", icon: "checkmark.circle", tint: .green)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(store.isOperatingGit)
+
+                        if scan.gitInfo.behindCount > 0 {
+                            Button {
+                                Task { _ = await store.pullLatestGit(for: project.id) }
+                            } label: {
+                                Label("拉取 (\(scan.gitInfo.behindCount))", systemImage: "arrow.down.to.line")
+                                    .font(AppFont.caption)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(store.isOperatingGit || scan.gitInfo.hasUncommittedChanges)
+                            .help(scan.gitInfo.hasUncommittedChanges ? "工作区有未提交修改，请先提交或暂存后再拉取" : "安全快进拉取远端最新代码")
                         }
+
                         if !scan.gitInfo.recentCommits.isEmpty {
-                            Button("生成更新日志") {
+                            Button("生成日志") {
                                 store.changelogDraft = scan.gitInfo.recentCommits.prefix(5).joined(separator: "\n")
                                 store.navigate(to: .build)
                                 store.showToast("已将最近 5 条提交填入打包更新日志")
@@ -689,6 +734,27 @@ struct ProjectOverviewView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
+                    }
+                    .fixedSize()
+                }
+
+                FlowLayout(spacing: 7) {
+                    if !scan.gitInfo.currentBranch.isEmpty {
+                        StatusPill(text: scan.gitInfo.currentBranch, icon: "arrow.triangle.branch", tint: .accentColor)
+                    }
+                    if !scan.gitInfo.latestTag.isEmpty {
+                        StatusPill(text: scan.gitInfo.latestTag, icon: "tag", tint: .purple)
+                    }
+                    if scan.gitInfo.hasUncommittedChanges {
+                        StatusPill(text: "\(scan.gitInfo.modifiedFileCount) 处未提交", icon: "pencil.circle", tint: .orange)
+                    } else {
+                        StatusPill(text: "工作区干净", icon: "checkmark.circle", tint: .green)
+                    }
+                    if scan.gitInfo.behindCount > 0 {
+                        StatusPill(text: "落后远端 \(scan.gitInfo.behindCount) 提交（未拉取）", icon: "arrow.down.circle.fill", tint: .red)
+                    }
+                    if scan.gitInfo.aheadCount > 0 {
+                        StatusPill(text: "领先 \(scan.gitInfo.aheadCount) 提交", icon: "arrow.up.circle", tint: .teal)
                     }
                 }
 

@@ -200,6 +200,170 @@ final class IPABuilderTests: XCTestCase {
         XCTAssertTrue(DistributionPlatform.testFlight.compatibility(with: .testFlight).compatible)
         XCTAssertFalse(DistributionPlatform.testFlight.compatibility(with: .development).compatible)
         XCTAssertFalse(DistributionPlatform.testFlight.compatibility(with: .adHoc).compatible)
+        XCTAssertFalse(DistributionPlatform.testFlight.compatibility(with: .enterprise).compatible)
+        XCTAssertFalse(DistributionPlatform.customHTTP.compatibility(with: .testFlight).compatible)
+        XCTAssertTrue(DistributionPlatform.customHTTP.compatibility(with: .adHoc).compatible)
+    }
+
+    @MainActor
+    func testStrictPackagingToDistributionFilteringAndLinkage() throws {
+        let store = AppStore(inMemoryOnly: true)
+        let tempP8 = FileManager.default.temporaryDirectory.appendingPathComponent("AuthKey_TEST_\(UUID().uuidString).p8")
+        try Data("FAKE_P8".utf8).write(to: tempP8)
+        defer { try? FileManager.default.removeItem(at: tempP8) }
+
+        let pgy = DistributionProfile(name: "蒲公英内测", platform: .pgyer, isEnabled: true, pgyerAPIKey: "key-123")
+        let fir = DistributionProfile(name: "fir内测", platform: .firIm, isEnabled: true, firAPIToken: "tok-123")
+        let custom = DistributionProfile(name: "内网上传", platform: .customHTTP, isEnabled: true, customUploadURL: "https://upload.example.com/ipa")
+        let tf = DistributionProfile(name: "TestFlight通道", platform: .testFlight, isEnabled: true, ascKeyID: "K1", ascIssuerID: "I1", ascP8FilePath: tempP8.path)
+
+        store.distributionProfiles = [pgy, fir, custom, tf]
+
+        // 1. 严格按打包类型过滤分发列表
+        let tfDists = store.compatibleDistributions(for: .testFlight)
+        XCTAssertEqual(tfDists.map(\.id), [tf.id])
+
+        let adHocDists = store.compatibleDistributions(for: .adHoc)
+        XCTAssertEqual(Set(adHocDists.map(\.id)), Set([pgy.id, fir.id, custom.id]))
+        XCTAssertFalse(adHocDists.contains(where: { $0.platform == .testFlight }))
+
+        // 2. 切换打包类型时自动联动分发模式
+        var proj = IOSProjectRecord(rootPath: "/tmp/linkage-demo")
+        proj.selectedPackagingType = .adHoc
+        proj.selectedDistributionID = pgy.id
+        store.projects = [proj]
+
+        // 在 Ad-Hoc 下尝试强制选择 TestFlight 必须被拦截
+        store.selectDistribution(tf.id, for: proj.id)
+        XCTAssertEqual(store.projects[0].selectedDistributionID, pgy.id)
+
+        // 切换至 TestFlight 时，原蒲公英不适用应安全回退为「仅本地打包（nil）」，绝不擅自替用户勾选上传 TestFlight
+        store.updatePackagingType(for: proj.id, to: .testFlight)
+        XCTAssertNil(store.projects[0].selectedDistributionID)
+
+        // 用户在 TestFlight 模式下主动勾选已配置好的 TestFlight 通道应成功
+        store.selectDistribution(tf.id, for: proj.id)
+        XCTAssertEqual(store.projects[0].selectedDistributionID, tf.id)
+
+        // 再切回 Ad-Hoc 时，自动清除不适用的 TestFlight 通道回到「仅本地打包」
+        store.updatePackagingType(for: proj.id, to: .adHoc)
+        XCTAssertNil(store.projects[0].selectedDistributionID)
+
+        // 用户主动选择「仅本地打包」后切换回 TestFlight，应继续保持「仅本地打包」不强制上传
+        store.updatePackagingType(for: proj.id, to: .testFlight)
+        XCTAssertNil(store.projects[0].selectedDistributionID)
+
+        // 再切回 Ad-Hoc 并选中蒲公英后，切到 Development（同属内测兼容体系）应保留蒲公英
+        store.updatePackagingType(for: proj.id, to: .adHoc)
+        store.selectDistribution(pgy.id, for: proj.id)
+        store.updatePackagingType(for: proj.id, to: .development)
+        XCTAssertEqual(store.projects[0].selectedDistributionID, pgy.id)
+
+        // 3. 停用已关联的分发渠道必须自动从工程解绑，避免幽灵选中状态
+        var disabledPgy = pgy
+        disabledPgy.isEnabled = false
+        store.updateDistributionProfile(disabledPgy)
+        XCTAssertNil(store.projects[0].selectedDistributionID)
+        XCTAssertNil(store.effectiveSelectedDistribution(for: store.projects[0]))
+
+        // 4. 配置参数精细化校验（密码安装缺密码 / .p8 文件不存在）
+        let badPwdPgy = DistributionProfile(name: "密码蒲公英", platform: .pgyer, pgyerAPIKey: "k", pgyerInstallType: .passwordInstall, pgyerPassword: "")
+        XCTAssertFalse(badPwdPgy.isConfigured)
+        XCTAssertNotNil(badPwdPgy.configurationWarning)
+
+        let missingP8TF = DistributionProfile(name: "失效TF", platform: .testFlight, ascKeyID: "K1", ascIssuerID: "I1", ascP8FilePath: "/tmp/nonexistent_\(UUID().uuidString).p8")
+        XCTAssertFalse(missingP8TF.isConfigured)
+        XCTAssertTrue(missingP8TF.configurationWarning?.contains(".p8") == true)
+    }
+
+    @MainActor
+    func testBotRequiresActiveCloudDistributionChannel() {
+        let store = AppStore(inMemoryOnly: true)
+        let pgy = DistributionProfile(name: "蒲公英", platform: .pgyer, isEnabled: true, pgyerAPIKey: "api-key")
+        let bot = BotConfig(name: "飞书研发群", platform: .feishu, webhookURL: "https://open.feishu.cn/open-apis/bot/v2/hook/demo", isEnabled: true)
+        store.distributionProfiles = [pgy]
+        store.botConfigs = [bot]
+
+        var proj = IOSProjectRecord(rootPath: "/tmp/bot-dep-demo")
+        proj.selectedPackagingType = .adHoc
+        proj.selectedDistributionID = nil // 仅本地打包
+        proj.selectedBotIDs = [bot.id]
+        store.projects = [proj]
+
+        // 1. 仅本地打包时，无在线安装链接，effectiveSelectedBots 必须为空
+        XCTAssertTrue(store.hasAnyConfiguredDistribution)
+        XCTAssertTrue(store.effectiveSelectedBots(for: store.projects[0]).isEmpty)
+
+        // 2. 选择云端分发渠道（蒲公英）后，机器人立即生效
+        store.selectDistribution(pgy.id, for: proj.id)
+        XCTAssertEqual(store.effectiveSelectedBots(for: store.projects[0]).map(\.id), [bot.id])
+
+        // 3. 停用或删除分发渠道后，hasAnyConfiguredDistribution 为 false，机器人自动失效
+        store.deleteDistributionProfile(id: pgy.id)
+        XCTAssertFalse(store.hasAnyConfiguredDistribution)
+        XCTAssertTrue(store.effectiveSelectedBots(for: store.projects[0]).isEmpty)
+    }
+
+    @MainActor
+    func testManualSigningAutoMatchesCertAndProfileOnPackagingSwitch() {
+        let store = AppStore(inMemoryOnly: true)
+        let devCert = SigningIdentityInfo(sha1: "D1", name: "Apple Development: Dev (T1)")
+        let distCert = SigningIdentityInfo(sha1: "P1", name: "Apple Distribution: Corp (T1)")
+        let devProf = ProvisioningProfileInfo(uuid: "u-dev", name: "App Dev", teamID: "T1", teamName: "Corp", appIDPattern: "T1.com.demo.app", creationDate: nil, expirationDate: Date().addingTimeInterval(86400 * 30), profileType: .development, provisionedDeviceCount: 5, filePath: "")
+        let adHocProf = ProvisioningProfileInfo(uuid: "u-adhoc", name: "App AdHoc", teamID: "T1", teamName: "Corp", appIDPattern: "T1.com.demo.app", creationDate: nil, expirationDate: Date().addingTimeInterval(86400 * 30), profileType: .adHoc, provisionedDeviceCount: 20, filePath: "")
+        let tfProf = ProvisioningProfileInfo(uuid: "u-tf", name: "App AppStore", teamID: "T1", teamName: "Corp", appIDPattern: "T1.com.demo.app", creationDate: nil, expirationDate: Date().addingTimeInterval(86400 * 30), profileType: .appStore, provisionedDeviceCount: 0, filePath: "")
+
+        let scan = ProjectScanResult(
+            projectRootPath: "/tmp/manual-match",
+            iosProjectDirectory: "/tmp/manual-match",
+            workspacePath: nil,
+            xcodeprojPath: "/tmp/manual-match/Demo.xcodeproj",
+            projectName: "Demo",
+            displayName: "Demo",
+            bundleIdentifier: "com.demo.app",
+            marketingVersion: "1.0",
+            buildNumber: "1",
+            deploymentTarget: "15.0",
+            swiftVersion: "5.0",
+            developmentTeam: "T1",
+            codeSignStyle: "Manual",
+            codeSignIdentity: "",
+            provisioningProfileSpecifier: "",
+            primarySchemes: ["Demo"],
+            allSchemes: ["Demo"],
+            configurations: ["Debug", "Release"],
+            targets: ["Demo"],
+            appIconPath: nil,
+            dependencyStatus: DependencyStatus(),
+            gitInfo: GitRepositoryInfo(),
+            infoPlist: InfoPlistSummary(),
+            entitlements: EntitlementSummary(),
+            matchedProfiles: [devProf, adHocProf, tfProf],
+            allLocalProfiles: [devProf, adHocProf, tfProf],
+            signingIdentities: [devCert, distCert],
+            discoveredP8Paths: [],
+            availablePackagingTypes: [],
+            readinessReport: BuildReadinessReport(),
+            diagnostics: []
+        )
+
+        let proj = IOSProjectRecord(rootPath: "/tmp/manual-match", lastScan: scan)
+        store.projects = [proj]
+
+        // 切换手动签名（默认 Development）-> 自动匹配开发证书与开发描述文件
+        store.updateSigningMode(for: proj.id, to: .manual)
+        XCTAssertEqual(store.projects[0].manualSigningIdentityName, devCert.name)
+        XCTAssertEqual(store.projects[0].manualProfileUUID, devProf.uuid)
+
+        // 切换 Ad-Hoc -> 自动切换为发布证书与 Ad-Hoc 描述文件
+        store.updatePackagingType(for: proj.id, to: .adHoc)
+        XCTAssertEqual(store.projects[0].manualSigningIdentityName, distCert.name)
+        XCTAssertEqual(store.projects[0].manualProfileUUID, adHocProf.uuid)
+
+        // 切换 TestFlight -> 自动保持发布证书并切换为 App Store 描述文件
+        store.updatePackagingType(for: proj.id, to: .testFlight)
+        XCTAssertEqual(store.projects[0].manualSigningIdentityName, distCert.name)
+        XCTAssertEqual(store.projects[0].manualProfileUUID, tfProf.uuid)
     }
 
     func testPackagingTypeProactiveBlockingWithoutDistributionCert() {
@@ -680,6 +844,142 @@ final class IPABuilderTests: XCTestCase {
             store: store,
             target: DeviceInstallTarget(ipaPath: "/tmp/demo.ipa", displayName: "Demo.ipa", isAppStoreBuild: false)
         ))
+        if let proj = store.selectedProject {
+            renderCheck(GitBranchSwitcherSheet(store: store, project: proj))
+            renderCheck(PreBuildGitAlertSheet(
+                store: store,
+                context: PreBuildGitAlertContext(
+                    projectID: proj.id,
+                    projectName: proj.displayTitle,
+                    rootPath: proj.rootPath,
+                    status: GitWorkingTreeStatus(
+                        isGitRepo: true,
+                        currentBranch: "release/2.4.0",
+                        upstreamBranch: "origin/release/2.4.0",
+                        hasUncommittedChanges: true,
+                        stagedOrModifiedCount: 2,
+                        untrackedCount: 1,
+                        changedFiles: ["[M] AppDelegate.swift", "[未跟踪] Temp.swift"],
+                        behindCount: 3,
+                        aheadCount: 1,
+                        hasOngoingGitOperation: false
+                    )
+                )
+            ))
+        }
+    }
+
+    func testGitBranchSwitchDirtyGuardAndSafeStash() async throws {
+        let fm = FileManager.default
+        let repo = fm.temporaryDirectory.appendingPathComponent("IPABuilderGitTest-\(UUID().uuidString)")
+        try fm.createDirectory(at: repo, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: repo) }
+
+        func git(_ args: [String]) async {
+            let res = await ShellRunner.run(executable: "/usr/bin/git", arguments: ["-C", repo.path] + args)
+            XCTAssertTrue(res.succeeded, "git \(args.joined(separator: " ")) failed: \(res.combinedOutput)")
+        }
+
+        await git(["init", "-b", "main"])
+        await git(["config", "user.email", "test@example.com"])
+        await git(["config", "user.name", "Tester"])
+        try Data("v1".utf8).write(to: repo.appendingPathComponent("README.md"))
+        await git(["add", "."])
+        await git(["commit", "-m", "initial commit"])
+        await git(["checkout", "-b", "feature/pay"])
+        await git(["checkout", "main"])
+
+        // 制造未提交修改（1 个已修改 + 1 个未跟踪）
+        try Data("v1-modified".utf8).write(to: repo.appendingPathComponent("README.md"))
+        try Data("new".utf8).write(to: repo.appendingPathComponent("Untracked.swift"))
+
+        let dirtyStatus = await GitService.inspectWorkingTree(at: repo.path)
+        XCTAssertTrue(dirtyStatus.isGitRepo)
+        XCTAssertEqual(dirtyStatus.currentBranch, "main")
+        XCTAssertTrue(dirtyStatus.hasUncommittedChanges)
+        XCTAssertEqual(dirtyStatus.stagedOrModifiedCount, 1)
+        XCTAssertEqual(dirtyStatus.untrackedCount, 1)
+        XCTAssertEqual(dirtyStatus.changedFiles.count, 2)
+
+        let branches = await GitService.listBranches(at: repo.path)
+        let featureBranch = try XCTUnwrap(branches.first(where: { $0.name == "feature/pay" }))
+
+        // 1. 存在未提交代码时，直接切换分支必须被强制拒绝，且保留在原分支 main
+        let blocked = await GitService.switchBranch(at: repo.path, target: featureBranch, stashFirst: false)
+        XCTAssertFalse(blocked.succeeded)
+        let stillMain = await GitService.inspectWorkingTree(at: repo.path)
+        XCTAssertEqual(stillMain.currentBranch, "main")
+
+        // 2. 用户显式选择「暂存修改并切换 (stashFirst: true)」时，应安全暂存并成功切换至 feature/pay
+        let stashedSwitch = await GitService.switchBranch(at: repo.path, target: featureBranch, stashFirst: true)
+        XCTAssertTrue(stashedSwitch.succeeded, stashedSwitch.message)
+        let afterSwitch = await GitService.inspectWorkingTree(at: repo.path)
+        XCTAssertEqual(afterSwitch.currentBranch, "feature/pay")
+        XCTAssertFalse(afterSwitch.hasUncommittedChanges)
+
+        // 3. 工作区干净时，可直接切回 main
+        let mainBranch = try XCTUnwrap(branches.first(where: { $0.name == "main" }))
+        let cleanSwitch = await GitService.switchBranch(at: repo.path, target: mainBranch, stashFirst: false)
+        XCTAssertTrue(cleanSwitch.succeeded, cleanSwitch.message)
+        let backMain = await GitService.inspectWorkingTree(at: repo.path)
+        XCTAssertEqual(backMain.currentBranch, "main")
+    }
+
+    func testGitPreBuildBehindRemoteDetectionAndSafePull() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("IPABuilderGitSync-\(UUID().uuidString)")
+        let bare = root.appendingPathComponent("remote.git")
+        let cloneA = root.appendingPathComponent("cloneA")
+        let cloneB = root.appendingPathComponent("cloneB")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        func git(at dir: URL, _ args: [String]) async {
+            let res = await ShellRunner.run(executable: "/usr/bin/git", arguments: ["-C", dir.path] + args)
+            XCTAssertTrue(res.succeeded, "git \(args.joined(separator: " ")) failed: \(res.combinedOutput)")
+        }
+
+        // 初始化裸仓库并从 cloneA 推送初始提交
+        let initBare = await ShellRunner.run(executable: "/usr/bin/git", arguments: ["init", "--bare", bare.path])
+        XCTAssertTrue(initBare.succeeded)
+        let c1 = await ShellRunner.run(executable: "/usr/bin/git", arguments: ["clone", bare.path, cloneA.path])
+        XCTAssertTrue(c1.succeeded)
+        await git(at: cloneA, ["config", "user.email", "a@example.com"])
+        await git(at: cloneA, ["config", "user.name", "DevA"])
+        await git(at: cloneA, ["checkout", "-b", "main"])
+        try Data("hello".utf8).write(to: cloneA.appendingPathComponent("App.swift"))
+        await git(at: cloneA, ["add", "."])
+        await git(at: cloneA, ["commit", "-m", "init"])
+        await git(at: cloneA, ["push", "-u", "origin", "main"])
+
+        // cloneB 克隆并推送一个新提交，使 cloneA 落后远端 1 个提交
+        let c2 = await ShellRunner.run(executable: "/usr/bin/git", arguments: ["clone", "-b", "main", bare.path, cloneB.path])
+        XCTAssertTrue(c2.succeeded)
+        await git(at: cloneB, ["config", "user.email", "b@example.com"])
+        await git(at: cloneB, ["config", "user.name", "DevB"])
+        try Data("hello v2".utf8).write(to: cloneB.appendingPathComponent("App.swift"))
+        await git(at: cloneB, ["add", "."])
+        await git(at: cloneB, ["commit", "-m", "remote update"])
+        await git(at: cloneB, ["push", "origin", "main"])
+
+        // 1. 打包前检查应精准检测到 cloneA 落后远端 1 个未拉取提交
+        let preCheck = await GitService.preBuildCheck(at: cloneA.path, fetchTimeout: 5.0)
+        XCTAssertTrue(preCheck.fetchSucceeded)
+        XCTAssertEqual(preCheck.behindCount, 1)
+        XCTAssertTrue(preCheck.needsPreBuildAttention)
+
+        // 2. 当 cloneA 存在未提交修改时，安全拉取必须被拒绝
+        try Data("local dirty".utf8).write(to: cloneA.appendingPathComponent("App.swift"))
+        let dirtyPull = await GitService.pullLatest(at: cloneA.path)
+        XCTAssertFalse(dirtyPull.succeeded)
+
+        // 3. 清理本地修改后，安全拉取应成功且 behindCount 归零
+        await git(at: cloneA, ["checkout", "--", "App.swift"])
+        let cleanPull = await GitService.pullLatest(at: cloneA.path)
+        XCTAssertTrue(cleanPull.succeeded, cleanPull.message)
+        let synced = await GitService.inspectWorkingTree(at: cloneA.path)
+        XCTAssertEqual(synced.behindCount, 0)
+        XCTAssertFalse(synced.needsPreBuildAttention)
     }
 
     private static func repoRootPath() -> String {

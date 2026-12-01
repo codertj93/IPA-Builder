@@ -312,10 +312,89 @@ nonisolated struct GitRepositoryInfo: Codable, Sendable, Hashable {
     var latestCommitDate: String = ""
     var hasUncommittedChanges: Bool = false
     var modifiedFileCount: Int = 0
+    var stagedOrModifiedCount: Int = 0
+    var untrackedCount: Int = 0
+    var changedFiles: [String] = []
+    var upstreamBranch: String = ""
+    var behindCount: Int = 0
+    var aheadCount: Int = 0
+    var hasOngoingGitOperation: Bool = false
     var remoteURL: String = ""
     var latestTag: String = ""
     var recentCommits: [String] = []
     var commitHistory: [GitCommitItem] = []
+
+    enum CodingKeys: String, CodingKey {
+        case isGitRepo, currentBranch, shortCommitHash, latestCommitMessage, latestCommitAuthor, latestCommitDate
+        case hasUncommittedChanges, modifiedFileCount, stagedOrModifiedCount, untrackedCount, changedFiles
+        case upstreamBranch, behindCount, aheadCount, hasOngoingGitOperation
+        case remoteURL, latestTag, recentCommits, commitHistory
+    }
+
+    init(
+        isGitRepo: Bool = false,
+        currentBranch: String = "",
+        shortCommitHash: String = "",
+        latestCommitMessage: String = "",
+        latestCommitAuthor: String = "",
+        latestCommitDate: String = "",
+        hasUncommittedChanges: Bool = false,
+        modifiedFileCount: Int = 0,
+        stagedOrModifiedCount: Int = 0,
+        untrackedCount: Int = 0,
+        changedFiles: [String] = [],
+        upstreamBranch: String = "",
+        behindCount: Int = 0,
+        aheadCount: Int = 0,
+        hasOngoingGitOperation: Bool = false,
+        remoteURL: String = "",
+        latestTag: String = "",
+        recentCommits: [String] = [],
+        commitHistory: [GitCommitItem] = []
+    ) {
+        self.isGitRepo = isGitRepo
+        self.currentBranch = currentBranch
+        self.shortCommitHash = shortCommitHash
+        self.latestCommitMessage = latestCommitMessage
+        self.latestCommitAuthor = latestCommitAuthor
+        self.latestCommitDate = latestCommitDate
+        self.hasUncommittedChanges = hasUncommittedChanges
+        self.modifiedFileCount = modifiedFileCount
+        self.stagedOrModifiedCount = stagedOrModifiedCount
+        self.untrackedCount = untrackedCount
+        self.changedFiles = changedFiles
+        self.upstreamBranch = upstreamBranch
+        self.behindCount = behindCount
+        self.aheadCount = aheadCount
+        self.hasOngoingGitOperation = hasOngoingGitOperation
+        self.remoteURL = remoteURL
+        self.latestTag = latestTag
+        self.recentCommits = recentCommits
+        self.commitHistory = commitHistory
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isGitRepo = try c.decodeIfPresent(Bool.self, forKey: .isGitRepo) ?? false
+        currentBranch = try c.decodeIfPresent(String.self, forKey: .currentBranch) ?? ""
+        shortCommitHash = try c.decodeIfPresent(String.self, forKey: .shortCommitHash) ?? ""
+        latestCommitMessage = try c.decodeIfPresent(String.self, forKey: .latestCommitMessage) ?? ""
+        latestCommitAuthor = try c.decodeIfPresent(String.self, forKey: .latestCommitAuthor) ?? ""
+        latestCommitDate = try c.decodeIfPresent(String.self, forKey: .latestCommitDate) ?? ""
+        hasUncommittedChanges = try c.decodeIfPresent(Bool.self, forKey: .hasUncommittedChanges) ?? false
+        modifiedFileCount = try c.decodeIfPresent(Int.self, forKey: .modifiedFileCount) ?? 0
+        stagedOrModifiedCount = try c.decodeIfPresent(Int.self, forKey: .stagedOrModifiedCount) ?? modifiedFileCount
+        untrackedCount = try c.decodeIfPresent(Int.self, forKey: .untrackedCount) ?? 0
+        changedFiles = try c.decodeIfPresent([String].self, forKey: .changedFiles) ?? []
+        upstreamBranch = try c.decodeIfPresent(String.self, forKey: .upstreamBranch) ?? ""
+        behindCount = try c.decodeIfPresent(Int.self, forKey: .behindCount) ?? 0
+        aheadCount = try c.decodeIfPresent(Int.self, forKey: .aheadCount) ?? 0
+        hasOngoingGitOperation = try c.decodeIfPresent(Bool.self, forKey: .hasOngoingGitOperation) ?? false
+        remoteURL = try c.decodeIfPresent(String.self, forKey: .remoteURL) ?? ""
+        latestTag = try c.decodeIfPresent(String.self, forKey: .latestTag) ?? ""
+        recentCommits = try c.decodeIfPresent([String].self, forKey: .recentCommits) ?? []
+        commitHistory = try c.decodeIfPresent([GitCommitItem].self, forKey: .commitHistory) ?? []
+    }
 }
 
 nonisolated struct InfoPlistSummary: Codable, Sendable, Hashable {

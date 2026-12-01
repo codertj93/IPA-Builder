@@ -233,11 +233,12 @@ struct IPAInspectorView: View {
                                 }
                             }
                         } label: {
-                            Label("对比另一版 IPA", systemImage: "arrow.left.arrow.right")
+                            Label("版本对比", systemImage: "arrow.left.arrow.right")
                                 .font(AppFont.caption)
                         }
                         .menuStyle(.borderedButton)
                         .controlSize(.small)
+                        .fixedSize()
                         .disabled(store.isComparingIPA)
 
                         Button {
@@ -453,7 +454,18 @@ struct IPAInspectorView: View {
                     if let uuid = result.profileUUID, !uuid.isEmpty {
                         GridRow {
                             Text("Profile UUID").foregroundStyle(.secondary)
-                            Text(uuid).font(AppFont.monoSmall).foregroundStyle(.secondary).textSelection(.enabled)
+                            Button {
+                                ClipboardHelper.copy(uuid)
+                                store.showToast("已复制 Profile UUID")
+                            } label: {
+                                Text(uuid)
+                                    .font(AppFont.monoSmall)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .buttonStyle(.plain)
+                            .help("点击复制完整的 Profile UUID：\(uuid)")
                         }
                     }
                 }
@@ -529,26 +541,29 @@ struct IPAInspectorView: View {
                     title: "注册测试设备 UDID 核验（共 \(result.provisionedUDIDs.count) 台）",
                     subtitle: "粘贴 UDID 检索，或直接一键核验当前通过 USB / Wi-Fi 连接的 iPhone",
                     icon: "iphone.gen3.radiowaves.left.and.right"
-                ) {
-                    HStack(spacing: 8) {
-                        Button {
-                            Task { await store.refreshConnectedDevices() }
-                        } label: {
-                            if store.isScanningDevices {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Label("核验已连接真机", systemImage: "iphone.radiowaves.left.and.right")
-                                    .font(AppFont.caption)
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(store.isScanningDevices)
+                )
 
-                        TextField("输入或粘贴 UDID 检索...", text: $udidSearchText)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 220)
+                HStack(spacing: 10) {
+                    TextField("输入或粘贴测试设备的 UDID 检索...", text: $udidSearchText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 360)
+
+                    Button {
+                        Task { await store.refreshConnectedDevices() }
+                    } label: {
+                        if store.isScanningDevices {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Label("核验已连接真机", systemImage: "iphone.radiowaves.left.and.right")
+                                .font(AppFont.caption)
+                        }
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(store.isScanningDevices)
+
+                    Spacer()
                 }
 
                 // 已连接真机一键白名单核验结果

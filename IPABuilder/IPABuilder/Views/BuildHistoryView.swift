@@ -36,51 +36,52 @@ struct BuildHistoryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // 软件沙盒 IPA 产物库顶部概览条
-            HStack(spacing: 12) {
+            // 软件沙盒 IPA 产物库顶部概览条（第一行：标题与产物库操作）
+            HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("IPA 产物库与构建历史 (\(records.count))")
                         .font(AppFont.pageTitle)
-                    let vaultSize = ByteCountFormatter.string(fromByteCount: store.toolchainInfo.managedVaultSizeBytes, countStyle: .file)
-                    Text("软件沙盒目录统一归档 · 当前占用 \(vaultSize) · 支持随时访问与导出")
+                    let vaultSize = FormatHelper.bytes(store.toolchainInfo.managedVaultSizeBytes)
+                    Text("软件沙盒目录统一归档 · 当前占用 \(vaultSize) · 支持导出、直装与补传")
                         .font(AppFont.secondary)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
-                Spacer()
+                Spacer(minLength: 10)
 
-                TextField("搜索文件名、版本或分支...", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 210)
-
-                Button {
-                    showPruneSheet = true
-                } label: {
-                    Label("智能清理", systemImage: "sparkles.rectangle.stack")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(store.buildHistory.isEmpty)
-
-                Button {
-                    store.openManagedVaultFolder()
-                } label: {
-                    Label("产物目录", systemImage: "folder")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                if !records.isEmpty {
-                    Button("清空记录", role: .destructive) {
-                        showClearConfirm = true
+                HStack(spacing: 8) {
+                    Button {
+                        showPruneSheet = true
+                    } label: {
+                        Label("智能清理", systemImage: "sparkles.rectangle.stack")
                     }
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(store.buildHistory.isEmpty)
+
+                    Button {
+                        store.openManagedVaultFolder()
+                    } label: {
+                        Label("产物目录", systemImage: "folder")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    if !records.isEmpty {
+                        Button("清空记录", role: .destructive) {
+                            showClearConfirm = true
+                        }
+                        .controlSize(.small)
+                    }
                 }
+                .fixedSize()
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 12)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
 
-            // 筛选工具条（工程范围 + 构建状态 + 打包类型）
+            // 第二行：多维筛选 + 搜索框（宽窄窗口均不拥挤）
             HStack(spacing: 10) {
                 if project != nil && store.projects.count > 1 {
                     Picker("", selection: $scopeAllProjects) {
@@ -89,17 +90,17 @@ struct BuildHistoryView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 156)
+                    .fixedSize()
                 }
 
                 Picker("", selection: $statusFilter) {
-                    Text("全部状态").tag("all")
-                    Text("仅成功").tag("succeeded")
-                    Text("异常/取消").tag("failed")
+                    Text("全部").tag("all")
+                    Text("成功").tag("succeeded")
+                    Text("异常").tag("failed")
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 204)
+                .fixedSize()
 
                 Menu {
                     Button("全部打包类型") { packTypeFilter = nil }
@@ -113,21 +114,28 @@ struct BuildHistoryView: View {
                 }
                 .menuStyle(.borderedButton)
                 .controlSize(.small)
+                .fixedSize()
 
                 if statusFilter != "all" || packTypeFilter != nil || !searchText.isEmpty {
-                    Button("重置筛选") {
+                    Button("重置") {
                         statusFilter = "all"
                         packTypeFilter = nil
                         searchText = ""
                     }
                     .buttonStyle(.link)
                     .font(AppFont.caption)
+                    .fixedSize()
                 }
 
-                Spacer()
+                Spacer(minLength: 8)
+
+                TextField("搜索文件名、版本或分支...", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .frame(minWidth: 160, maxWidth: 230)
             }
             .padding(.horizontal, 20)
-            .padding(.bottom, 10)
+            .padding(.bottom, 12)
 
             Divider()
 
@@ -386,6 +394,8 @@ struct BuildHistoryView: View {
                             .controlSize(.small)
                         }
 
+                        let hasCloudDist = record.primaryDownloadURL != nil
+                            || record.distributionOutcomes.contains(where: { $0.platform == .testFlight && $0.succeeded })
                         Button {
                             Task { await store.resendBotNotifications(for: record) }
                         } label: {
@@ -393,6 +403,8 @@ struct BuildHistoryView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .disabled(!hasCloudDist)
+                        .help(hasCloudDist ? "重新推送带在线安装链接的群机器人卡片" : "该历史产物仅本地归档、暂无在线安装链接，请先点击「补传分发」")
 
                         Button {
                             inspectingLogRecord = record

@@ -13,6 +13,8 @@ struct BuildWorkbenchView: View {
     @State private var showSavePresetSheet = false
     @State private var newPresetName = ""
     @State private var installTarget: DeviceInstallTarget? = nil
+    @State private var qrPreviewURL: String? = nil
+    @State private var showBranchSwitcher = false
 
     private var scan: ProjectScanResult? { project.lastScan }
     private var readiness: BuildReadinessReport { store.readinessReport(for: project) }
@@ -30,6 +32,10 @@ struct BuildWorkbenchView: View {
             // Left: 打包配置区
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if let git = scan?.gitInfo, git.isGitRepo {
+                        gitBranchStatusCard(git: git)
+                    }
+
                     presetsBarCard
 
                     if !nonTypeBlockers.isEmpty {
@@ -45,7 +51,7 @@ struct BuildWorkbenchView: View {
                 .padding(18)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .frame(minWidth: 340, idealWidth: 430)
+            .frame(minWidth: 390, idealWidth: 440)
 
             // Right: 打包进度、状态与实时控制台
             VStack(spacing: 14) {
@@ -53,7 +59,7 @@ struct BuildWorkbenchView: View {
                 logConsoleCard
             }
             .padding(18)
-            .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
         }
         .sheet(isPresented: $store.showReadinessBlockerSheet) {
             readinessBlockerSheet
@@ -63,6 +69,124 @@ struct BuildWorkbenchView: View {
         }
         .sheet(item: $installTarget) { target in
             DeviceInstallSheet(store: store, target: target)
+        }
+        .sheet(isPresented: $showBranchSwitcher) {
+            GitBranchSwitcherSheet(store: store, project: project)
+        }
+        .sheet(isPresented: Binding(
+            get: { qrPreviewURL != nil },
+            set: { if !$0 { qrPreviewURL = nil } }
+        )) {
+            if let link = qrPreviewURL {
+                VStack(spacing: 14) {
+                    Text("扫码安装测试包")
+                        .font(.system(size: 16, weight: .bold))
+                    QRCodeImageView(content: link, size: 190)
+                    Text(link)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    HStack {
+                        Button("复制链接") {
+                            ClipboardHelper.copy(link)
+                            store.showToast("已复制下载链接")
+                        }
+                        Button("浏览器打开") {
+                            if let u = URL(string: link) { NSWorkspace.shared.open(u) }
+                        }
+                        Button("关闭") { qrPreviewURL = nil }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding(24)
+                .frame(width: 340)
+            }
+        }
+    }
+
+    // MARK: - Git Branch Switcher & Pre-Build Sync Status Card
+
+    private func gitBranchStatusCard(git: GitRepositoryInfo) -> some View {
+        SurfaceCard(padding: 13) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text(git.currentBranch.isEmpty ? "Git 仓库" : git.currentBranch)
+                        .font(AppFont.bodySemibold)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 6)
+
+                    HStack(spacing: 6) {
+                        Button {
+                            showBranchSwitcher = true
+                        } label: {
+                            Label("切换分支", systemImage: "arrow.left.arrow.right")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(store.isBuilding && store.activeBuildProjectID == project.id)
+
+                        Button {
+                            Task { _ = await store.refreshGitStatus(for: project.id, fetchRemote: true) }
+                        } label: {
+                            if store.isOperatingGit {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 11.5))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(store.isOperatingGit)
+                        .help("检查远程最新提交 (git fetch)")
+                    }
+                    .fixedSize()
+                }
+
+                FlowLayout(spacing: 6) {
+                    if git.hasOngoingGitOperation {
+                        StatusPill(text: "Merge / Rebase 中间态", icon: "exclamationmark.octagon.fill", tint: .red)
+                    }
+                    if git.behindCount > 0 {
+                        StatusPill(text: "远端有 \(git.behindCount) 个未拉取提交", icon: "arrow.down.circle.fill", tint: .red)
+                    }
+                    if git.hasUncommittedChanges {
+                        StatusPill(text: "\(git.modifiedFileCount) 处未提交代码", icon: "pencil.circle.fill", tint: .orange)
+                    } else if git.behindCount == 0 && !git.hasOngoingGitOperation {
+                        StatusPill(text: "工作区干净", icon: "checkmark.circle.fill", tint: .green)
+                    }
+                    if git.aheadCount > 0 {
+                        StatusPill(text: "领先 \(git.aheadCount) 提交", icon: "arrow.up.circle", tint: .teal)
+                    }
+                }
+
+                if git.behindCount > 0 {
+                    HStack(spacing: 8) {
+                        Text(git.hasUncommittedChanges
+                             ? "存在本地未提交修改，请先提交或暂存后再拉取远端最新代码。"
+                             : "建议先拉取远端最新代码后再开始打包。")
+                            .font(AppFont.captionRegular)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if !git.hasUncommittedChanges && !git.hasOngoingGitOperation {
+                            Button {
+                                Task { _ = await store.pullLatestGit(for: project.id) }
+                            } label: {
+                                Label("拉取最新", systemImage: "arrow.down.to.line")
+                                    .font(AppFont.caption)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(store.isOperatingGit || store.isBuilding)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -203,8 +327,8 @@ struct BuildWorkbenchView: View {
         SurfaceCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeaderRow(
-                    title: "打包类型",
-                    subtitle: "根据本机证书、描述文件与签名模式实时校验可用状态",
+                    title: "第一步 · 选择打包类型",
+                    subtitle: "先确定打包类型，系统将实时校验签名能力并自动切换专属分发模式",
                     icon: "square.grid.2x2.fill"
                 )
 
@@ -233,7 +357,7 @@ struct BuildWorkbenchView: View {
                             Spacer()
                         }
 
-                        HStack(spacing: 8) {
+                        FlowLayout(spacing: 8) {
                             if let fallback = availabilities.first(where: \.canPackage) {
                                 Button {
                                     store.updatePackagingType(for: project.id, to: fallback.type)
@@ -256,7 +380,7 @@ struct BuildWorkbenchView: View {
 
                             if project.signingMode != .manual {
                                 Button {
-                                    store.updateProject(project.id) { $0.signingMode = .manual }
+                                    store.updateSigningMode(for: project.id, to: .manual)
                                 } label: {
                                     Label("切换为手动签名", systemImage: "checkmark.seal")
                                         .font(AppFont.caption)
@@ -294,27 +418,37 @@ struct BuildWorkbenchView: View {
                     Image(systemName: item.type.iconName)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(iconColor)
-                    Text(item.type.title)
-                        .font(AppFont.bodySemibold)
-                        .foregroundStyle(isSupported || isSelected ? .primary : .secondary)
-                        .lineLimit(1)
+                        .fixedSize()
                     Spacer(minLength: 4)
                     if isSupported {
                         Text(item.hasMatchingProfile ? "已匹配" : "自动托管")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(.green)
-                            .padding(.horizontal, 6)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 6.5)
                             .padding(.vertical, 2)
                             .background(Color.green.opacity(0.14), in: Capsule())
                     } else {
-                        Label("不可用", systemImage: "lock.fill")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.14), in: Capsule())
+                        HStack(spacing: 3) {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text("不可用")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
                     }
                 }
+
+                Text(item.type.title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(isSupported || isSelected ? .primary : .secondary)
+                    .lineLimit(1)
 
                 Text(item.statusHint)
                     .font(AppFont.captionRegular)
@@ -323,7 +457,7 @@ struct BuildWorkbenchView: View {
                     .multilineTextAlignment(.leading)
             }
             .padding(11)
-            .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 86, alignment: .topLeading)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(fillColor))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(borderColor, lineWidth: borderWidth))
             .opacity(isSupported || isSelected ? 1.0 : 0.65)
@@ -401,7 +535,7 @@ struct BuildWorkbenchView: View {
                     Picker("", selection: Binding(
                         get: { project.signingMode },
                         set: { newVal in
-                            store.updateProject(project.id) { $0.signingMode = newVal }
+                            store.updateSigningMode(for: project.id, to: newVal)
                         }
                     )) {
                         ForEach(SigningMode.allCases) { mode in
@@ -414,7 +548,13 @@ struct BuildWorkbenchView: View {
 
                 if project.signingMode == .manual {
                     VStack(alignment: .leading, spacing: 10) {
-                        let certs = scan?.signingIdentities ?? []
+                        let needsDistCert = project.selectedPackagingType != .development
+                        let certs = (scan?.signingIdentities ?? []).sorted { lhs, rhs in
+                            let lMatch = lhs.isDistribution == needsDistCert
+                            let rMatch = rhs.isDistribution == needsDistCert
+                            if lMatch != rMatch { return lMatch }
+                            return lhs.name < rhs.name
+                        }
                         HStack {
                             Text("签名证书")
                                 .font(AppFont.secondary)
@@ -431,14 +571,23 @@ struct BuildWorkbenchView: View {
                                 )) {
                                     Text("请选择本地签名证书...").tag("")
                                     ForEach(certs) { cert in
-                                        Text(cert.name).tag(cert.name)
+                                        let prefix = (cert.isDistribution == needsDistCert) ? "✓ " : "[类型不匹配] "
+                                        Text("\(prefix)\(cert.name)").tag(cert.name)
                                     }
                                 }
                                 .labelsHidden()
                             }
                         }
 
-                        let profiles = scan?.allLocalProfiles ?? []
+                        let targetProfType = project.selectedPackagingType.matchingProfileType
+                        let profiles = (scan?.allLocalProfiles ?? []).sorted { lhs, rhs in
+                            let lScore = (!lhs.isExpired && lhs.profileType == targetProfType ? 2 : 0)
+                                + (lhs.matches(bundleIdentifier: scan?.bundleIdentifier ?? "") ? 1 : 0)
+                            let rScore = (!rhs.isExpired && rhs.profileType == targetProfType ? 2 : 0)
+                                + (rhs.matches(bundleIdentifier: scan?.bundleIdentifier ?? "") ? 1 : 0)
+                            if lScore != rScore { return lScore > rScore }
+                            return lhs.name < rhs.name
+                        }
                         HStack {
                             Text("描述文件")
                                 .font(AppFont.secondary)
@@ -448,10 +597,15 @@ struct BuildWorkbenchView: View {
                                 get: { project.manualProfileUUID },
                                 set: { val in store.updateProject(project.id) { $0.manualProfileUUID = val } }
                             )) {
-                                Text("请选择 .mobileprovision...").tag("")
+                                Text("请选择 \(targetProfType.rawValue) 描述文件...").tag("")
                                 ForEach(profiles) { prof in
-                                    let status = prof.isExpired ? "[已过期] " : ""
-                                    Text("\(status)\(prof.name) (\(prof.profileType.rawValue))").tag(prof.uuid)
+                                    let tag: String = {
+                                        if prof.isExpired { return "[已过期] " }
+                                        if prof.profileType != targetProfType { return "[\(prof.profileType.rawValue)·不匹配] " }
+                                        if prof.matches(bundleIdentifier: scan?.bundleIdentifier ?? "") { return "✓ " }
+                                        return "[其他AppID] "
+                                    }()
+                                    Text("\(tag)\(prof.name) (\(prof.profileType.rawValue))").tag(prof.uuid)
                                 }
                             }
                             .labelsHidden()
@@ -487,14 +641,31 @@ struct BuildWorkbenchView: View {
         }
     }
 
-    // MARK: - Single-Select Distribution & Multi-Select Group Bots
+    // MARK: - Single-Select Distribution (Strictly Filtered by Packaging Type) & Multi-Select Group Bots
 
     private var distributionAndBotCard: some View {
-        SurfaceCard(padding: 16) {
+        let packType = project.selectedPackagingType
+        let typeAvailable = currentTypeAvailability?.canPackage ?? false
+        let compatibleProfiles = store.compatibleDistributions(for: packType)
+        let configuredCompatibleProfiles = compatibleProfiles.filter(\.isConfigured)
+        let activeDist = store.effectiveSelectedDistribution(for: project)
+        let isLocalOnly = activeDist == nil
+
+        let sectionTitle = "第二步 · 打包后分发方式（可选）"
+        let sectionSubtitle: String = {
+            if configuredCompatibleProfiles.isEmpty {
+                return "当前未配置适用于 \(packType.title) 的云端分发项，本次将仅打包并归档至本地"
+            }
+            return packType == .testFlight
+                ? "可仅本地打包，或按需勾选下方已配置的 TestFlight 通道自动上传"
+                : "可仅本地打包，或按需单选下方适用于 \(packType.title) 的分发渠道自动上传"
+        }()
+
+        return SurfaceCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeaderRow(
-                    title: "分发渠道（单选）与群机器人",
-                    subtitle: "单次打包产物仅对应唯一分发目标，群机器人支持多群同时播报",
+                    title: sectionTitle,
+                    subtitle: sectionSubtitle,
                     icon: "paperplane.fill"
                 ) {
                     Button("管理配置") {
@@ -506,22 +677,41 @@ struct BuildWorkbenchView: View {
 
                 Divider()
 
-                // 单选分发渠道（互斥单选 + 与当前打包类型兼容性校验）
-                VStack(alignment: .leading, spacing: 7) {
-                    Text("分发目标（单选）")
-                        .font(AppFont.caption)
-                        .foregroundStyle(.secondary)
+                if !typeAvailable {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(.orange)
+                        Text("当前「\(packType.title)」打包类型暂不可用，请先在上方切换可用的打包类型或完善签名配置。")
+                            .font(AppFont.captionRegular)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                }
+
+                // 单选分发目标（始终提供「仅本地打包（不上传）」，云端分发完全取决于是否配置了与当前打包类型兼容的分发项）
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text(packType == .testFlight ? "TestFlight 分发方式" : "\(packType.shortTitle) 分发方式")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        StatusPill(
+                            text: activeDist.map { "打包后上传至 \($0.name)" } ?? "仅本地打包（不上传）",
+                            tint: activeDist != nil ? .accentColor : .secondary
+                        )
+                    }
 
                     FlowLayout(spacing: 8) {
-                        // 选项 0：仅本地导出
-                        let isLocalOnly = project.selectedDistributionID == nil
+                        // 选项 0：始终可选的「仅本地打包（不上传）」
                         Button {
                             store.selectDistribution(nil, for: project.id)
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: isLocalOnly ? "largecircle.fill.circle" : "circle")
                                     .font(.system(size: 12.5))
-                                Text("仅本地导出")
+                                Text("仅本地打包（不上传）")
                                     .font(AppFont.bodyMedium)
                             }
                             .padding(.horizontal, 11)
@@ -538,69 +728,102 @@ struct BuildWorkbenchView: View {
                         }
                         .buttonStyle(.plain)
 
-                        // 已配置的云端分发渠道（单选 + 兼容性门禁）
-                        ForEach(store.distributionProfiles.filter(\.isEnabled)) { profile in
-                            let isSelected = project.selectedDistributionID == profile.id
-                            let compat = profile.platform.compatibility(with: project.selectedPackagingType)
-                            let selectable = profile.isConfigured && compat.compatible
+                        // 仅渲染与当前打包类型严格兼容且已添加的分发渠道
+                        ForEach(compatibleProfiles) { profile in
+                            let isSelected = activeDist?.id == profile.id
+                            let selectable = profile.isConfigured
 
                             Button {
                                 store.selectDistribution(profile.id, for: project.id)
                             } label: {
                                 HStack(spacing: 6) {
-                                    Image(systemName: !selectable ? "slash.circle" : (isSelected ? "largecircle.fill.circle" : "circle"))
+                                    Image(systemName: !selectable ? "exclamationmark.circle" : (isSelected ? "largecircle.fill.circle" : "circle"))
                                         .font(.system(size: 12.5))
                                     Image(systemName: profile.platform.iconName)
                                         .font(.system(size: 12))
                                     Text(profile.name)
                                         .font(AppFont.bodyMedium)
-                                    if !profile.isConfigured {
-                                        Text("未完善")
+                                    if !selectable {
+                                        Text("待完善")
                                             .font(.system(size: 11))
                                             .foregroundStyle(.orange)
-                                    } else if !compat.compatible {
-                                        Text("不兼容")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.secondary)
                                     }
                                 }
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 6)
                                 .background(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(isSelected && selectable ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.05))
+                                        .fill(isSelected ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.05))
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(isSelected && selectable ? Color.accentColor : Color.clear, lineWidth: 1)
+                                        .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1)
                                 )
-                                .foregroundStyle(isSelected && selectable ? Color.accentColor : (selectable ? Color.primary : Color.secondary))
+                                .foregroundStyle(isSelected ? Color.accentColor : (selectable ? Color.primary : Color.secondary))
                             }
                             .buttonStyle(.plain)
-                            .disabled(!selectable)
-                            .opacity(selectable ? 1.0 : 0.55)
-                            .help(compat.reason ?? (profile.isConfigured ? "打包完成后自动上传至 \(profile.name)" : "请先在「分发与机器人」完善并保存配置"))
+                            .opacity(selectable ? 1.0 : 0.72)
+                            .help(profile.configurationWarning ?? "打包完成后自动上传至 \(profile.name)")
                         }
                     }
 
-                    if store.distributionProfiles.isEmpty {
-                        Text("尚未添加蒲公英、fir.im 或 TestFlight 渠道，点击右上角「管理配置」即可添加。")
+                    // 未配置任何可用的兼容云端分发项时，明确说明本次仅支持本地打包，并提供非阻断的一键配置入口
+                    if configuredCompatibleProfiles.isEmpty {
+                        HStack(spacing: 8) {
+                            Text(compatibleProfiles.isEmpty
+                                 ? (packType == .testFlight
+                                    ? "未配置 TestFlight 上传通道，无法自动上传（不影响本地打 App Store 包）。"
+                                    : "未配置蒲公英 / fir.im 等分发项，无法自动上传（不影响本地打 \(packType.shortTitle) 包）。")
+                                 : "已添加的兼容分发项参数尚未完善，完善保存后即可启用自动上传。")
+                                .font(AppFont.captionRegular)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                store.navigateToConfigureDistribution(for: packType)
+                            } label: {
+                                Text(packType == .testFlight ? "去配置 TestFlight →" : "去配置分发项 →")
+                                    .font(AppFont.caption)
+                            }
+                            .buttonStyle(.link)
+                            .fixedSize()
+                        }
+                        .padding(.top, 2)
+                    } else if packType == .development && activeDist != nil {
+                        Text("提示：Development 签名包仅允许描述文件白名单内的开发设备安装，面向多位测试同学分发建议使用 Ad-Hoc。")
                             .font(AppFont.captionRegular)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
                     }
                 }
+                .opacity(typeAvailable ? 1.0 : 0.6)
 
-                // 群机器人通知（支持多选）
+                // 群机器人通知（强依赖云端分发渠道：推送的是在线安装链接而非 .ipa 文件）
                 if !store.botConfigs.isEmpty {
                     Divider()
+                    let botsAvailable = activeDist != nil
                     VStack(alignment: .leading, spacing: 7) {
-                        Text("群机器人通知（可多选）")
-                            .font(AppFont.caption)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text(botsAvailable
+                                 ? "群机器人通知（将附带「\(activeDist?.name ?? "")」在线安装链接，可多选）"
+                                 : "群机器人通知（需先选择上方云端分发渠道）")
+                                .font(AppFont.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if !botsAvailable {
+                                StatusPill(text: "仅本地打包时不推送", icon: "lock.fill", tint: .secondary)
+                            }
+                        }
+
+                        if !botsAvailable {
+                            Text("iOS 无法通过群附件直接安装 .ipa，群机器人推送的是分发平台生成的在线安装链接；选择蒲公英 / fir.im / TestFlight 后即可勾选群通知。")
+                                .font(AppFont.captionRegular)
+                                .foregroundStyle(.tertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
 
                         FlowLayout(spacing: 8) {
                             ForEach(store.botConfigs.filter(\.isEnabled)) { bot in
                                 let selected = project.selectedBotIDs.contains(bot.id)
+                                let interactive = botsAvailable && bot.isConfigured
                                 Button {
                                     store.updateProject(project.id) { proj in
                                         if selected {
@@ -611,8 +834,8 @@ struct BuildWorkbenchView: View {
                                     }
                                 } label: {
                                     HStack(spacing: 5) {
-                                        Image(systemName: selected ? "checkmark.square.fill" : "square")
-                                            .font(.system(size: 12.5))
+                                        Image(systemName: !botsAvailable ? "lock" : (selected ? "checkmark.square.fill" : "square"))
+                                            .font(.system(size: 12))
                                         Text(bot.name)
                                             .font(AppFont.bodyMedium)
                                     }
@@ -620,13 +843,14 @@ struct BuildWorkbenchView: View {
                                     .padding(.vertical, 6)
                                     .background(
                                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .fill(selected ? Color.green.opacity(0.15) : Color.primary.opacity(0.05))
+                                            .fill(interactive && selected ? Color.green.opacity(0.15) : Color.primary.opacity(0.05))
                                     )
-                                    .foregroundStyle(selected ? Color.green : Color.primary)
+                                    .foregroundStyle(interactive && selected ? Color.green : (interactive ? Color.primary : Color.secondary))
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(!bot.isConfigured)
-                                .opacity(bot.isConfigured ? 1.0 : 0.55)
+                                .disabled(!interactive)
+                                .opacity(interactive ? 1.0 : 0.5)
+                                .help(botsAvailable ? (bot.isConfigured ? "上传完成后自动通知「\(bot.name)」" : "请先完善该机器人 Webhook URL") : "请先在上方选择云端分发渠道后再启用群机器人通知")
                             }
                         }
                     }
@@ -708,7 +932,7 @@ struct BuildWorkbenchView: View {
                         .font(AppFont.body)
                     }
 
-                    HStack(spacing: 16) {
+                    FlowLayout(spacing: 12) {
                         Toggle("编译前 Clean", isOn: Binding(
                             get: { project.cleanBeforeBuild },
                             set: { v in store.updateProject(project.id) { $0.cleanBeforeBuild = v } }
@@ -807,9 +1031,11 @@ struct BuildWorkbenchView: View {
                                 branch: scan.gitInfo.currentBranch,
                                 packType: project.selectedPackagingType
                             )
-                            Text("产物命名：\(previewName)  ·  存入软件沙盒产物库")
+                            Text("产物：\(previewName)")
                                 .font(AppFont.monoSmall)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                     }
 
@@ -830,15 +1056,24 @@ struct BuildWorkbenchView: View {
                         Button {
                             store.requestStartBuild(for: project.id)
                         } label: {
-                            Label(canLaunchBuild ? "开始打包" : "暂不可打包", systemImage: canLaunchBuild ? "play.fill" : "exclamationmark.shield")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .padding(.horizontal, 8)
+                            if store.isCheckingPreBuildGit {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("检查代码状态...")
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                }
+                                .padding(.horizontal, 6)
+                            } else {
+                                Label(canLaunchBuild ? "开始打包" : "暂不可打包", systemImage: canLaunchBuild ? "play.fill" : "exclamationmark.shield")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .padding(.horizontal, 8)
+                            }
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
-                        // 不具备打包能力时严格禁用打包触发，杜绝盲目执行后失败
-                        .disabled(!canLaunchBuild)
-                        .help(canLaunchBuild ? "开始编译打包 (⌘B)" : (readiness.blockers.first?.detail ?? "请先解决左侧阻断项"))
+                        // 不具备打包能力或正在进行打包前 Git 检查时严格禁用
+                        .disabled(!canLaunchBuild || store.isCheckingPreBuildGit)
+                        .help(canLaunchBuild ? "开始编译打包（自动检查未提交与未拉取代码 · ⌘B）" : (readiness.blockers.first?.detail ?? "请先解决左侧阻断项"))
                     }
                 }
 
@@ -886,6 +1121,31 @@ struct BuildWorkbenchView: View {
                         }
 
                         FlowLayout(spacing: 7) {
+                            if let link = rec.primaryDownloadURL {
+                                Button {
+                                    ClipboardHelper.copy(link)
+                                    store.showToast("已复制分发下载链接")
+                                } label: {
+                                    Label("复制分发链接", systemImage: "link")
+                                        .font(AppFont.caption)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+
+                                Button {
+                                    qrPreviewURL = link
+                                } label: {
+                                    Label("扫码安装", systemImage: "qrcode")
+                                        .font(AppFont.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+
+                            if rec.distributionOutcomes.contains(where: { $0.platform == .testFlight && $0.succeeded }) {
+                                StatusPill(text: "已提交至 TestFlight", icon: "airplane.departure", tint: .green)
+                            }
+
                             if rec.packagingType != .testFlight {
                                 Button {
                                     installTarget = DeviceInstallTarget(
@@ -897,7 +1157,7 @@ struct BuildWorkbenchView: View {
                                     Label("安装真机", systemImage: "iphone.and.arrow.forward")
                                         .font(AppFont.caption)
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.bordered)
                                 .controlSize(.small)
                             }
 
@@ -938,6 +1198,23 @@ struct BuildWorkbenchView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                        }
+
+                        if let failedDist = rec.distributionOutcomes.first(where: { !$0.succeeded }) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                Text("IPA 已生成，但上传「\(failedDist.profileName)」失败：\(failedDist.message)")
+                                    .font(AppFont.captionRegular)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                Spacer()
+                                Button("去历史页补传") {
+                                    store.navigate(to: .history)
+                                }
+                                .buttonStyle(.link)
+                                .font(AppFont.caption)
+                            }
                         }
                     }
                     .padding(12)
@@ -1047,27 +1324,45 @@ struct BuildWorkbenchView: View {
             }
         }()
 
-        return VStack(spacing: 5) {
-            HStack(spacing: 4) {
-                if state == 1 {
-                    ProgressView().controlSize(.mini)
-                } else if state == 2 {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: 12)).foregroundStyle(.green)
-                } else if state == 3 {
-                    Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(.red)
-                } else {
-                    Image(systemName: stage.iconName).font(.system(size: 11.5)).foregroundStyle(.secondary)
+        let stageLabel: String = {
+            if stage == .distribute {
+                if let active = store.effectiveSelectedDistribution(for: project) {
+                    return active.platform == .testFlight ? "上传 TF" : "云端分发"
                 }
-                Text(stage.title)
-                    .font(.system(size: 12, weight: state == 1 ? .semibold : .medium))
+                return "本地归档"
+            }
+            if stage == .notify {
+                return store.effectiveSelectedBots(for: project).isEmpty ? "无群推" : "群通知"
+            }
+            return stage.title
+        }()
+
+        return VStack(spacing: 5) {
+            VStack(spacing: 3) {
+                Group {
+                    if state == 1 {
+                        ProgressView().controlSize(.mini)
+                    } else if state == 2 {
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: 13)).foregroundStyle(.green)
+                    } else if state == 3 {
+                        Image(systemName: "xmark.circle.fill").font(.system(size: 13)).foregroundStyle(.red)
+                    } else {
+                        Image(systemName: stage.iconName).font(.system(size: 12.5)).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(height: 15)
+
+                Text(stageLabel)
+                    .font(.system(size: 11.5, weight: state == 1 ? .semibold : .medium))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.82)
             }
             RoundedRectangle(cornerRadius: 2)
                 .fill(state == 0 ? Color.primary.opacity(0.08) : tint)
                 .frame(height: 3)
         }
-        .padding(.vertical, 6)
-        .padding(.horizontal, 6)
+        .padding(.vertical, 7)
+        .padding(.horizontal, 5)
         .frame(maxWidth: .infinity)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1080,57 +1375,65 @@ struct BuildWorkbenchView: View {
     private var logConsoleCard: some View {
         SurfaceCard(padding: 0) {
             VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Label("构建日志", systemImage: "terminal.fill")
-                        .font(AppFont.bodySemibold)
-                        .fixedSize()
-                    Text("\(filteredLogs.count) 行")
-                        .font(AppFont.monoSmall)
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
-                    Spacer(minLength: 4)
+                // 两行自适应日志控制台头部：窄屏下绝不溢出截断
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Label("构建日志", systemImage: "terminal.fill")
+                            .font(AppFont.bodySemibold)
+                            .fixedSize()
+                        Text("\(filteredLogs.count) 行")
+                            .font(AppFont.monoSmall)
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        Spacer(minLength: 8)
 
-                    TextField("搜索日志...", text: $logSearchQuery)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.small)
-                        .frame(minWidth: 105, maxWidth: 145)
+                        HStack(spacing: 10) {
+                            Button {
+                                ClipboardHelper.copy(store.liveLogs.map(\.text).joined(separator: "\n"))
+                                store.showToast("已复制完整构建日志")
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("复制日志")
 
-                    Toggle("仅异常", isOn: $logFilterOnlyIssues)
-                        .toggleStyle(.checkbox)
-                        .font(AppFont.captionRegular)
+                            Button {
+                                let name = "\(project.selectedScheme.isEmpty ? "IPABuilder" : project.selectedScheme)_build.log"
+                                store.exportBuildLogs(defaultName: name, content: store.liveLogs.map(\.text).joined(separator: "\n"))
+                            } label: {
+                                Image(systemName: "square.and.arrow.down")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(store.liveLogs.isEmpty)
+                            .help("导出构建日志为文件")
+
+                            Button {
+                                store.liveLogs.removeAll()
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("清空日志")
+                        }
                         .fixedSize()
-
-                    Toggle("自动滚底", isOn: $logAutoScroll)
-                        .toggleStyle(.checkbox)
-                        .font(AppFont.captionRegular)
-                        .fixedSize()
-
-                    Button {
-                        ClipboardHelper.copy(store.liveLogs.map(\.text).joined(separator: "\n"))
-                        store.showToast("已复制完整构建日志")
-                    } label: {
-                        Image(systemName: "doc.on.doc")
                     }
-                    .buttonStyle(.borderless)
-                    .help("复制日志")
 
-                    Button {
-                        let name = "\(project.selectedScheme.isEmpty ? "IPABuilder" : project.selectedScheme)_build.log"
-                        store.exportBuildLogs(defaultName: name, content: store.liveLogs.map(\.text).joined(separator: "\n"))
-                    } label: {
-                        Image(systemName: "square.and.arrow.down")
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(store.liveLogs.isEmpty)
-                    .help("导出构建日志为文件")
+                    HStack(spacing: 10) {
+                        TextField("搜索日志关键字...", text: $logSearchQuery)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                            .frame(maxWidth: .infinity)
 
-                    Button {
-                        store.liveLogs.removeAll()
-                    } label: {
-                        Image(systemName: "trash")
+                        Toggle("仅异常", isOn: $logFilterOnlyIssues)
+                            .toggleStyle(.checkbox)
+                            .font(AppFont.captionRegular)
+                            .fixedSize()
+
+                        Toggle("自动滚底", isOn: $logAutoScroll)
+                            .toggleStyle(.checkbox)
+                            .font(AppFont.captionRegular)
+                            .fixedSize()
                     }
-                    .buttonStyle(.borderless)
-                    .help("清空日志")
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)

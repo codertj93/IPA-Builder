@@ -213,3 +213,11 @@ enum ClipboardHelper {
         NSPasteboard.general.setString(text, forType: .string)
     }
 }
+
+enum FormatHelper {
+    /// 友好格式化字节数，避免中文界面出现英文 "Zero KB"
+    static func bytes(_ count: Int64) -> String {
+        guard count > 0 else { return "0 MB" }
+        return ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+    }
+}

@@ -44,21 +44,29 @@ nonisolated enum DistributionPlatform: String, CaseIterable, Identifiable, Codab
         }
     }
 
-    /// 校验该分发平台是否与当前所选 IPA 打包类型兼容
+    /// 校验该分发平台是否与当前所选 IPA 打包类型兼容（严格按打包类型决定允许的分发模式）
     func compatibility(with packagingType: PackagingType) -> (compatible: Bool, reason: String?) {
-        switch self {
+        switch packagingType {
         case .testFlight:
-            if packagingType == .testFlight {
+            if self == .testFlight {
                 return (true, nil)
             }
-            return (false, "仅 TestFlight / App Store 类型的包可上传至 TestFlight")
-        case .pgyer, .firIm:
-            if packagingType == .testFlight {
-                return (false, "App Store 签名的 IPA 无法通过\(shortTitle)安装，请改选 TestFlight 或切换为 Dev / Ad-Hoc 包")
+            return (false, "TestFlight / App Store 签名包仅支持上传至 TestFlight（或本地导出），无法通过\(shortTitle)安装")
+        case .development, .adHoc, .enterprise:
+            if self == .testFlight {
+                return (false, "\(packagingType.title) 签名包无法上传至 TestFlight，请选择蒲公英、fir.im、自定义分发或仅本地导出")
             }
             return (true, nil)
-        case .customHTTP:
-            return (true, nil)
+        }
+    }
+
+    /// 返回指定打包类型允许使用的分发平台集合
+    static func supportedPlatforms(for packagingType: PackagingType) -> [DistributionPlatform] {
+        switch packagingType {
+        case .testFlight:
+            return [.testFlight]
+        case .development, .adHoc, .enterprise:
+            return [.pgyer, .firIm, .customHTTP]
         }
     }
 }
@@ -105,17 +113,50 @@ nonisolated struct DistributionProfile: Identifiable, Codable, Sendable, Hashabl
     var customAuthHeaderValue: String = ""
     var customDownloadURLJSONKey: String = "url"
 
-    var isConfigured: Bool {
+    var configurationWarning: String? {
         switch platform {
         case .pgyer:
-            return !pgyerAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if pgyerAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "缺少蒲公英 API Key"
+            }
+            if pgyerInstallType == .passwordInstall && pgyerPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "已选择密码安装，但未填写安装密码"
+            }
+            return nil
         case .firIm:
-            return !firAPIToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if firAPIToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "缺少 fir.im API Token"
+            }
+            return nil
         case .testFlight:
-            return !ascKeyID.isEmpty && !ascIssuerID.isEmpty && !ascP8FilePath.isEmpty
+            if ascKeyID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "缺少 App Store Connect Key ID"
+            }
+            if ascIssuerID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "缺少 Issuer ID"
+            }
+            let p8 = ascP8FilePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if p8.isEmpty {
+                return "未选择 .p8 私钥文件"
+            }
+            if !FileManager.default.fileExists(atPath: p8) {
+                return "找不到 .p8 私钥文件，请重新选择"
+            }
+            return nil
         case .customHTTP:
-            return URL(string: customUploadURL.trimmingCharacters(in: .whitespacesAndNewlines)) != nil && !customUploadURL.isEmpty
+            let trimmed = customUploadURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = URL(string: trimmed),
+                  let scheme = url.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  url.host != nil else {
+                return "请输入有效的 http(s) 上传地址"
+            }
+            return nil
         }
+    }
+
+    var isConfigured: Bool {
+        configurationWarning == nil
     }
 }
 

@@ -27,8 +27,9 @@ struct DistributionAndBotsView: View {
                     Text("分发渠道配置 (\(store.distributionProfiles.count))").tag(0)
                     Text("办公群机器人 (\(store.botConfigs.count))").tag(1)
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 360)
+                .fixedSize()
 
                 Spacer()
 
@@ -76,7 +77,11 @@ struct DistributionAndBotsView: View {
             }
         }
         .onAppear {
-            if selectedDistributionID == nil {
+            if let focusID = store.pendingDistributionFocusID {
+                selectedSection = 0
+                selectedDistributionID = focusID
+                store.pendingDistributionFocusID = nil
+            } else if selectedDistributionID == nil {
                 selectedDistributionID = store.distributionProfiles.first?.id
             }
             if selectedBotID == nil {
@@ -84,6 +89,14 @@ struct DistributionAndBotsView: View {
             }
             syncDraftDistribution()
             syncDraftBot()
+        }
+        .onChange(of: store.pendingDistributionFocusID) { _, newFocus in
+            if let focusID = newFocus {
+                selectedSection = 0
+                selectedDistributionID = focusID
+                store.pendingDistributionFocusID = nil
+                syncDraftDistribution()
+            }
         }
         .onChange(of: selectedDistributionID) { _, _ in
             syncDraftDistribution()
@@ -262,17 +275,31 @@ struct DistributionAndBotsView: View {
 
         return SurfaceCard(padding: 20) {
             VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .center) {
-                    SectionHeaderRow(
-                        title: current.platform.title,
-                        subtitle: current.platform.description,
-                        icon: current.platform.iconName
-                    )
+                SectionHeaderRow(
+                    title: current.platform.title,
+                    subtitle: current.platform.description,
+                    icon: current.platform.iconName
+                ) {
                     Toggle("启用", isOn: Binding(
                         get: { draftDistribution?.isEnabled ?? true },
                         set: { draftDistribution?.isEnabled = $0 }
                     ))
                     .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+
+                HStack(spacing: 8) {
+                    let compatLabel = current.platform == .testFlight
+                        ? "仅适用于 TestFlight / App Store 打包"
+                        : "适用于 Development / Ad-Hoc / Enterprise 打包"
+                    StatusPill(text: compatLabel, icon: "shippingbox", tint: .accentColor)
+                    if let warn = current.configurationWarning {
+                        StatusPill(text: warn, icon: "exclamationmark.triangle.fill", tint: .orange)
+                    } else {
+                        StatusPill(text: "配置已就绪", icon: "checkmark.circle.fill", tint: .green)
+                    }
+                    Spacer()
                 }
 
                 Divider()
@@ -460,8 +487,8 @@ struct DistributionAndBotsView: View {
             return
         }
         draft.name = trimmedName
-        if !draft.isConfigured {
-            store.showToast("请先补全该平台的必填密钥或接口地址后再保存", isError: true)
+        if let warning = draft.configurationWarning {
+            store.showToast("无法保存：\(warning)", isError: true)
             return
         }
         store.updateDistributionProfile(draft)
@@ -472,7 +499,31 @@ struct DistributionAndBotsView: View {
     // MARK: - Office Group Bots
 
     private var botsSplitView: some View {
-        HStack(spacing: 0) {
+        VStack(spacing: 0) {
+            if !store.hasAnyConfiguredDistribution {
+                HStack(spacing: 10) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text("群机器人推送的是分发平台生成的「iOS 在线安装链接卡片」（iOS 无法通过聊天文件直接安装 .ipa）。请先配置并启用至少一个分发渠道（如蒲公英 / fir.im / TestFlight），打包时才可联动群推送。")
+                        .font(AppFont.captionRegular)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("先去配置分发渠道 →") {
+                        selectedSection = 0
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(Color.orange.opacity(0.09))
+
+                Divider()
+            }
+
+            HStack(spacing: 0) {
             VStack(spacing: 0) {
                 if store.botConfigs.isEmpty {
                     VStack(spacing: 12) {
@@ -564,6 +615,7 @@ struct DistributionAndBotsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        }
     }
 
     private func botEditor(saved: BotConfig) -> some View {
@@ -579,34 +631,37 @@ struct DistributionAndBotsView: View {
 
         return SurfaceCard(padding: 20) {
             VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .center) {
-                    SectionHeaderRow(
-                        title: current.platform.title,
-                        subtitle: "支持自定义卡片模板、加签校验与一键连通性测试",
-                        icon: current.platform.iconName
-                    )
+                SectionHeaderRow(
+                    title: current.platform.title,
+                    subtitle: "上传至分发平台后，自动向群内推送带 iOS 在线安装链接的富文本卡片",
+                    icon: current.platform.iconName
+                ) {
+                    HStack(spacing: 10) {
+                        Toggle("启用", isOn: Binding(
+                            get: { draftBot?.isEnabled ?? true },
+                            set: { draftBot?.isEnabled = $0 }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
 
-                    Toggle("启用", isOn: Binding(
-                        get: { draftBot?.isEnabled ?? true },
-                        set: { draftBot?.isEnabled = $0 }
-                    ))
-                    .toggleStyle(.switch)
-
-                    Button {
-                        testingBotID = current.id
-                        Task {
-                            _ = await store.sendTestBot(current)
-                            testingBotID = nil
+                        Button {
+                            testingBotID = current.id
+                            Task {
+                                _ = await store.sendTestBot(current)
+                                testingBotID = nil
+                            }
+                        } label: {
+                            if testingBotID == current.id {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Label("测试推送", systemImage: "paperplane.fill")
+                            }
                         }
-                    } label: {
-                        if testingBotID == current.id {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Label("发送测试消息", systemImage: "paperplane.fill")
-                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!current.isConfigured || testingBotID == current.id)
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(!current.isConfigured || testingBotID == current.id)
+                    .fixedSize()
                 }
 
                 Divider()

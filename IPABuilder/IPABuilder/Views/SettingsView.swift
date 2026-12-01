@@ -60,7 +60,7 @@ struct SettingsView: View {
                                     .font(AppFont.monoSmall)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
-                                let sizeStr = ByteCountFormatter.string(fromByteCount: store.toolchainInfo.managedVaultSizeBytes, countStyle: .file)
+                                let sizeStr = FormatHelper.bytes(store.toolchainInfo.managedVaultSizeBytes)
                                 Text("当前产物库磁盘占用：\(sizeStr)")
                                     .font(AppFont.bodyMedium)
                             }
@@ -129,7 +129,7 @@ struct SettingsView: View {
                             envRow("Xcode 版本", value: store.toolchainInfo.xcodeVersion, ok: store.toolchainInfo.hasXcodebuild)
                             envRow("TestFlight altool", value: store.toolchainInfo.hasAltool ? "已就绪" : "未找到", ok: store.toolchainInfo.hasAltool)
                             envRow("Git 版本控制", value: store.toolchainInfo.hasGit ? "已安装" : "未安装", ok: store.toolchainInfo.hasGit)
-                            envRow("CocoaPods", value: store.toolchainInfo.hasCocoaPods ? "v\(store.toolchainInfo.cocoaPodsVersion)" : "未安装（原生非必需）", ok: store.toolchainInfo.hasCocoaPods)
+                            envRow("CocoaPods", value: store.toolchainInfo.hasCocoaPods ? (store.toolchainInfo.cocoaPodsVersion.isEmpty ? "已安装" : "v\(store.toolchainInfo.cocoaPodsVersion)") : "未安装（原生非必需）", ok: store.toolchainInfo.hasCocoaPods)
                             envRow("Flutter SDK", value: store.toolchainInfo.hasFlutter ? store.toolchainInfo.flutterVersion : "未安装（Flutter 混编需要）", ok: store.toolchainInfo.hasFlutter)
                             envRow("Node.js (RN)", value: store.toolchainInfo.hasNode ? store.toolchainInfo.nodeVersion : "未安装（RN 混编需要）", ok: store.toolchainInfo.hasNode)
                             envRow("本机签名证书", value: "\(store.toolchainInfo.signingIdentityCount) 个有效签名证书", ok: store.toolchainInfo.signingIdentityCount > 0)
@@ -235,8 +235,8 @@ struct SettingsView: View {
     }
 
     private var appVersionLabel: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.2"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "3"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.3"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "4"
         return "v\(short) (\(build))"
     }
 
