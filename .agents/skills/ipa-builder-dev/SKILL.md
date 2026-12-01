@@ -1,0 +1,87 @@
+---
+name: ipa-builder-dev
+description: >-
+  Authoritative development, debugging, UI audit, and release runbook for the
+  IPA-Builder macOS SwiftUI repository. Use this skill for ANY code change,
+  feature iteration, UI/layout fix, Git/signing/distribution logic update,
+  unit test run, or version release (.dmg packaging) in IPA-Builder to prevent
+  AI hallucinations, regressions, Xcode DerivedData conflicts, and product
+  logic contradictions.
+---
+
+# IPA-Builder 工程开发与迭代规范
+
+本 Skill 是 `IPA-Builder`（原生 macOS SwiftUI iOS 工程体检、多类型打包与分发工作台）的**唯一事实来源（Source of Truth）**。在修改代码、排查问题、优化 UI 或发布新版本前，必须先遵循本规范，严禁凭空猜测工程结构、API 或产品因果逻辑。
+
+---
+
+## 一、不可违背的工程铁律（Iron Laws）
+
+1. **严禁污染 Xcode IDE 共享 DerivedData**
+   - 任何 CLI `xcodebuild` 命令**必须**传入隔离的 `-derivedDataPath /tmp/ipabuilder-...`，并在结束后立即 `rm -rf` 清理。
+   - 否则会与用户打开的 Xcode IDE 冲突并引发 `error: invalid reuse after initialization failure`。
+   - 优先直接执行封装脚本：[run_tests.sh](./scripts/run_tests.sh)。
+2. **零崩溃与资源安全底线**
+   - 主工程代码（`IPABuilder/IPABuilder/**/*.swift`）严禁出现 `as!`、`try!`、`fatalError(`、旧式 `readDataToEndOfFile()`、未保护的 `NSApp.`（必须使用可选链 `NSApp?.`）。
+   - 子进程 `Pipe` 必须清空 `readabilityHandler`、使用 `try? readToEnd()` 并显式 `close()` 读写文件描述符。
+   - 涉及 Git 远端命令（`fetch`/`pull`）必须注入 `GIT_TERMINAL_PROMPT=0` 与超时取消保护，离线时绝不阻塞主线程或卡死界面。
+3. **版本迭代 100% 向后兼容**
+   - 新增持久化字段（`IOSProjectRecord`、`BuildRecord`、`GitRepositoryInfo`、`DistributionProfile`、`BotConfig`）**必须**提供默认值并在自定义 `init(from decoder:)` 中使用 `decodeIfPresent`，确保旧版 `state.json` 无损平滑升级。
+   - 敏感凭证通过 [KeychainService.swift](../../../IPABuilder/IPABuilder/Services/KeychainService.swift) 单条目聚合托管，且在单元测试模式（`AppStore(inMemoryOnly: true)`）下完全跳过 Keychain 与磁盘读写。
+4. **开源仓库零隐私泄露**
+   - 严禁在源码、测试、截图、文档或提交记录中出现个人本机路径、私有公司工程名、真实 API Key、Webhook Token 或 `.p8` 私钥。
+5. **先验证通过，再提交发布；推送远端与发版必须经用户明确同意**
+   - **严禁自主推送或擅自发版**：任何 `git push`（包含推送分支、推送标签）以及发布新版本（升级正式版本号、打发版 Tag、更新远端 `.dmg`）的操作，**都必须先向用户汇报变更摘要与测试验收结果，获得用户明确同意和确认后才能执行**，绝不可在未经确认的情况下自行 push 代码到远程仓库。
+   - 任何版本在向用户申请发布确认前，必须先通过完整单元测试（0 警告、0 错误）、静态安全与隐私审计；涉及 UI 改动必须验证最小窗口（`1060×740`）与标准窗口（`1280×820`）无截断、无溢出、无错位。
+   - 获得确认正式发版时，必须同步更新 `MARKETING_VERSION`、`CURRENT_PROJECT_VERSION`、`SettingsView` 回退版本号、Universal `.dmg`（清理旧 `.dmg` 仅保留最新版于 `releases/`，旧版留在对应 git tag）以及精简清晰的 `README.md` 更新日志。
+
+---
+
+## 二、按需查阅的深度参考文档（Progressive Disclosure）
+
+按当前任务类型阅读对应的参考文档，避免遗漏约束或产生幻觉：
+
+- **修改打包、签名、分发、群机器人、Git 逻辑前**，必读：
+  → [产品领域因果规则与不变量](./references/domain-invariants.md)
+- **新增文件、排查编译/并发错误、修改持久化或扫描逻辑前**，必读：
+  → [工程真实架构与 Swift 6 / Xcode 27 约束](./references/architecture-map.md)
+- **修改任意 SwiftUI 视图、控件尺寸、间距、主题或弹窗前**，必读：
+  → [macOS UI/HIG 布局规范与视觉验收清单](./references/ui-hig-checklist.md)
+
+---
+
+## 三、标准开发与发版工作流
+
+### 1. 日常功能开发与缺陷修复
+1. **先读真实源码再改**：先用文件读取工具确认目标文件与调用方，不要凭记忆假设结构体字段名或参数标签。
+2. **核对因果不变量**：检查改动是否触及「打包类型 → 签名 → 分发 → 群机器人」或「Git 脏工作区 / 切分支重扫」规则（见 [domain-invariants.md](./references/domain-invariants.md)）。
+3. **补充回归单测**：在 `IPABuilder/IPABuilderTests/IPABuilderTests.swift` 中为新功能、新兼容性字段或已修复的逻辑 Bug 增加针对性断言（涉及 UI 新页面/弹窗时纳入 `testAllViewsRenderWithoutCrashing`）。
+4. **执行一键验证脚本**：
+   ```bash
+   bash .agents/skills/ipa-builder-dev/scripts/run_tests.sh
+   ```
+   确认输出包含 `TEST SUCCEEDED`、`ZERO_SWIFT_WARNINGS`、`STATIC_AUDIT_100_CLEAN` 与 `PRIVACY_AUDIT_100_CLEAN`。
+
+### 2. UI 交互与布局精修验收
+1. 对照 [ui-hig-checklist.md](./references/ui-hig-checklist.md) 检查窄屏（`1060×740`）与标准屏（`1280×820`）布局。
+2. 如有视觉结构变动，渲染实际截图（白天 + 夜间、窄窗 + 标准窗）并用图片查看能力逐屏目视验收，确保零溢出、零竖排折字、零异常截断；验收后清理所有 `/tmp` 临时文件。
+
+### 3. 正式版本发布流程（Release Runbook）
+**硬性前置条件**：必须先完成全部测试与审计、向用户汇报变更内容与验证结果，并**获得用户明确同意确认后**，才可执行以下步骤（严禁自主 push 或自主发版）：
+1. **升级版本号**：在 `IPABuilder/IPABuilder.xcodeproj/project.xcproj` 同步更新全部 3 个 Target 的 `MARKETING_VERSION`（如 `1.0.4`）与 `CURRENT_PROJECT_VERSION`（递增整数，如 `5`），并同步 `SettingsView.swift` 中的 `appVersionLabel` 回退值。
+2. **运行全量测试与审计**：
+   ```bash
+   bash .agents/skills/ipa-builder-dev/scripts/run_tests.sh
+   ```
+3. **构建并校验通用版 DMG**（Apple Silicon + Intel，`codesign --verify --deep --strict` + `hdiutil verify` CRC32）：
+   ```bash
+   bash .agents/skills/ipa-builder-dev/scripts/build_release_dmg.sh 1.0.4
+   ```
+   清理 `releases/` 中的旧版本 `.dmg`（旧版本包已永久保存在对应 git tag 中），保持主分支仓库轻量。
+4. **更新 `README.md`**：
+   - 更新顶部下载徽章与下载链接指向最新 `releases/IPABuilder-v<ver>-macOS.dmg`。
+   - 在 `## 更新日志` 顶部追加一行精简准确的当前版本变更摘要；保持整个 README 精炼、面向产品能力，杜绝冗余实现细节。
+   - 若核心界面有显著变化，用 `touch /tmp/ipabuilder_render_docs` 配合 `testGenerateDocsScreenshotsWhenRequested` 刷新 `docs/assets/` 截图并目视确认后删除临时标记文件。
+5. **提交与推送（须已获用户明确确认）**：
+   - 检查 `git status -s` 确认无临时文件、无隐私泄露。
+   - 仅在用户明确确认同意推送/发版后，使用简洁准确的中文提交信息提交，创建带注释标签 `git tag -a v<ver> -m "IPA Builder v<ver>"`，推送 `origin main` 与 `origin v<ver>`。
