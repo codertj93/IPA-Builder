@@ -215,3 +215,12 @@ nonisolated struct BotNotificationOutcome: Identifiable, Codable, Sendable, Hash
     var succeeded: Bool
     var message: String
 }
+
+/// 团队配置导出/导入数据包（支持敏感密钥自动脱敏分享）
+nonisolated struct TeamConfigBundle: Codable, Sendable {
+    var schemaVersion: Int = 1
+    var exportedAt: Date = Date()
+    var redactedSecrets: Bool = true
+    var distributionProfiles: [DistributionProfile] = []
+    var botConfigs: [BotConfig] = []
+}

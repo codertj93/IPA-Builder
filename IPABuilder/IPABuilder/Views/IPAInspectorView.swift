@@ -7,6 +7,7 @@ struct IPAInspectorView: View {
 
     @State private var udidSearchText = ""
     @State private var isDropTargeted = false
+    @State private var installTarget: DeviceInstallTarget? = nil
 
     var body: some View {
         ScrollView {
@@ -54,6 +55,9 @@ struct IPAInspectorView: View {
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedIPA(providers)
+        }
+        .sheet(item: $installTarget) { target in
+            DeviceInstallSheet(store: store, target: target)
         }
     }
 
@@ -180,21 +184,36 @@ struct IPAInspectorView: View {
 
                 VStack(alignment: .trailing, spacing: 8) {
                     Button {
-                        store.presentOpenIPAPanel()
+                        installTarget = DeviceInstallTarget(
+                            ipaPath: result.ipaPath,
+                            displayName: result.fileName,
+                            isAppStoreBuild: result.profileType == .appStore
+                        )
                     } label: {
-                        Label("更换 IPA 文件", systemImage: "arrow.triangle.2.circlepath")
+                        Label("安装到已连接真机", systemImage: "iphone.and.arrow.forward")
                             .font(AppFont.bodyMedium)
                     }
                     .buttonStyle(.borderedProminent)
 
-                    Button {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: result.ipaPath)])
-                    } label: {
-                        Label("在 Finder 中定位", systemImage: "folder")
-                            .font(AppFont.caption)
+                    HStack(spacing: 8) {
+                        Button {
+                            store.presentOpenIPAPanel()
+                        } label: {
+                            Label("更换 IPA", systemImage: "arrow.triangle.2.circlepath")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: result.ipaPath)])
+                        } label: {
+                            Label("Finder", systemImage: "folder")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
             }
         }

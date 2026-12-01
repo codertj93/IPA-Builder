@@ -310,6 +310,160 @@ final class IPABuilderTests: XCTestCase {
         store.removeProject(id: record.id)
     }
 
+    func testBackwardCompatibleV100Decoding() throws {
+        // 1. 模拟 v1.0.0 的 BuildRecord JSON（不含 v1.0.1 新增的 dsymZipPath / dsymSizeBytes 字段）
+        let projectID = UUID()
+        let recordID = UUID()
+        let v100RecordJSON = """
+        {
+          "id": "\(recordID.uuidString)",
+          "projectID": "\(projectID.uuidString)",
+          "projectName": "LegacyApp",
+          "bundleIdentifier": "com.example.legacy",
+          "scheme": "LegacyApp",
+          "configuration": "Release",
+          "packagingType": "adHoc",
+          "version": "1.0.0",
+          "buildNumber": "12",
+          "gitBranch": "main",
+          "changelog": "Initial release",
+          "startedAt": 750000000,
+          "finishedAt": 750000060,
+          "status": "succeeded",
+          "ipaPath": "/tmp/LegacyApp_1.0.0_adhoc.ipa",
+          "ipaSizeBytes": 24000000,
+          "distributionOutcomes": [],
+          "botOutcomes": []
+        }
+        """
+        let decodedRecord = try JSONDecoder().decode(BuildRecord.self, from: Data(v100RecordJSON.utf8))
+        XCTAssertEqual(decodedRecord.id, recordID)
+        XCTAssertEqual(decodedRecord.projectName, "LegacyApp")
+        XCTAssertEqual(decodedRecord.ipaSizeBytes, 24_000_000)
+        XCTAssertNil(decodedRecord.dsymZipPath)
+        XCTAssertNil(decodedRecord.dsymSizeBytes)
+
+        // 2. 模拟早期数组格式 selectedDistributionIDs -> 单选 selectedDistributionID 无损迁移
+        let distID = UUID()
+        let projID = UUID()
+        let v100ProjectJSON = """
+        {
+          "id": "\(projID.uuidString)",
+          "rootPath": "/tmp/legacy-ios",
+          "selectedDistributionIDs": ["\(distID.uuidString)"]
+        }
+        """
+        let decodedProject = try JSONDecoder().decode(IOSProjectRecord.self, from: Data(v100ProjectJSON.utf8))
+        XCTAssertEqual(decodedProject.id, projID)
+        XCTAssertEqual(decodedProject.selectedDistributionID, distID)
+    }
+
+    func testKeychainSecretRedactionAndHydration() {
+        let pgy = DistributionProfile(
+            name: "蒲公英测试",
+            platform: .pgyer,
+            pgyerAPIKey: "secret-pgy-api-key",
+            pgyerPassword: "secret-install-pwd"
+        )
+        let fir = DistributionProfile(
+            name: "fir 内测",
+            platform: .firIm,
+            firAPIToken: "secret-fir-token"
+        )
+        let tf = DistributionProfile(
+            name: "TestFlight 审核",
+            platform: .testFlight,
+            ascKeyID: "KEY12345",
+            ascIssuerID: "ISSUER-UUID",
+            ascP8FilePath: "/tmp/private/AuthKey_KEY12345.p8"
+        )
+        let custom = DistributionProfile(
+            name: "内网分发表",
+            platform: .customHTTP,
+            customUploadURL: "https://internal.example.com/upload",
+            customAuthHeaderName: "Authorization",
+            customAuthHeaderValue: "Bearer super-secret"
+        )
+        let bot = BotConfig(
+            name: "发版群",
+            platform: .dingTalk,
+            webhookURL: "https://oapi.dingtalk.com/robot/send?access_token=demo",
+            signingSecret: "SEC-secret-sign"
+        )
+
+        // 提取并脱敏
+        let (cleanDists, cleanBots, secrets) = KeychainService.extractAndRedact(
+            distributions: [pgy, fir, tf, custom],
+            bots: [bot]
+        )
+        XCTAssertEqual(cleanDists[0].pgyerAPIKey, "")
+        XCTAssertEqual(cleanDists[0].pgyerPassword, "")
+        XCTAssertEqual(cleanDists[1].firAPIToken, "")
+        XCTAssertEqual(cleanDists[3].customAuthHeaderValue, "")
+        XCTAssertEqual(cleanBots[0].signingSecret, "")
+        XCTAssertEqual(secrets.count, 5)
+
+        // 还原回填
+        let restored = KeychainService.hydrate(distributions: cleanDists, bots: cleanBots, secrets: secrets)
+        XCTAssertEqual(restored.dists[0].pgyerAPIKey, "secret-pgy-api-key")
+        XCTAssertEqual(restored.dists[0].pgyerPassword, "secret-install-pwd")
+        XCTAssertEqual(restored.dists[1].firAPIToken, "secret-fir-token")
+        XCTAssertEqual(restored.dists[3].customAuthHeaderValue, "Bearer super-secret")
+        XCTAssertEqual(restored.bots[0].signingSecret, "SEC-secret-sign")
+
+        // 团队共享配置包默认脱敏（同时脱敏 .p8 私钥路径）
+        let redactedBundle = KeychainService.makeTeamConfigBundle(
+            distributions: [pgy, tf],
+            bots: [bot],
+            redactSecrets: true
+        )
+        XCTAssertTrue(redactedBundle.redactedSecrets)
+        XCTAssertEqual(redactedBundle.distributionProfiles[0].pgyerAPIKey, "")
+        XCTAssertEqual(redactedBundle.distributionProfiles[1].ascKeyID, "KEY12345")
+        XCTAssertEqual(redactedBundle.distributionProfiles[1].ascP8FilePath, "")
+        XCTAssertEqual(redactedBundle.botConfigs[0].signingSecret, "")
+
+        let fullBundle = KeychainService.makeTeamConfigBundle(
+            distributions: [pgy, tf],
+            bots: [bot],
+            redactSecrets: false
+        )
+        XCTAssertFalse(fullBundle.redactedSecrets)
+        XCTAssertEqual(fullBundle.distributionProfiles[0].pgyerAPIKey, "secret-pgy-api-key")
+        XCTAssertEqual(fullBundle.distributionProfiles[1].ascP8FilePath, "/tmp/private/AuthKey_KEY12345.p8")
+    }
+
+    @MainActor
+    func testTeamConfigMergeDeduplication() {
+        let store = AppStore(inMemoryOnly: true)
+        let existingDist = DistributionProfile(name: "蒲公英", platform: .pgyer, pgyerAPIKey: "my-local-key")
+        let existingBot = BotConfig(name: "研发飞书群", platform: .feishu, webhookURL: "https://example.com/hook1")
+        store.distributionProfiles = [existingDist]
+        store.botConfigs = [existingBot]
+
+        let incoming = TeamConfigBundle(
+            schemaVersion: 1,
+            exportedAt: Date(),
+            redactedSecrets: true,
+            distributionProfiles: [
+                DistributionProfile(name: "蒲公英", platform: .pgyer, pgyerAPIKey: ""), // 重复项应跳过且不覆盖本地密钥
+                DistributionProfile(name: "TestFlight 团队通道", platform: .testFlight, ascKeyID: "K999")
+            ],
+            botConfigs: [
+                BotConfig(name: "研发飞书群", platform: .feishu, webhookURL: "https://example.com/other"),
+                BotConfig(name: "测试钉钉群", platform: .dingTalk, webhookURL: "https://example.com/ding")
+            ]
+        )
+
+        let stats = store.mergeTeamConfig(incoming)
+        XCTAssertEqual(stats.addedDists, 1)
+        XCTAssertEqual(stats.addedBots, 1)
+        XCTAssertEqual(store.distributionProfiles.count, 2)
+        XCTAssertEqual(store.botConfigs.count, 2)
+        // 验证原有本地密钥未被覆盖
+        XCTAssertEqual(store.distributionProfiles.first(where: { $0.name == "蒲公英" })?.pgyerAPIKey, "my-local-key")
+    }
+
     private static func repoRootPath() -> String {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // IPABuilderTests

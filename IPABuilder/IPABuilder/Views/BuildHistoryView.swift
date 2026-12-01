@@ -8,6 +8,11 @@ struct BuildHistoryView: View {
     @State private var searchText = ""
     @State private var inspectingLogRecord: BuildRecord?
     @State private var qrPreviewURL: String?
+    @State private var installTarget: DeviceInstallTarget?
+    @State private var redistributingRecord: BuildRecord?
+    @State private var selectedRedistID: UUID?
+    @State private var selectedRedistBotIDs: Set<UUID> = []
+    @State private var redistChangelog: String = ""
 
     private var records: [BuildRecord] {
         let base = project != nil ? store.historyForSelectedProject() : store.buildHistory
@@ -140,6 +145,12 @@ struct BuildHistoryView: View {
                 .frame(width: 340)
             }
         }
+        .sheet(item: $installTarget) { target in
+            DeviceInstallSheet(store: store, target: target)
+        }
+        .sheet(item: $redistributingRecord) { rec in
+            redistributeSheet(record: rec)
+        }
     }
 
     private func historyRowCard(record: BuildRecord) -> some View {
@@ -236,15 +247,45 @@ struct BuildHistoryView: View {
                         Button {
                             store.exportIPA(at: ipa)
                         } label: {
-                            Label("导出 IPA...", systemImage: "square.and.arrow.up")
+                            Label("导出 IPA", systemImage: "square.and.arrow.up")
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
 
                         Button {
+                            installTarget = DeviceInstallTarget(
+                                ipaPath: ipa,
+                                displayName: record.ipaFileName,
+                                isAppStoreBuild: record.packagingType == .testFlight
+                            )
+                        } label: {
+                            Label("安装到真机", systemImage: "iphone.and.arrow.forward")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            prepareRedistribution(for: record)
+                        } label: {
+                            Label("补传分发", systemImage: "icloud.and.arrow.up")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        if let dsym = record.dsymZipPath, FileManager.default.fileExists(atPath: dsym) {
+                            Button {
+                                store.exportDSYM(at: dsym)
+                            } label: {
+                                Label("导出 dSYM", systemImage: "doc.zipper")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        Button {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: ipa)])
                         } label: {
-                            Label("Finder 访问", systemImage: "folder")
+                            Label("Finder", systemImage: "folder")
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -252,7 +293,7 @@ struct BuildHistoryView: View {
                         Button {
                             store.inspectIPA(at: ipa)
                         } label: {
-                            Label("体检 IPA", systemImage: "magnifyingglass.circle")
+                            Label("体检", systemImage: "magnifyingglass.circle")
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -261,7 +302,7 @@ struct BuildHistoryView: View {
                     Button {
                         Task { await store.resendBotNotifications(for: record) }
                     } label: {
-                        Label("推送群通知", systemImage: "paperplane")
+                        Label("群通知", systemImage: "paperplane")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -269,7 +310,7 @@ struct BuildHistoryView: View {
                     Button {
                         inspectingLogRecord = record
                     } label: {
-                        Label("查看日志", systemImage: "doc.plaintext")
+                        Label("日志", systemImage: "doc.plaintext")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -281,7 +322,7 @@ struct BuildHistoryView: View {
                             store.deleteHistoryRecord(id: record.id, deleteFile: false)
                         }
                         if fileExists {
-                            Button("删除记录并清理 IPA 文件", role: .destructive) {
+                            Button("删除记录并清理 IPA / dSYM", role: .destructive) {
                                 store.deleteHistoryRecord(id: record.id, deleteFile: true)
                             }
                         }
@@ -293,5 +334,161 @@ struct BuildHistoryView: View {
                 }
             }
         }
+    }
+
+    private func prepareRedistribution(for record: BuildRecord) {
+        redistChangelog = record.changelog
+        let compatible = store.distributionProfiles.filter {
+            $0.isEnabled && $0.isConfigured && $0.platform.compatibility(with: record.packagingType).compatible
+        }
+        selectedRedistID = compatible.first?.id
+        if let proj = store.projects.first(where: { $0.id == record.projectID }) {
+            selectedRedistBotIDs = Set(proj.selectedBotIDs)
+        } else {
+            selectedRedistBotIDs = []
+        }
+        redistributingRecord = record
+    }
+
+    private func redistributeSheet(record: BuildRecord) -> some View {
+        let compatibleDists = store.distributionProfiles.filter {
+            $0.isEnabled && $0.isConfigured && $0.platform.compatibility(with: record.packagingType).compatible
+        }
+        let configuredBots = store.botConfigs.filter { $0.isEnabled && $0.isConfigured }
+
+        return VStack(alignment: .leading, spacing: 15) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("历史 IPA 一键补传分发")
+                    .font(AppFont.pageTitle)
+                Text("直接上传已有产物 \(record.ipaFileName) (\(record.formattedFileSize))，无需重新编译。")
+                    .font(AppFont.secondary)
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("选择兼容的分发渠道（单选）")
+                    .font(AppFont.bodySemibold)
+                if compatibleDists.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(.orange)
+                        Text("暂无与「\(record.packagingType.title)」兼容且已配置的分发渠道，请先前往「分发与机器人」添加并保存。")
+                            .font(AppFont.secondary)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                } else {
+                    FlowLayout(spacing: 8) {
+                        ForEach(compatibleDists) { dist in
+                            let selected = selectedRedistID == dist.id
+                            Button {
+                                selectedRedistID = dist.id
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                                    Image(systemName: dist.platform.iconName)
+                                    Text(dist.name)
+                                }
+                                .font(AppFont.bodyMedium)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05))
+                                )
+                                .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            if !configuredBots.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("上传成功后同时通知群机器人（可选）")
+                        .font(AppFont.bodySemibold)
+                    FlowLayout(spacing: 8) {
+                        ForEach(configuredBots) { bot in
+                            let selected = selectedRedistBotIDs.contains(bot.id)
+                            Button {
+                                if selected {
+                                    selectedRedistBotIDs.remove(bot.id)
+                                } else {
+                                    selectedRedistBotIDs.insert(bot.id)
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: selected ? "checkmark.square.fill" : "square")
+                                    Text(bot.name)
+                                }
+                                .font(AppFont.bodyMedium)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(selected ? Color.green.opacity(0.15) : Color.primary.opacity(0.05))
+                                )
+                                .foregroundStyle(selected ? Color.green : Color.primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("本次分发更新说明")
+                    .font(AppFont.bodySemibold)
+                TextEditor(text: $redistChangelog)
+                    .font(AppFont.body)
+                    .frame(height: 76)
+                    .padding(5)
+                    .scrollContentBackground(.hidden)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if store.isRedistributing {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(store.redistributionProgressMessage)
+                        .font(AppFont.secondary)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button("取消") { redistributingRecord = nil }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(store.isRedistributing)
+                Button {
+                    guard let distID = selectedRedistID else { return }
+                    Task {
+                        let outcome = await store.redistributeExistingRecord(
+                            recordID: record.id,
+                            distributionID: distID,
+                            botIDs: Array(selectedRedistBotIDs),
+                            changelog: redistChangelog
+                        )
+                        if outcome.succeeded {
+                            redistributingRecord = nil
+                        }
+                    }
+                } label: {
+                    Label(store.isRedistributing ? "正在上传..." : "立即上传分发", systemImage: "icloud.and.arrow.up.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(selectedRedistID == nil || store.isRedistributing)
+            }
+        }
+        .padding(22)
+        .frame(width: 500)
     }
 }

@@ -101,6 +101,13 @@ final class AppStore {
     var isInspectingIPA: Bool = false
     var ipaInspectionError: String?
 
+    // v1.0.1: 已连接真机一键安装 & 历史 IPA 补传分发状态
+    var connectedDevices: [ConnectedIOSDevice] = []
+    var isScanningDevices: Bool = false
+    var isInstallingToDevice: Bool = false
+    var isRedistributing: Bool = false
+    var redistributionProgressMessage: String = ""
+
     // UI 反馈
     var toastMessage: String?
     var toastIsError: Bool = false
@@ -817,16 +824,24 @@ final class AppStore {
         showToast("正在终止打包进程...")
     }
 
-    // MARK: - Managed IPA Vault Access & Export
+    // MARK: - Managed IPA & dSYM Vault Access & Export
 
     func exportIPA(at sourcePath: String) {
+        exportManagedFile(at: sourcePath, panelTitle: "导出 IPA 安装包")
+    }
+
+    func exportDSYM(at sourcePath: String) {
+        exportManagedFile(at: sourcePath, panelTitle: "导出 dSYM 符号表")
+    }
+
+    private func exportManagedFile(at sourcePath: String, panelTitle: String) {
         let sourceURL = URL(fileURLWithPath: sourcePath)
         guard FileManager.default.fileExists(atPath: sourcePath) else {
-            showToast("IPA 文件不存在或已被移除", isError: true)
+            showToast("目标文件不存在或已被移除", isError: true)
             return
         }
         let panel = NSSavePanel()
-        panel.title = "导出 IPA 安装包"
+        panel.title = panelTitle
         panel.nameFieldStringValue = sourceURL.lastPathComponent
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let destURL = panel.url {
@@ -846,6 +861,178 @@ final class AppStore {
     func openManagedVaultFolder() {
         let path = ProjectScanner.managedArchivesRootDirectory()
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
+    }
+
+    // MARK: - v1.0.1: 已连接 iPhone 一键安装 IPA
+
+    func refreshConnectedDevices() async {
+        isScanningDevices = true
+        defer { isScanningDevices = false }
+        connectedDevices = await DeviceInstallService.listConnectedDevices()
+    }
+
+    func installIPA(_ ipaPath: String, to device: ConnectedIOSDevice) async -> (Bool, String) {
+        isInstallingToDevice = true
+        defer { isInstallingToDevice = false }
+        let res = await DeviceInstallService.installIPA(ipaPath: ipaPath, to: device)
+        showToast(res.succeeded ? "📱 \(res.message)" : "❌ \(res.message)", isError: !res.succeeded)
+        return res
+    }
+
+    // MARK: - v1.0.1: 历史 IPA 一键补传分发（无需重新编译）
+
+    func redistributeExistingRecord(
+        recordID: UUID,
+        distributionID: UUID,
+        botIDs: [UUID],
+        changelog: String
+    ) async -> DistributionOutcome {
+        guard let idx = buildHistory.firstIndex(where: { $0.id == recordID }),
+              let ipaPath = buildHistory[idx].ipaPath,
+              let profile = distributionProfiles.first(where: { $0.id == distributionID }) else {
+            return DistributionOutcome(profileName: "未知", platform: .pgyer, succeeded: false, message: "未找到对应的 IPA 文件或分发渠道")
+        }
+
+        let rec = buildHistory[idx]
+        isRedistributing = true
+        redistributionProgressMessage = "正在上传 \(rec.ipaFileName) 至 \(profile.name)..."
+        defer {
+            isRedistributing = false
+            redistributionProgressMessage = ""
+        }
+
+        let outcome = await DistributionService.distribute(
+            ipaPath: ipaPath,
+            bundleID: rec.bundleIdentifier,
+            appName: rec.projectName,
+            version: rec.version,
+            buildNumber: rec.buildNumber,
+            changelog: changelog,
+            profile: profile
+        ) { [weak self] _, line in
+            let weakStore = self
+            Task { @MainActor in
+                weakStore?.redistributionProgressMessage = line
+            }
+        }
+
+        var botResults: [BotNotificationOutcome] = []
+        if outcome.succeeded {
+            let targetBots = botConfigs.filter { botIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
+            if !targetBots.isEmpty {
+                redistributionProgressMessage = "上传成功，正在推送群机器人通知..."
+                let ctx = BotMessageContext(
+                    appName: rec.projectName,
+                    bundleID: rec.bundleIdentifier,
+                    version: rec.version,
+                    buildNumber: rec.buildNumber,
+                    branch: rec.gitBranch,
+                    packType: rec.packagingType.title,
+                    configuration: rec.configuration,
+                    ipaSize: rec.formattedFileSize,
+                    duration: rec.formattedDuration,
+                    changelog: changelog,
+                    downloadURL: outcome.downloadURL,
+                    succeeded: true,
+                    errorSummary: nil
+                )
+                for bot in targetBots {
+                    let bRes = await BotNotifierService.send(bot: bot, context: ctx)
+                    botResults.append(bRes)
+                }
+            }
+        }
+
+        if let freshIdx = buildHistory.firstIndex(where: { $0.id == recordID }) {
+            buildHistory[freshIdx].distributionOutcomes.insert(outcome, at: 0)
+            if !botResults.isEmpty {
+                buildHistory[freshIdx].botOutcomes.append(contentsOf: botResults)
+            }
+            if !changelog.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                buildHistory[freshIdx].changelog = changelog
+            }
+            persist()
+        }
+
+        showToast(outcome.succeeded ? "✅ 已补传至「\(profile.name)」" : "❌ 补传失败：\(outcome.message)", isError: !outcome.succeeded)
+        return outcome
+    }
+
+    // MARK: - v1.0.1: 团队配置安全导出 / 导入
+
+    func exportTeamConfig(redactSecrets: Bool) {
+        let bundle = KeychainService.makeTeamConfigBundle(
+            distributions: distributionProfiles,
+            bots: botConfigs,
+            redactSecrets: redactSecrets
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(bundle) else {
+            showToast("导出配置编码失败", isError: true)
+            return
+        }
+
+        let panel = NSSavePanel()
+        panel.title = "导出 IPA Builder 团队配置"
+        panel.nameFieldStringValue = redactSecrets ? "IPABuilder-TeamConfig-Redacted.json" : "IPABuilder-TeamConfig.json"
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let dest = panel.url {
+            do {
+                try data.write(to: dest, options: .atomic)
+                showToast("已导出团队配置（\(bundle.distributionProfiles.count) 个分发渠道、\(bundle.botConfigs.count) 个机器人）")
+                NSWorkspace.shared.activateFileViewerSelecting([dest])
+            } catch {
+                showToast("导出失败：\(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func importTeamConfig() {
+        let panel = NSOpenPanel()
+        panel.title = "导入团队配置 JSON"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            let data = try Data(contentsOf: url)
+            let imported = try JSONDecoder().decode(TeamConfigBundle.self, from: data)
+            let stats = mergeTeamConfig(imported)
+            showToast("导入完成：新增 \(stats.addedDists) 个分发渠道、\(stats.addedBots) 个群机器人")
+        } catch {
+            showToast("导入失败，请确认是有效的 IPA Builder 配置 JSON：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    @discardableResult
+    func mergeTeamConfig(_ bundle: TeamConfigBundle) -> (addedDists: Int, addedBots: Int) {
+        var addedDists = 0
+        var addedBots = 0
+
+        for dist in bundle.distributionProfiles {
+            let duplicate = distributionProfiles.contains { $0.name == dist.name && $0.platform == dist.platform }
+            if !duplicate {
+                var copy = dist
+                copy.id = UUID()
+                distributionProfiles.append(copy)
+                addedDists += 1
+            }
+        }
+        for bot in bundle.botConfigs {
+            let duplicate = botConfigs.contains { $0.name == bot.name && $0.platform == bot.platform }
+            if !duplicate {
+                var copy = bot
+                copy.id = UUID()
+                botConfigs.append(copy)
+                addedBots += 1
+            }
+        }
+        if addedDists > 0 || addedBots > 0 {
+            persist()
+        }
+        return (addedDists, addedBots)
     }
 
     // MARK: - Distribution & Bots CRUD
@@ -945,8 +1132,13 @@ final class AppStore {
     }
 
     func deleteHistoryRecord(id: UUID, deleteFile: Bool = false) {
-        if deleteFile, let rec = buildHistory.first(where: { $0.id == id }), let path = rec.ipaPath {
-            try? FileManager.default.removeItem(atPath: path)
+        if deleteFile, let rec = buildHistory.first(where: { $0.id == id }) {
+            if let path = rec.ipaPath {
+                try? FileManager.default.removeItem(atPath: path)
+            }
+            if let dsym = rec.dsymZipPath {
+                try? FileManager.default.removeItem(atPath: dsym)
+            }
             Task { await refreshToolchain() }
         }
         buildHistory.removeAll { $0.id == id }
@@ -965,7 +1157,7 @@ final class AppStore {
         toolchainInfo = await ProjectScanner.inspectToolchainEnvironment()
     }
 
-    // MARK: - Persistence
+    // MARK: - Persistence (v1.0.0 -> v1.0.1 Keychain 无损平滑迁移)
 
     private func loadPersistedState() {
         guard let data = try? Data(contentsOf: storageURL),
@@ -973,18 +1165,38 @@ final class AppStore {
             return
         }
         self.projects = state.projects
-        self.distributionProfiles = state.distributionProfiles
-        self.botConfigs = state.botConfigs
         self.buildHistory = state.buildHistory
         self.themeMode = state.themeMode
+
+        if let secrets = KeychainService.loadSecretsMap() {
+            let hydrated = KeychainService.hydrate(
+                distributions: state.distributionProfiles,
+                bots: state.botConfigs,
+                secrets: secrets
+            )
+            self.distributionProfiles = hydrated.dists
+            self.botConfigs = hydrated.bots
+        } else {
+            self.distributionProfiles = state.distributionProfiles
+            self.botConfigs = state.botConfigs
+        }
     }
 
     func persist() {
         guard !inMemoryOnly else { return }
+
+        // 优先将敏感 API Key / Token / 加签密钥安全写入 macOS Keychain，state.json 仅留脱敏结构；
+        // 若系统钥匙串不可用则自动降级到本地原子文件保存，确保用户配置零丢失
+        let (cleanDists, cleanBots, secrets) = KeychainService.extractAndRedact(
+            distributions: distributionProfiles,
+            bots: botConfigs
+        )
+        let savedToKeychain = secrets.isEmpty || KeychainService.saveSecretsMap(secrets)
+
         let state = PersistedState(
             projects: projects,
-            distributionProfiles: distributionProfiles,
-            botConfigs: botConfigs,
+            distributionProfiles: savedToKeychain ? cleanDists : distributionProfiles,
+            botConfigs: savedToKeychain ? cleanBots : botConfigs,
             buildHistory: buildHistory,
             themeMode: themeMode
         )

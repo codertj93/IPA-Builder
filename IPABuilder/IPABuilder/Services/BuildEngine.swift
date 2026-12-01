@@ -30,6 +30,8 @@ nonisolated enum BuildEngine {
             status: BuildStatus,
             ipaPath: String? = nil,
             ipaSize: Int64? = nil,
+            dsymZipPath: String? = nil,
+            dsymSize: Int64? = nil,
             errorSummary: String? = nil,
             distOutcomes: [DistributionOutcome] = [],
             botOutcomes: [BotNotificationOutcome] = []
@@ -50,6 +52,8 @@ nonisolated enum BuildEngine {
                 status: status,
                 ipaPath: ipaPath,
                 ipaSizeBytes: ipaSize,
+                dsymZipPath: dsymZipPath,
+                dsymSizeBytes: dsymSize,
                 errorSummary: errorSummary,
                 distributionOutcomes: distOutcomes,
                 botOutcomes: botOutcomes,
@@ -363,6 +367,29 @@ nonisolated enum BuildEngine {
         let formattedSize = ByteCountFormatter.string(fromByteCount: ipaSize, countStyle: .file)
         emit(.success, "🎉 IPA 已归档至软件沙盒目录：\(finalIPAPath) (\(formattedSize))")
 
+        // 自动归档 .dSYM 符号表（与 IPA 同目录成对存放，方便线上崩溃符号化排查）
+        var archivedDSYMPath: String? = nil
+        var archivedDSYMSize: Int64? = nil
+        let dsymsDir = URL(fileURLWithPath: archivePath).appendingPathComponent("dSYMs")
+        if let dsymEntries = try? fm.contentsOfDirectory(atPath: dsymsDir.path),
+           dsymEntries.contains(where: { $0.hasSuffix(".dSYM") }) {
+            let ipaStem = URL(fileURLWithPath: finalIPAPath).deletingPathExtension().lastPathComponent
+            let targetDSYMZip = URL(fileURLWithPath: request.managedVaultDirectory)
+                .appendingPathComponent("\(ipaStem).dSYM.zip").path
+            try? fm.removeItem(atPath: targetDSYMZip)
+            let dsymZipRes = await ShellRunner.run(
+                executable: "/usr/bin/zip",
+                arguments: ["-qry", targetDSYMZip, "dSYMs"],
+                workingDirectory: archivePath
+            )
+            if dsymZipRes.succeeded && fm.fileExists(atPath: targetDSYMZip) {
+                archivedDSYMPath = targetDSYMZip
+                archivedDSYMSize = (try? fm.attributesOfItem(atPath: targetDSYMZip)[.size] as? Int64) ?? 0
+                let dsymSizeStr = ByteCountFormatter.string(fromByteCount: archivedDSYMSize ?? 0, countStyle: .file)
+                emit(.success, "🧩 dSYM 符号表已同步归档：\(URL(fileURLWithPath: targetDSYMZip).lastPathComponent) (\(dsymSizeStr))")
+            }
+        }
+
         // MARK: - Stage 4: 云端分发上传
         callbacks.onStageChange(.distribute, "正在上传安装包至云端分发平台...")
         var distOutcomes: [DistributionOutcome] = []
@@ -442,6 +469,8 @@ nonisolated enum BuildEngine {
             status: .succeeded,
             ipaPath: finalIPAPath,
             ipaSize: ipaSize,
+            dsymZipPath: archivedDSYMPath,
+            dsymSize: archivedDSYMSize,
             errorSummary: anyDistFailed ? "IPA 已生成，但部分分发上传失败" : nil,
             distOutcomes: distOutcomes,
             botOutcomes: botOutcomes

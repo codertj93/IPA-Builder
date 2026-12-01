@@ -3,6 +3,7 @@ import AppKit
 
 struct SettingsView: View {
     @Bindable var store: AppStore
+    @State private var redactSecretsOnExport = true
 
     var body: some View {
         ScrollView {
@@ -56,6 +57,41 @@ struct SettingsView: View {
                     }
                 }
 
+                // 2.5 安全存储与团队配置共享（Keychain + 团队 JSON 导入导出）
+                SurfaceCard {
+                    VStack(alignment: .leading, spacing: 12) {
+                        SectionHeaderRow(
+                            title: "安全凭证与团队协作配置",
+                            subtitle: "敏感 API Key 与机器人加签密钥由 macOS 钥匙串托管，支持团队一键共享模板",
+                            icon: "key.fill"
+                        ) {
+                            StatusPill(text: "Keychain 加密托管", icon: "lock.shield.fill", tint: .green)
+                        }
+                        Divider()
+                        HStack(spacing: 12) {
+                            Toggle("导出时自动脱敏密钥（推荐分享给团队）", isOn: $redactSecretsOnExport)
+                                .toggleStyle(.checkbox)
+                                .font(AppFont.body)
+                            Spacer()
+                            Button {
+                                store.exportTeamConfig(redactSecrets: redactSecretsOnExport)
+                            } label: {
+                                Label("导出团队配置", systemImage: "square.and.arrow.up")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button {
+                                store.importTeamConfig()
+                            } label: {
+                                Label("导入团队配置", systemImage: "square.and.arrow.down")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
                 // 3. 本机工具链与跨端混编环境自检
                 SurfaceCard {
                     VStack(alignment: .leading, spacing: 12) {
@@ -94,7 +130,7 @@ struct SettingsView: View {
                 // 4. 关于
                 SurfaceCard {
                     HStack(spacing: 14) {
-                        if let icon = NSApp.applicationIconImage {
+                        if let icon = NSApp?.applicationIconImage {
                             Image(nsImage: icon)
                                 .resizable()
                                 .interpolation(.high)
@@ -102,9 +138,12 @@ struct SettingsView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                         }
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("IPA Builder · 开源 macOS iOS 打包与分发工作台")
-                                .font(AppFont.sectionTitle)
-                            Text("纯原生 SwiftUI 构建，支持原生/Flutter/React Native 工程动态体检、自动与手动证书签名、沙盒产物管理与主流办公群机器人推送。")
+                            HStack(spacing: 8) {
+                                Text("IPA Builder · 开源 macOS iOS 打包与分发工作台")
+                                    .font(AppFont.sectionTitle)
+                                StatusPill(text: appVersionLabel, tint: .accentColor)
+                            }
+                            Text("纯原生 SwiftUI 构建，支持原生/Flutter/React Native 工程动态体检、自动与手动证书签名、dSYM 自动归档、真机一键安装与主流办公群机器人推送。")
                                 .font(AppFont.secondary)
                                 .foregroundStyle(.secondary)
                         }
@@ -178,6 +217,12 @@ struct SettingsView: View {
         case .dark: return .cyan
         case .system: return .accentColor
         }
+    }
+
+    private var appVersionLabel: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.1"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "2"
+        return "v\(short) (\(build))"
     }
 
     private func envRow(_ label: String, value: String, ok: Bool) -> some View {

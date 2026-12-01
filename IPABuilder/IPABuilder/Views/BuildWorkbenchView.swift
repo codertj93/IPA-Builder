@@ -11,6 +11,7 @@ struct BuildWorkbenchView: View {
     @State private var showAdvancedOptions = false
     @State private var showSavePresetSheet = false
     @State private var newPresetName = ""
+    @State private var installTarget: DeviceInstallTarget? = nil
 
     private var scan: ProjectScanResult? { project.lastScan }
     private var readiness: BuildReadinessReport { store.readinessReport(for: project) }
@@ -58,6 +59,9 @@ struct BuildWorkbenchView: View {
         }
         .sheet(isPresented: $showSavePresetSheet) {
             savePresetSheet
+        }
+        .sheet(item: $installTarget) { target in
+            DeviceInstallSheet(store: store, target: target)
         }
     }
 
@@ -853,14 +857,40 @@ struct BuildWorkbenchView: View {
                         }
                         Spacer(minLength: 8)
                         HStack(spacing: 7) {
+                            if rec.packagingType != .testFlight {
+                                Button {
+                                    installTarget = DeviceInstallTarget(
+                                        ipaPath: ipaPath,
+                                        displayName: rec.ipaFileName,
+                                        isAppStoreBuild: false
+                                    )
+                                } label: {
+                                    Label("安装真机", systemImage: "iphone.and.arrow.forward")
+                                        .font(AppFont.caption)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+
                             Button {
                                 store.exportIPA(at: ipaPath)
                             } label: {
                                 Label("导出 IPA", systemImage: "square.and.arrow.up")
                                     .font(AppFont.caption)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                             .controlSize(.small)
+
+                            if let dsym = rec.dsymZipPath, FileManager.default.fileExists(atPath: dsym) {
+                                Button {
+                                    store.exportDSYM(at: dsym)
+                                } label: {
+                                    Label("dSYM", systemImage: "doc.zipper")
+                                        .font(AppFont.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
 
                             Button {
                                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: ipaPath)])

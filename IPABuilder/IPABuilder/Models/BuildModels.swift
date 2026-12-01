@@ -194,10 +194,99 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
     var status: BuildStatus
     var ipaPath: String?
     var ipaSizeBytes: Int64?
+    var dsymZipPath: String? = nil
+    var dsymSizeBytes: Int64? = nil
     var errorSummary: String?
     var distributionOutcomes: [DistributionOutcome] = []
     var botOutcomes: [BotNotificationOutcome] = []
     var logSnippet: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case id, projectID, projectName, bundleIdentifier, scheme, configuration
+        case packagingType, version, buildNumber, gitBranch, changelog
+        case startedAt, finishedAt, status, ipaPath, ipaSizeBytes
+        case dsymZipPath, dsymSizeBytes, errorSummary
+        case distributionOutcomes, botOutcomes, logSnippet
+    }
+
+    init(
+        id: UUID = UUID(),
+        projectID: UUID,
+        projectName: String,
+        bundleIdentifier: String,
+        scheme: String,
+        configuration: String,
+        packagingType: PackagingType,
+        version: String,
+        buildNumber: String,
+        gitBranch: String,
+        changelog: String,
+        startedAt: Date,
+        finishedAt: Date,
+        status: BuildStatus,
+        ipaPath: String? = nil,
+        ipaSizeBytes: Int64? = nil,
+        dsymZipPath: String? = nil,
+        dsymSizeBytes: Int64? = nil,
+        errorSummary: String? = nil,
+        distributionOutcomes: [DistributionOutcome] = [],
+        botOutcomes: [BotNotificationOutcome] = [],
+        logSnippet: String = ""
+    ) {
+        self.id = id
+        self.projectID = projectID
+        self.projectName = projectName
+        self.bundleIdentifier = bundleIdentifier
+        self.scheme = scheme
+        self.configuration = configuration
+        self.packagingType = packagingType
+        self.version = version
+        self.buildNumber = buildNumber
+        self.gitBranch = gitBranch
+        self.changelog = changelog
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.status = status
+        self.ipaPath = ipaPath
+        self.ipaSizeBytes = ipaSizeBytes
+        self.dsymZipPath = dsymZipPath
+        self.dsymSizeBytes = dsymSizeBytes
+        self.errorSummary = errorSummary
+        self.distributionOutcomes = distributionOutcomes
+        self.botOutcomes = botOutcomes
+        self.logSnippet = logSnippet
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        projectID = try c.decode(UUID.self, forKey: .projectID)
+        projectName = try c.decode(String.self, forKey: .projectName)
+        bundleIdentifier = try c.decodeIfPresent(String.self, forKey: .bundleIdentifier) ?? ""
+        scheme = try c.decodeIfPresent(String.self, forKey: .scheme) ?? ""
+        configuration = try c.decodeIfPresent(String.self, forKey: .configuration) ?? ""
+        packagingType = try c.decodeIfPresent(PackagingType.self, forKey: .packagingType) ?? .development
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? ""
+        buildNumber = try c.decodeIfPresent(String.self, forKey: .buildNumber) ?? ""
+        gitBranch = try c.decodeIfPresent(String.self, forKey: .gitBranch) ?? ""
+        changelog = try c.decodeIfPresent(String.self, forKey: .changelog) ?? ""
+        startedAt = try c.decodeIfPresent(Date.self, forKey: .startedAt) ?? Date()
+        finishedAt = try c.decodeIfPresent(Date.self, forKey: .finishedAt) ?? startedAt
+        status = try c.decodeIfPresent(BuildStatus.self, forKey: .status) ?? .succeeded
+        ipaPath = try c.decodeIfPresent(String.self, forKey: .ipaPath)
+        ipaSizeBytes = try c.decodeIfPresent(Int64.self, forKey: .ipaSizeBytes)
+        dsymZipPath = try c.decodeIfPresent(String.self, forKey: .dsymZipPath)
+        dsymSizeBytes = try c.decodeIfPresent(Int64.self, forKey: .dsymSizeBytes)
+        errorSummary = try c.decodeIfPresent(String.self, forKey: .errorSummary)
+        distributionOutcomes = try c.decodeIfPresent([DistributionOutcome].self, forKey: .distributionOutcomes) ?? []
+        botOutcomes = try c.decodeIfPresent([BotNotificationOutcome].self, forKey: .botOutcomes) ?? []
+        logSnippet = try c.decodeIfPresent(String.self, forKey: .logSnippet) ?? ""
+    }
+
+    var formattedDSYMSize: String {
+        guard let bytes = dsymSizeBytes, bytes > 0 else { return "" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
 
     var durationSeconds: TimeInterval {
         max(0, finishedAt.timeIntervalSince(startedAt))
