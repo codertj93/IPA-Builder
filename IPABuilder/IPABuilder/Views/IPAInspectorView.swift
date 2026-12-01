@@ -27,6 +27,20 @@ struct IPAInspectorView: View {
                 } else if let result = store.ipaInspection {
                     inspectionHeaderCard(result: result)
 
+                    if store.isComparingIPA {
+                        SurfaceCard(padding: 18) {
+                            HStack(spacing: 12) {
+                                ProgressView().controlSize(.small)
+                                Text("正在解包基线 IPA 并计算双版本体积与配置差异...")
+                                    .font(AppFont.bodyMedium)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                        }
+                    } else if let diff = store.ipaDiffReport {
+                        ipaDiffReportCard(diff: diff)
+                    }
+
                     LazyVGrid(
                         columns: [
                             GridItem(.flexible(), spacing: 18, alignment: .top),
@@ -196,6 +210,36 @@ struct IPAInspectorView: View {
                     .buttonStyle(.borderedProminent)
 
                     HStack(spacing: 8) {
+                        let comparableHistory = store.buildHistory.filter { rec in
+                            guard let p = rec.ipaPath, p != result.ipaPath else { return false }
+                            return FileManager.default.fileExists(atPath: p)
+                        }
+                        Menu {
+                            Button {
+                                store.presentCompareIPAPanel()
+                            } label: {
+                                Label("选择本地 .ipa 文件作为基线...", systemImage: "doc.badge.plus")
+                            }
+                            if !comparableHistory.isEmpty {
+                                Divider()
+                                ForEach(comparableHistory.prefix(8)) { rec in
+                                    Button {
+                                        if let p = rec.ipaPath {
+                                            store.compareCurrentIPA(withBaselineAt: p)
+                                        }
+                                    } label: {
+                                        Text("\(rec.ipaFileName) (v\(rec.version) · \(rec.formattedFileSize))")
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("对比另一版 IPA", systemImage: "arrow.left.arrow.right")
+                                .font(AppFont.caption)
+                        }
+                        .menuStyle(.borderedButton)
+                        .controlSize(.small)
+                        .disabled(store.isComparingIPA)
+
                         Button {
                             store.presentOpenIPAPanel()
                         } label: {
@@ -213,6 +257,143 @@ struct IPAInspectorView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - IPA Two-Version Diff Report Card
+
+    private func ipaDiffReportCard(diff: IPADiffReport) -> some View {
+        let ipaTint: Color = diff.ipaSizeDeltaBytes > 512 * 1024 ? .red : (diff.ipaSizeDeltaBytes > 0 ? .orange : (diff.ipaSizeDeltaBytes < 0 ? .green : .secondary))
+        let rawTint: Color = diff.uncompressedDeltaBytes > 1024 * 1024 ? .red : (diff.uncompressedDeltaBytes > 0 ? .orange : (diff.uncompressedDeltaBytes < 0 ? .green : .secondary))
+
+        return SurfaceCard(padding: 18) {
+            VStack(alignment: .leading, spacing: 14) {
+                SectionHeaderRow(
+                    title: "双版本 IPA 体积与配置对比",
+                    subtitle: "基线 \(diff.baseline.fileName) (v\(diff.baseline.version)) → 当前 \(diff.current.fileName) (v\(diff.current.version))",
+                    icon: "arrow.left.arrow.right.circle.fill"
+                ) {
+                    Button {
+                        store.clearIPADiff()
+                    } label: {
+                        Label("关闭对比", systemImage: "xmark")
+                            .font(AppFont.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Divider()
+
+                // 体积变化总览卡片
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("IPA 压缩包体积变化")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(diff.formattedIPADelta)
+                                .font(.system(size: 18, weight: .bold, design: .monospaced))
+                                .foregroundStyle(ipaTint)
+                            StatusPill(text: diff.formattedIPAPercent, tint: ipaTint)
+                        }
+                        Text("\(diff.baseline.formattedIPASize) → \(diff.current.formattedIPASize)")
+                            .font(AppFont.captionRegular)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(ipaTint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("解包后 .app 体积变化")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(diff.formattedUncompressedDelta)
+                                .font(.system(size: 18, weight: .bold, design: .monospaced))
+                                .foregroundStyle(rawTint)
+                            StatusPill(text: diff.formattedUncompressedPercent, tint: rawTint)
+                        }
+                        Text("\(diff.baseline.formattedUncompressedSize) → \(diff.current.formattedUncompressedSize)")
+                            .font(AppFont.captionRegular)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(rawTint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                // 模块体积增减 Top 榜
+                if !diff.segmentDiffs.isEmpty {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("模块体积变化 Top \(diff.segmentDiffs.count)")
+                            .font(AppFont.bodySemibold)
+
+                        ForEach(diff.segmentDiffs.prefix(8)) { seg in
+                            let deltaColor: Color = seg.deltaBytes > 0 ? .orange : (seg.deltaBytes < 0 ? .green : .secondary)
+                            HStack(spacing: 8) {
+                                Text(seg.name)
+                                    .font(AppFont.bodyMedium)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text(seg.category)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                                if seg.isAdded {
+                                    StatusPill(text: "新增", tint: .orange)
+                                } else if seg.isRemoved {
+                                    StatusPill(text: "已移除", tint: .green)
+                                }
+                                Spacer()
+                                Text(seg.formattedDelta)
+                                    .font(AppFont.monoSmall)
+                                    .foregroundStyle(deltaColor)
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                } else {
+                    Text("两版 IPA 的各模块体积无明显变化（差异均小于 1 KB）。")
+                        .font(AppFont.secondary)
+                        .foregroundStyle(.secondary)
+                }
+
+                // 元信息与权限变更
+                if diff.hasConfigChanges {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("元信息与权限变更")
+                            .font(AppFont.bodySemibold)
+                        FlowLayout(spacing: 6) {
+                            ForEach(diff.metadataNotes, id: \.self) { note in
+                                StatusPill(text: note, icon: "info.circle", tint: .accentColor)
+                            }
+                            ForEach(diff.addedPermissions, id: \.self) { p in
+                                StatusPill(text: "+ 隐私权限：\(p)", tint: .orange)
+                            }
+                            ForEach(diff.removedPermissions, id: \.self) { p in
+                                StatusPill(text: "- 隐私权限：\(p)", tint: .green)
+                            }
+                            ForEach(diff.addedEntitlements, id: \.self) { e in
+                                StatusPill(text: "+ 能力：\(e)", tint: .orange)
+                            }
+                            ForEach(diff.removedEntitlements, id: \.self) { e in
+                                StatusPill(text: "- 能力：\(e)", tint: .green)
+                            }
+                            ForEach(diff.addedURLSchemes, id: \.self) { s in
+                                StatusPill(text: "+ Scheme: \(s)://", tint: .indigo)
+                            }
+                            ForEach(diff.removedURLSchemes, id: \.self) { s in
+                                StatusPill(text: "- Scheme: \(s)://", tint: .secondary)
+                            }
+                        }
                     }
                 }
             }
@@ -346,12 +527,64 @@ struct IPAInspectorView: View {
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeaderRow(
                     title: "注册测试设备 UDID 核验（共 \(result.provisionedUDIDs.count) 台）",
-                    subtitle: "粘贴测试同学的设备 UDID，一秒确认该安装包能否直接安装",
+                    subtitle: "粘贴 UDID 检索，或直接一键核验当前通过 USB / Wi-Fi 连接的 iPhone",
                     icon: "iphone.gen3.radiowaves.left.and.right"
                 ) {
-                    TextField("输入或粘贴 UDID 检索...", text: $udidSearchText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 260)
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await store.refreshConnectedDevices() }
+                        } label: {
+                            if store.isScanningDevices {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Label("核验已连接真机", systemImage: "iphone.radiowaves.left.and.right")
+                                    .font(AppFont.caption)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(store.isScanningDevices)
+
+                        TextField("输入或粘贴 UDID 检索...", text: $udidSearchText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 220)
+                    }
+                }
+
+                // 已连接真机一键白名单核验结果
+                if !store.connectedDevices.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(store.connectedDevices) { dev in
+                            let included = result.provisionedUDIDs.contains {
+                                $0.caseInsensitiveCompare(dev.udid) == .orderedSame
+                            }
+                            HStack(spacing: 8) {
+                                Image(systemName: included ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                                    .foregroundStyle(included ? .green : .red)
+                                Text(dev.name)
+                                    .font(AppFont.bodyMedium)
+                                StatusPill(
+                                    text: included ? "白名单已包含 · 可直装" : "未在白名单中",
+                                    tint: included ? .green : .red
+                                )
+                                Text(dev.udid)
+                                    .font(AppFont.monoSmall)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Button("复制 UDID") {
+                                    ClipboardHelper.copy(dev.udid)
+                                    store.showToast("已复制「\(dev.name)」的 UDID")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background((included ? Color.green : Color.red).opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
                 }
 
                 if !query.isEmpty {

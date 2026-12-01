@@ -53,6 +53,18 @@ nonisolated private struct PersistedState: Codable, Sendable {
     var themeMode: AppThemeMode = .system
 }
 
+nonisolated enum VaultPrunePolicy: Hashable, Sendable {
+    case keepLatestPerProject(Int)
+    case failedAndCancelledOnly
+
+    var title: String {
+        switch self {
+        case .keepLatestPerProject(let n): return "每个工程保留最近 \(n) 次成功产物"
+        case .failedAndCancelledOnly: return "仅清理失败与取消的记录"
+        }
+    }
+}
+
 @Observable
 final class AppStore {
     var projects: [IOSProjectRecord] = []
@@ -96,10 +108,12 @@ final class AppStore {
     // 打包前就绪度拦截弹窗
     var showReadinessBlockerSheet: Bool = false
 
-    // IPA 静态体检状态
+    // IPA 静态体检与双版本对比状态
     var ipaInspection: IPAInspectionResult?
     var isInspectingIPA: Bool = false
     var ipaInspectionError: String?
+    var ipaDiffReport: IPADiffReport?
+    var isComparingIPA: Bool = false
 
     // v1.0.1: 已连接真机一键安装 & 历史 IPA 补传分发状态
     var connectedDevices: [ConnectedIOSDevice] = []
@@ -517,6 +531,7 @@ final class AppStore {
         navigate(to: .ipaInspector)
         isInspectingIPA = true
         ipaInspectionError = nil
+        ipaDiffReport = nil
         Task {
             do {
                 let result = try await IPAInspectorService.inspect(ipaPath: path)
@@ -529,6 +544,45 @@ final class AppStore {
                 self.showToast(error.localizedDescription, isError: true)
             }
         }
+    }
+
+    func presentCompareIPAPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "选择用于对比的基线 .ipa 安装包（旧版本）"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.item]
+        if panel.runModal() == .OK, let url = panel.url {
+            compareCurrentIPA(withBaselineAt: url.path)
+        }
+    }
+
+    func compareCurrentIPA(withBaselineAt baselinePath: String) {
+        guard let current = ipaInspection else {
+            showToast("请先体检一份当前 IPA 文件", isError: true)
+            return
+        }
+        guard baselinePath != current.ipaPath else {
+            showToast("不能与同一个 IPA 文件进行对比", isError: true)
+            return
+        }
+        isComparingIPA = true
+        Task {
+            do {
+                let baseline = try await IPAInspectorService.inspect(ipaPath: baselinePath)
+                let report = IPAInspectorService.diff(baseline: baseline, current: current)
+                self.ipaDiffReport = report
+                self.isComparingIPA = false
+                self.showToast("已完成与 \(baseline.fileName) 的体积与配置对比")
+            } catch {
+                self.isComparingIPA = false
+                self.showToast("对比失败：\(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func clearIPADiff() {
+        ipaDiffReport = nil
     }
 
     // MARK: - Quick Fix & Provisioning Profile Import
@@ -734,6 +788,8 @@ final class AppStore {
             allowProvisioningUpdates: proj.allowProvisioningUpdates,
             includeSymbols: proj.exportIncludeSymbols,
             extraXcodebuildArgs: proj.extraXcodebuildArgs,
+            preBuildScript: proj.preBuildScript,
+            postBuildScript: proj.postBuildScript,
             managedVaultDirectory: managedVaultDir,
             namingRule: proj.namingRule,
             marketingVersion: scan.marketingVersion,
@@ -861,6 +917,93 @@ final class AppStore {
     func openManagedVaultFolder() {
         let path = ProjectScanner.managedArchivesRootDirectory()
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
+    }
+
+    func exportBuildLogs(defaultName: String, content: String) {
+        guard !content.isEmpty else {
+            showToast("当前没有可导出的日志内容", isError: true)
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "导出构建日志"
+        panel.nameFieldStringValue = defaultName.hasSuffix(".log") || defaultName.hasSuffix(".txt")
+            ? defaultName
+            : "\(defaultName).log"
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let dest = panel.url {
+            do {
+                try content.write(to: dest, atomically: true, encoding: .utf8)
+                showToast("已导出日志：\(dest.lastPathComponent)")
+                NSWorkspace.shared.activateFileViewerSelecting([dest])
+            } catch {
+                showToast("导出日志失败：\(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    // MARK: - v1.0.2: 沙盒产物库智能清理（保留最近 N 个产物，精准计算释放空间）
+
+    func previewVaultPrune(policy: VaultPrunePolicy) -> (recordsToRemove: [BuildRecord], reclaimableBytes: Int64) {
+        let fm = FileManager.default
+        var toRemove: [BuildRecord] = []
+
+        switch policy {
+        case .failedAndCancelledOnly:
+            toRemove = buildHistory.filter { $0.status == .failed || $0.status == .cancelled }
+        case .keepLatestPerProject(let keepCount):
+            let safeKeep = max(1, keepCount)
+            var keptPerProject: [UUID: Int] = [:]
+            for rec in buildHistory {
+                if rec.status == .succeeded {
+                    let seen = keptPerProject[rec.projectID, default: 0]
+                    if seen < safeKeep {
+                        keptPerProject[rec.projectID] = seen + 1
+                    } else {
+                        toRemove.append(rec)
+                    }
+                } else if rec.status == .failed || rec.status == .cancelled {
+                    toRemove.append(rec)
+                }
+            }
+        }
+
+        var totalBytes: Int64 = 0
+        for rec in toRemove {
+            if let ipa = rec.ipaPath, fm.fileExists(atPath: ipa) {
+                totalBytes += (try? fm.attributesOfItem(atPath: ipa)[.size] as? Int64) ?? (rec.ipaSizeBytes ?? 0)
+            }
+            if let dsym = rec.dsymZipPath, fm.fileExists(atPath: dsym) {
+                totalBytes += (try? fm.attributesOfItem(atPath: dsym)[.size] as? Int64) ?? (rec.dsymSizeBytes ?? 0)
+            }
+        }
+        return (toRemove, totalBytes)
+    }
+
+    @discardableResult
+    func pruneVault(policy: VaultPrunePolicy, deleteFiles: Bool = true) -> (removedCount: Int, freedBytes: Int64) {
+        let preview = previewVaultPrune(policy: policy)
+        let removeIDs = Set(preview.recordsToRemove.map(\.id))
+        guard !removeIDs.isEmpty else {
+            showToast("当前没有符合条件的旧产物需要清理")
+            return (0, 0)
+        }
+
+        if deleteFiles {
+            let fm = FileManager.default
+            for rec in preview.recordsToRemove {
+                if let ipa = rec.ipaPath { try? fm.removeItem(atPath: ipa) }
+                if let dsym = rec.dsymZipPath { try? fm.removeItem(atPath: dsym) }
+            }
+        }
+
+        buildHistory.removeAll { removeIDs.contains($0.id) }
+        persist()
+        if deleteFiles {
+            Task { await refreshToolchain() }
+        }
+        let freedStr = ByteCountFormatter.string(fromByteCount: preview.reclaimableBytes, countStyle: .file)
+        showToast("已清理 \(removeIDs.count) 条旧记录" + (preview.reclaimableBytes > 0 ? "，释放空间 \(freedStr)" : ""))
+        return (removeIDs.count, preview.reclaimableBytes)
     }
 
     // MARK: - v1.0.1: 已连接 iPhone 一键安装 IPA
@@ -1148,6 +1291,11 @@ final class AppStore {
     func clearHistoryForSelectedProject() {
         guard let id = selectedProjectID else { return }
         buildHistory.removeAll { $0.projectID == id }
+        persist()
+    }
+
+    func clearAllHistory() {
+        buildHistory.removeAll()
         persist()
     }
 

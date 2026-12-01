@@ -43,6 +43,7 @@ nonisolated struct IPAInspectionResult: Sendable, Hashable {
     var urlSchemes: [String]
     var privacyPermissions: [String]
     var topSizeSegments: [IPASizeSegment]
+    var allSizeSegments: [IPASizeSegment] = []
 
     var formattedIPASize: String {
         ByteCountFormatter.string(fromByteCount: ipaFileSizeBytes, countStyle: .file)
@@ -60,6 +61,65 @@ nonisolated struct IPAInspectionResult: Sendable, Hashable {
     var daysUntilExpiration: Int? {
         guard let exp = profileExpirationDate else { return nil }
         return Calendar.current.dateComponents([.day], from: Date(), to: exp).day
+    }
+}
+
+nonisolated struct IPASegmentDiff: Identifiable, Sendable, Hashable {
+    var id: String { "\(category)::\(name)" }
+    var name: String
+    var category: String
+    var baselineBytes: Int64
+    var currentBytes: Int64
+
+    var deltaBytes: Int64 { currentBytes - baselineBytes }
+    var isAdded: Bool { baselineBytes == 0 && currentBytes > 0 }
+    var isRemoved: Bool { baselineBytes > 0 && currentBytes == 0 }
+
+    var formattedDelta: String {
+        Self.formatSignedBytes(deltaBytes)
+    }
+
+    static func formatSignedBytes(_ delta: Int64) -> String {
+        if delta == 0 { return "0 B" }
+        let prefix = delta > 0 ? "+" : "-"
+        let magnitude = ByteCountFormatter.string(fromByteCount: abs(delta), countStyle: .file)
+        return "\(prefix)\(magnitude)"
+    }
+}
+
+nonisolated struct IPADiffReport: Sendable, Hashable {
+    var baseline: IPAInspectionResult
+    var current: IPAInspectionResult
+
+    var ipaSizeDeltaBytes: Int64
+    var ipaSizeDeltaPercent: Double
+    var uncompressedDeltaBytes: Int64
+    var uncompressedDeltaPercent: Double
+
+    var segmentDiffs: [IPASegmentDiff]
+    var addedEntitlements: [String]
+    var removedEntitlements: [String]
+    var addedPermissions: [String]
+    var removedPermissions: [String]
+    var addedURLSchemes: [String]
+    var removedURLSchemes: [String]
+    var metadataNotes: [String]
+
+    var formattedIPADelta: String { IPASegmentDiff.formatSignedBytes(ipaSizeDeltaBytes) }
+    var formattedUncompressedDelta: String { IPASegmentDiff.formatSignedBytes(uncompressedDeltaBytes) }
+    var formattedIPAPercent: String {
+        let sign = ipaSizeDeltaPercent > 0 ? "+" : ""
+        return String(format: "%@%.1f%%", sign, ipaSizeDeltaPercent)
+    }
+    var formattedUncompressedPercent: String {
+        let sign = uncompressedDeltaPercent > 0 ? "+" : ""
+        return String(format: "%@%.1f%%", sign, uncompressedDeltaPercent)
+    }
+    var hasConfigChanges: Bool {
+        !addedEntitlements.isEmpty || !removedEntitlements.isEmpty
+            || !addedPermissions.isEmpty || !removedPermissions.isEmpty
+            || !addedURLSchemes.isEmpty || !removedURLSchemes.isEmpty
+            || !metadataNotes.isEmpty
     }
 }
 
@@ -234,7 +294,7 @@ nonisolated enum IPAInspectorService {
         let iconData = extractIconData(fromAppDir: appURL)
 
         // 包体积 Top 分布分析（主二进制、Frameworks、PlugIns、资源文件等）
-        let (uncompressedBytes, segments) = analyzeBundleSizeBreakdown(appURL: appURL, executableName: executableName)
+        let (uncompressedBytes, segments, allSegments) = analyzeBundleSizeBreakdown(appURL: appURL, executableName: executableName)
 
         return IPAInspectionResult(
             ipaPath: ipaPath,
@@ -261,7 +321,90 @@ nonisolated enum IPAInspectorService {
             entitlements: entitlements,
             urlSchemes: urlSchemes,
             privacyPermissions: perms,
-            topSizeSegments: segments
+            topSizeSegments: segments,
+            allSizeSegments: allSegments
+        )
+    }
+
+    /// 对比两版 IPA 的体积增减、模块变化、权限与签名差异（baseline -> current）
+    static func diff(baseline: IPAInspectionResult, current: IPAInspectionResult) -> IPADiffReport {
+        let ipaDelta = current.ipaFileSizeBytes - baseline.ipaFileSizeBytes
+        let ipaPct = baseline.ipaFileSizeBytes > 0
+            ? (Double(ipaDelta) / Double(baseline.ipaFileSizeBytes)) * 100.0
+            : 0.0
+
+        let rawDelta = current.uncompressedAppBytes - baseline.uncompressedAppBytes
+        let rawPct = baseline.uncompressedAppBytes > 0
+            ? (Double(rawDelta) / Double(baseline.uncompressedAppBytes)) * 100.0
+            : 0.0
+
+        let baseSegs = baseline.allSizeSegments.isEmpty ? baseline.topSizeSegments : baseline.allSizeSegments
+        let currSegs = current.allSizeSegments.isEmpty ? current.topSizeSegments : current.allSizeSegments
+
+        var baseMap: [String: IPASizeSegment] = [:]
+        for seg in baseSegs { baseMap["\(seg.category)::\(seg.name)"] = seg }
+        var currMap: [String: IPASizeSegment] = [:]
+        for seg in currSegs { currMap["\(seg.category)::\(seg.name)"] = seg }
+
+        let allKeys = Set(baseMap.keys).union(currMap.keys)
+        var diffs: [IPASegmentDiff] = []
+        for key in allKeys {
+            let b = baseMap[key]
+            let c = currMap[key]
+            let name = c?.name ?? b?.name ?? ""
+            let cat = c?.category ?? b?.category ?? "其他文件"
+            let d = IPASegmentDiff(
+                name: name,
+                category: cat,
+                baselineBytes: b?.bytes ?? 0,
+                currentBytes: c?.bytes ?? 0
+            )
+            // 过滤掉极微小的 1KB 以内噪点波动，聚焦真实体积变化
+            if abs(d.deltaBytes) >= 1024 || d.isAdded || d.isRemoved {
+                diffs.append(d)
+            }
+        }
+        diffs.sort { abs($0.deltaBytes) > abs($1.deltaBytes) }
+
+        let baseEnt = Set(baseline.entitlements)
+        let currEnt = Set(current.entitlements)
+        let basePerm = Set(baseline.privacyPermissions)
+        let currPerm = Set(current.privacyPermissions)
+        let baseSchemes = Set(baseline.urlSchemes)
+        let currSchemes = Set(current.urlSchemes)
+
+        var notes: [String] = []
+        if baseline.version != current.version || baseline.buildNumber != current.buildNumber {
+            notes.append("版本：v\(baseline.version) (\(baseline.buildNumber)) → v\(current.version) (\(current.buildNumber))")
+        }
+        if baseline.minimumOSVersion != current.minimumOSVersion {
+            notes.append("最低系统：iOS \(baseline.minimumOSVersion) → iOS \(current.minimumOSVersion)")
+        }
+        if baseline.architectures != current.architectures {
+            notes.append("CPU 架构：\(baseline.architectures.joined(separator: "/")) → \(current.architectures.joined(separator: "/"))")
+        }
+        if baseline.profileType != current.profileType {
+            notes.append("签名类型：\(baseline.profileType?.rawValue ?? "未知") → \(current.profileType?.rawValue ?? "未知")")
+        }
+        if baseline.bundleIdentifier != current.bundleIdentifier {
+            notes.append("Bundle ID：\(baseline.bundleIdentifier) → \(current.bundleIdentifier)")
+        }
+
+        return IPADiffReport(
+            baseline: baseline,
+            current: current,
+            ipaSizeDeltaBytes: ipaDelta,
+            ipaSizeDeltaPercent: ipaPct,
+            uncompressedDeltaBytes: rawDelta,
+            uncompressedDeltaPercent: rawPct,
+            segmentDiffs: Array(diffs.prefix(12)),
+            addedEntitlements: Array(currEnt.subtracting(baseEnt)).sorted(),
+            removedEntitlements: Array(baseEnt.subtracting(currEnt)).sorted(),
+            addedPermissions: Array(currPerm.subtracting(basePerm)).sorted(),
+            removedPermissions: Array(basePerm.subtracting(currPerm)).sorted(),
+            addedURLSchemes: Array(currSchemes.subtracting(baseSchemes)).sorted(),
+            removedURLSchemes: Array(baseSchemes.subtracting(currSchemes)).sorted(),
+            metadataNotes: notes
         )
     }
 
@@ -281,10 +424,10 @@ nonisolated enum IPAInspectorService {
         return try? Data(contentsOf: largest)
     }
 
-    private static func analyzeBundleSizeBreakdown(appURL: URL, executableName: String) -> (Int64, [IPASizeSegment]) {
+    private static func analyzeBundleSizeBreakdown(appURL: URL, executableName: String) -> (Int64, [IPASizeSegment], [IPASizeSegment]) {
         let fm = FileManager.default
         guard let topEntries = try? fm.contentsOfDirectory(atPath: appURL.path) else {
-            return (0, [])
+            return (0, [], [])
         }
 
         var rawItems: [(name: String, category: String, bytes: Int64)] = []
@@ -324,7 +467,7 @@ nonisolated enum IPAInspectorService {
 
         let sorted = rawItems.sorted { $0.bytes > $1.bytes }
         let safeTotal = max(1, totalBytes)
-        let top = sorted.prefix(8).map { item in
+        let all = sorted.map { item in
             IPASizeSegment(
                 name: item.name,
                 category: item.category,
@@ -332,7 +475,7 @@ nonisolated enum IPAInspectorService {
                 ratio: Double(item.bytes) / Double(safeTotal)
             )
         }
-        return (totalBytes, top)
+        return (totalBytes, Array(all.prefix(8)), all)
     }
 
     private static func directoryOrFileSize(_ path: String) -> Int64 {

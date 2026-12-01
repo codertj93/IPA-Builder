@@ -165,6 +165,8 @@ nonisolated struct BuildRequest: Sendable {
     var allowProvisioningUpdates: Bool
     var includeSymbols: Bool
     var extraXcodebuildArgs: String
+    var preBuildScript: String = ""
+    var postBuildScript: String = ""
 
     /// 统一写入软件专属沙盒存储目录
     var managedVaultDirectory: String

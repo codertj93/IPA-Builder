@@ -6,6 +6,7 @@ struct BuildWorkbenchView: View {
     let project: IOSProjectRecord
 
     @State private var logFilterOnlyIssues = false
+    @State private var logAutoScroll = true
     @State private var logSearchQuery = ""
     @State private var showAllSchemesInPicker = false
     @State private var showAdvancedOptions = false
@@ -736,13 +737,38 @@ struct BuildWorkbenchView: View {
                         .textFieldStyle(.roundedBorder)
                         .font(AppFont.monoSmall)
                     }
+
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("打包前自定义脚本（Pre-Build Hook，可选）")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("如：echo \"Building $IPA_BUILDER_VERSION\"", text: Binding(
+                            get: { project.preBuildScript },
+                            set: { v in store.updateProject(project.id) { $0.preBuildScript = v } }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .font(AppFont.monoSmall)
+
+                        Text("打包后自定义脚本（Post-Build Hook，如自动上传 dSYM 到 Bugly / Sentry）")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 2)
+                        TextField("可用变量：$IPA_BUILDER_IPA_PATH / $IPA_BUILDER_DSYM_PATH / $IPA_BUILDER_VERSION", text: Binding(
+                            get: { project.postBuildScript },
+                            set: { v in store.updateProject(project.id) { $0.postBuildScript = v } }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .font(AppFont.monoSmall)
+                    }
                 }
             } label: {
                 HStack(spacing: 7) {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
-                    Text("高级打包选项（命名规范 / Clean / 极速封装）")
+                    Text("高级打包选项（命名规范 / Clean / 自定义脚本钩子）")
                         .font(AppFont.bodyMedium)
                         .foregroundStyle(.secondary)
                 }
@@ -841,22 +867,25 @@ struct BuildWorkbenchView: View {
                 }
 
                 if store.buildStatus == .succeeded, let rec = store.latestBuildRecord, let ipaPath = rec.ipaPath {
-                    HStack(spacing: 12) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 20))
-                            .foregroundStyle(.green)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(rec.ipaFileName)
-                                .font(AppFont.bodySemibold)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Text("\(rec.formattedFileSize) · 耗时 \(rec.formattedDuration) · 已存入软件沙盒")
-                                .font(AppFont.captionRegular)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 20))
+                                .foregroundStyle(.green)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(rec.ipaFileName)
+                                    .font(AppFont.bodySemibold)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text("\(rec.formattedFileSize) · 耗时 \(rec.formattedDuration) · 已存入软件沙盒")
+                                    .font(AppFont.captionRegular)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
                         }
-                        Spacer(minLength: 8)
-                        HStack(spacing: 7) {
+
+                        FlowLayout(spacing: 7) {
                             if rec.packagingType != .testFlight {
                                 Button {
                                     installTarget = DeviceInstallTarget(
@@ -885,12 +914,21 @@ struct BuildWorkbenchView: View {
                                 Button {
                                     store.exportDSYM(at: dsym)
                                 } label: {
-                                    Label("dSYM", systemImage: "doc.zipper")
+                                    Label("导出 dSYM", systemImage: "doc.zipper")
                                         .font(AppFont.caption)
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                             }
+
+                            Button {
+                                store.inspectIPA(at: ipaPath)
+                            } label: {
+                                Label("静态体检", systemImage: "magnifyingglass.circle")
+                                    .font(AppFont.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
 
                             Button {
                                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: ipaPath)])
@@ -901,7 +939,6 @@ struct BuildWorkbenchView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
-                        .fixedSize()
                     }
                     .padding(12)
                     .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
@@ -914,9 +951,30 @@ struct BuildWorkbenchView: View {
                             Image(systemName: "xmark.octagon.fill")
                                 .foregroundStyle(.red)
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(diagnosis?.title ?? "关键报错诊断")
-                                    .font(AppFont.bodySemibold)
-                                    .foregroundStyle(.red)
+                                HStack {
+                                    Text(diagnosis?.title ?? "关键报错诊断")
+                                        .font(AppFont.bodySemibold)
+                                        .foregroundStyle(.red)
+                                    Spacer()
+                                    Button {
+                                        let report = """
+                                        [IPA Builder 构建错误诊断]
+                                        工程：\(project.displayTitle) (\(project.selectedScheme) / \(project.selectedConfiguration))
+                                        打包类型：\(project.selectedPackagingType.title)
+                                        诊断：\(diagnosis?.title ?? "构建失败")
+                                        建议：\(diagnosis?.suggestion ?? "请排查下方原始报错")
+                                        报错详情：
+                                        \(err)
+                                        """
+                                        ClipboardHelper.copy(report)
+                                        store.showToast("已复制错误诊断报告")
+                                    } label: {
+                                        Label("复制诊断", systemImage: "doc.on.doc")
+                                            .font(AppFont.caption)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
                                 if let suggestion = diagnosis?.suggestion {
                                     Text("修复建议：\(suggestion)")
                                         .font(AppFont.secondary)
@@ -928,7 +986,7 @@ struct BuildWorkbenchView: View {
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                             }
-                            Spacer()
+                            Spacer(minLength: 0)
                         }
                     }
                     .padding(12)
@@ -1042,6 +1100,11 @@ struct BuildWorkbenchView: View {
                         .font(AppFont.captionRegular)
                         .fixedSize()
 
+                    Toggle("自动滚底", isOn: $logAutoScroll)
+                        .toggleStyle(.checkbox)
+                        .font(AppFont.captionRegular)
+                        .fixedSize()
+
                     Button {
                         ClipboardHelper.copy(store.liveLogs.map(\.text).joined(separator: "\n"))
                         store.showToast("已复制完整构建日志")
@@ -1050,6 +1113,16 @@ struct BuildWorkbenchView: View {
                     }
                     .buttonStyle(.borderless)
                     .help("复制日志")
+
+                    Button {
+                        let name = "\(project.selectedScheme.isEmpty ? "IPABuilder" : project.selectedScheme)_build.log"
+                        store.exportBuildLogs(defaultName: name, content: store.liveLogs.map(\.text).joined(separator: "\n"))
+                    } label: {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(store.liveLogs.isEmpty)
+                    .help("导出构建日志为文件")
 
                     Button {
                         store.liveLogs.removeAll()
@@ -1093,9 +1166,8 @@ struct BuildWorkbenchView: View {
                     }
                     .background(Color(nsColor: .textBackgroundColor).opacity(0.65))
                     .onChange(of: store.liveLogs.count) { _, _ in
-                        if let lastID = filteredLogs.last?.id {
-                            proxy.scrollTo(lastID, anchor: .bottom)
-                        }
+                        guard logAutoScroll, let lastID = filteredLogs.last?.id else { return }
+                        proxy.scrollTo(lastID, anchor: .bottom)
                     }
                 }
             }

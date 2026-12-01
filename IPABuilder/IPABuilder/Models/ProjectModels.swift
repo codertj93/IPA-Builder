@@ -469,6 +469,8 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
     var autoIncrementBuild: Bool = false
     var namingRule: IPANamingRule = .appVersionChannel
     var extraXcodebuildArgs: String = ""
+    var preBuildScript: String = ""
+    var postBuildScript: String = ""
     var allowProvisioningUpdates: Bool = true
     var exportIncludeSymbols: Bool = true
 
@@ -488,7 +490,7 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         case selectedScheme, selectedConfiguration, selectedPackagingType
         case signingMode, manualSigningIdentityName, manualProfileUUID, manualTeamID
         case fastPackForDev, cleanBeforeBuild, autoIncrementBuild, namingRule
-        case extraXcodebuildArgs, allowProvisioningUpdates, exportIncludeSymbols
+        case extraXcodebuildArgs, preBuildScript, postBuildScript, allowProvisioningUpdates, exportIncludeSymbols
         case selectedDistributionID, selectedDistributionIDs, selectedBotIDs, presets
     }
 
@@ -517,6 +519,8 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         autoIncrementBuild = try c.decodeIfPresent(Bool.self, forKey: .autoIncrementBuild) ?? false
         namingRule = try c.decodeIfPresent(IPANamingRule.self, forKey: .namingRule) ?? .appVersionChannel
         extraXcodebuildArgs = try c.decodeIfPresent(String.self, forKey: .extraXcodebuildArgs) ?? ""
+        preBuildScript = try c.decodeIfPresent(String.self, forKey: .preBuildScript) ?? ""
+        postBuildScript = try c.decodeIfPresent(String.self, forKey: .postBuildScript) ?? ""
         allowProvisioningUpdates = try c.decodeIfPresent(Bool.self, forKey: .allowProvisioningUpdates) ?? true
         exportIncludeSymbols = try c.decodeIfPresent(Bool.self, forKey: .exportIncludeSymbols) ?? true
         if let single = try c.decodeIfPresent(UUID.self, forKey: .selectedDistributionID) {
@@ -548,6 +552,8 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         try c.encode(autoIncrementBuild, forKey: .autoIncrementBuild)
         try c.encode(namingRule, forKey: .namingRule)
         try c.encode(extraXcodebuildArgs, forKey: .extraXcodebuildArgs)
+        try c.encode(preBuildScript, forKey: .preBuildScript)
+        try c.encode(postBuildScript, forKey: .postBuildScript)
         try c.encode(allowProvisioningUpdates, forKey: .allowProvisioningUpdates)
         try c.encode(exportIncludeSymbols, forKey: .exportIncludeSymbols)
         try c.encodeIfPresent(selectedDistributionID, forKey: .selectedDistributionID)

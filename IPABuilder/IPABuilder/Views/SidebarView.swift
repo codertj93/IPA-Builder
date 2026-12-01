@@ -9,7 +9,7 @@ struct SidebarView: View {
             VStack(alignment: .leading, spacing: 18) {
                 // 1. 品牌标识栏（自然位于红绿灯安全区下方，字体清晰大方）
                 HStack(spacing: 11) {
-                    if let appIcon = NSApp.applicationIconImage {
+                    if let appIcon = NSApp?.applicationIconImage {
                         Image(nsImage: appIcon)
                             .resizable()
                             .interpolation(.high)

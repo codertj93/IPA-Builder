@@ -113,15 +113,15 @@ struct IPABuilderApp: App {
                 Divider()
 
                 Button("打开主窗口") {
-                    NSApp.activate(ignoringOtherApps: true)
-                    NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+                    NSApp?.activate(ignoringOtherApps: true)
+                    NSApp?.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
                 }
                 Button("打开沙盒产物目录") {
                     store.openManagedVaultFolder()
                 }
                 Divider()
                 Button("退出 IPA Builder") {
-                    NSApp.terminate(nil)
+                    NSApp?.terminate(nil)
                 }
             }
         } label: {

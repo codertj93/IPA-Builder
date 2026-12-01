@@ -167,6 +167,42 @@ nonisolated enum BuildEngine {
 
         let archivePath = workTempDir.appendingPathComponent("\(request.scheme).xcarchive").path
 
+        // 可选：打包前自定义 Shell 钩子脚本
+        let hookBaseEnv: [String: String] = [
+            "IPA_BUILDER_PROJECT_ROOT": request.projectRootPath,
+            "IPA_BUILDER_IOS_DIR": request.iosProjectDirectory,
+            "IPA_BUILDER_APP_NAME": request.appDisplayName,
+            "IPA_BUILDER_BUNDLE_ID": request.bundleIdentifier,
+            "IPA_BUILDER_SCHEME": request.scheme,
+            "IPA_BUILDER_CONFIGURATION": request.configuration,
+            "IPA_BUILDER_PACKAGING_TYPE": request.packagingType.rawValue,
+            "IPA_BUILDER_VERSION": request.marketingVersion,
+            "IPA_BUILDER_BUILD_NUMBER": effectiveBuildNumber,
+            "IPA_BUILDER_GIT_BRANCH": request.gitBranch
+        ]
+        let trimmedPreScript = request.preBuildScript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPreScript.isEmpty {
+            callbacks.onStageChange(.prepare, "正在执行打包前自定义脚本...")
+            emit(.command, "$ [pre-build hook] \(trimmedPreScript)")
+            let hookRes = await ShellRunner.stream(
+                executable: "/bin/zsh",
+                arguments: ["-c", trimmedPreScript],
+                workingDirectory: request.projectRootPath,
+                extraEnv: hookBaseEnv,
+                cancellationBox: cancellationBox
+            ) { line, isErr in
+                emit(isErr ? .warning : .info, "[pre-hook] \(line)")
+            }
+            if cancellationBox.isCancelled {
+                return finishRecord(status: .cancelled, errorSummary: "在打包前脚本阶段被取消")
+            }
+            if !hookRes.succeeded {
+                emit(.error, "❌ 打包前脚本执行失败 (exit=\(hookRes.exitCode))")
+                return finishRecord(status: .failed, errorSummary: "打包前自定义脚本执行失败 (exit=\(hookRes.exitCode))")
+            }
+            emit(.success, "✅ 打包前自定义脚本执行完成")
+        }
+
         // MARK: - Stage 2: 编译归档 (xcodebuild archive)
         callbacks.onStageChange(.archive, "正在执行 xcodebuild archive 编译源码...")
         callbacks.onProgress(0.20)
@@ -387,6 +423,30 @@ nonisolated enum BuildEngine {
                 archivedDSYMSize = (try? fm.attributesOfItem(atPath: targetDSYMZip)[.size] as? Int64) ?? 0
                 let dsymSizeStr = ByteCountFormatter.string(fromByteCount: archivedDSYMSize ?? 0, countStyle: .file)
                 emit(.success, "🧩 dSYM 符号表已同步归档：\(URL(fileURLWithPath: targetDSYMZip).lastPathComponent) (\(dsymSizeStr))")
+            }
+        }
+
+        // 可选：打包后自定义 Shell 钩子脚本（如自动上传 dSYM 到 Bugly / Sentry / Firebase）
+        let trimmedPostScript = request.postBuildScript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPostScript.isEmpty && !cancellationBox.isCancelled {
+            callbacks.onStageChange(.exportIPA, "正在执行打包后自定义脚本...")
+            var postEnv = hookBaseEnv
+            postEnv["IPA_BUILDER_IPA_PATH"] = finalIPAPath
+            postEnv["IPA_BUILDER_DSYM_PATH"] = archivedDSYMPath ?? ""
+            emit(.command, "$ [post-build hook] \(trimmedPostScript)")
+            let postRes = await ShellRunner.stream(
+                executable: "/bin/zsh",
+                arguments: ["-c", trimmedPostScript],
+                workingDirectory: request.projectRootPath,
+                extraEnv: postEnv,
+                cancellationBox: cancellationBox
+            ) { line, isErr in
+                emit(isErr ? .warning : .info, "[post-hook] \(line)")
+            }
+            if postRes.succeeded {
+                emit(.success, "✅ 打包后自定义脚本执行完成")
+            } else {
+                emit(.warning, "⚠️ 打包后自定义脚本执行失败 (exit=\(postRes.exitCode))，IPA 与 dSYM 产物已保留")
             }
         }
 

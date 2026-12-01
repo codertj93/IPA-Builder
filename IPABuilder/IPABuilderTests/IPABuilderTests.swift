@@ -464,6 +464,224 @@ final class IPABuilderTests: XCTestCase {
         XCTAssertEqual(store.distributionProfiles.first(where: { $0.name == "蒲公英" })?.pgyerAPIKey, "my-local-key")
     }
 
+    func testIPADiffComparison() {
+        let base = IPAInspectionResult(
+            ipaPath: "/tmp/App_1.0.0.ipa",
+            fileName: "App_1.0.0.ipa",
+            ipaFileSizeBytes: 20_000_000,
+            uncompressedAppBytes: 50_000_000,
+            appName: "DemoApp",
+            bundleIdentifier: "com.demo.app",
+            version: "1.0.0",
+            buildNumber: "10",
+            minimumOSVersion: "14.0",
+            executableName: "DemoApp",
+            architectures: ["arm64"],
+            extractedIconData: nil,
+            signingAuthority: "Apple Distribution",
+            profileName: "Demo AdHoc",
+            profileUUID: "u1",
+            profileType: .adHoc,
+            teamName: "Demo",
+            teamID: "T1",
+            profileCreationDate: nil,
+            profileExpirationDate: nil,
+            provisionedUDIDs: [],
+            entitlements: ["Push Notifications (production)"],
+            urlSchemes: ["demo"],
+            privacyPermissions: ["相机"],
+            topSizeSegments: [
+                IPASizeSegment(name: "DemoApp", category: "主程序二进制", bytes: 20_000_000, ratio: 0.4),
+                IPASizeSegment(name: "Assets.car", category: "图片资源包", bytes: 10_000_000, ratio: 0.2),
+                IPASizeSegment(name: "OldSDK.framework", category: "Framework", bytes: 5_000_000, ratio: 0.1)
+            ]
+        )
+
+        let current = IPAInspectionResult(
+            ipaPath: "/tmp/App_1.1.0.ipa",
+            fileName: "App_1.1.0.ipa",
+            ipaFileSizeBytes: 24_000_000,
+            uncompressedAppBytes: 58_000_000,
+            appName: "DemoApp",
+            bundleIdentifier: "com.demo.app",
+            version: "1.1.0",
+            buildNumber: "15",
+            minimumOSVersion: "15.0",
+            executableName: "DemoApp",
+            architectures: ["arm64"],
+            extractedIconData: nil,
+            signingAuthority: "Apple Distribution",
+            profileName: "Demo AdHoc",
+            profileUUID: "u1",
+            profileType: .adHoc,
+            teamName: "Demo",
+            teamID: "T1",
+            profileCreationDate: nil,
+            profileExpirationDate: nil,
+            provisionedUDIDs: [],
+            entitlements: ["Push Notifications (production)", "Sign in with Apple"],
+            urlSchemes: ["demo", "demo-pay"],
+            privacyPermissions: ["相机", "相册读取"],
+            topSizeSegments: [
+                IPASizeSegment(name: "DemoApp", category: "主程序二进制", bytes: 22_000_000, ratio: 0.38),
+                IPASizeSegment(name: "Assets.car", category: "图片资源包", bytes: 10_000_200, ratio: 0.17), // <1KB 噪点应被过滤
+                IPASizeSegment(name: "NewVideoSDK.framework", category: "Framework", bytes: 11_000_000, ratio: 0.19)
+            ]
+        )
+
+        let diff = IPAInspectorService.diff(baseline: base, current: current)
+        XCTAssertEqual(diff.ipaSizeDeltaBytes, 4_000_000)
+        XCTAssertEqual(diff.ipaSizeDeltaPercent, 20.0, accuracy: 0.01)
+        XCTAssertEqual(diff.uncompressedDeltaBytes, 8_000_000)
+        // NewVideoSDK (+11MB) 最大变化排第一，OldSDK (-5MB) 排第二，DemoApp (+2MB) 排第三，Assets.car (+200B) 被过滤
+        XCTAssertEqual(diff.segmentDiffs.count, 3)
+        XCTAssertEqual(diff.segmentDiffs[0].name, "NewVideoSDK.framework")
+        XCTAssertTrue(diff.segmentDiffs[0].isAdded)
+        XCTAssertEqual(diff.segmentDiffs[1].name, "OldSDK.framework")
+        XCTAssertTrue(diff.segmentDiffs[1].isRemoved)
+        XCTAssertEqual(diff.addedEntitlements, ["Sign in with Apple"])
+        XCTAssertEqual(diff.addedPermissions, ["相册读取"])
+        XCTAssertEqual(diff.addedURLSchemes, ["demo-pay"])
+        XCTAssertTrue(diff.metadataNotes.contains(where: { $0.contains("1.0.0") && $0.contains("1.1.0") }))
+        XCTAssertTrue(diff.metadataNotes.contains(where: { $0.contains("iOS 14.0") && $0.contains("iOS 15.0") }))
+    }
+
+    @MainActor
+    func testVaultSmartPrunePolicies() throws {
+        let store = AppStore(inMemoryOnly: true)
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("IPABuilderPruneTest-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        func makeTempFile(_ name: String, size: Int) throws -> String {
+            let url = tempDir.appendingPathComponent(name)
+            try Data(repeating: 0x41, count: size).write(to: url)
+            return url.path
+        }
+
+        let projA = UUID()
+        let projB = UUID()
+
+        let ipaA1 = try makeTempFile("A1.ipa", size: 4096)
+        let dsymA1 = try makeTempFile("A1.dSYM.zip", size: 2048)
+        let ipaA2 = try makeTempFile("A2.ipa", size: 4096)
+        let ipaA3 = try makeTempFile("A3.ipa", size: 8192)
+        let ipaB1 = try makeTempFile("B1.ipa", size: 4096)
+
+        func makeRec(proj: UUID, status: BuildStatus, ipa: String?, dsym: String? = nil) -> BuildRecord {
+            BuildRecord(
+                projectID: proj,
+                projectName: "App",
+                bundleIdentifier: "com.demo",
+                scheme: "App",
+                configuration: "Release",
+                packagingType: .development,
+                version: "1.0",
+                buildNumber: "1",
+                gitBranch: "main",
+                changelog: "",
+                startedAt: Date(),
+                finishedAt: Date(),
+                status: status,
+                ipaPath: ipa,
+                ipaSizeBytes: ipa != nil ? 4096 : nil,
+                dsymZipPath: dsym,
+                dsymSizeBytes: dsym != nil ? 2048 : nil
+            )
+        }
+
+        // buildHistory 按时间倒序排列：索引越小越新
+        store.buildHistory = [
+            makeRec(proj: projA, status: .succeeded, ipa: ipaA3),            // A 最新第1个（保留）
+            makeRec(proj: projA, status: .succeeded, ipa: ipaA2),            // A 第2个（保留）
+            makeRec(proj: projA, status: .failed, ipa: nil),                 // 失败记录（清理）
+            makeRec(proj: projA, status: .succeeded, ipa: ipaA1, dsym: dsymA1), // A 第3个（超出2，应清理 + 删文件）
+            makeRec(proj: projB, status: .succeeded, ipa: ipaB1)             // B 第1个（保留）
+        ]
+
+        // 策略1：仅清理失败记录
+        let failPreview = store.previewVaultPrune(policy: .failedAndCancelledOnly)
+        XCTAssertEqual(failPreview.recordsToRemove.count, 1)
+
+        // 策略2：每个工程保留最近 2 个成功产物（应清理 1 条失败 + 1 条旧成功，释放 A1.ipa + A1.dSYM.zip = 6144 bytes）
+        let keepPreview = store.previewVaultPrune(policy: .keepLatestPerProject(2))
+        XCTAssertEqual(keepPreview.recordsToRemove.count, 2)
+        XCTAssertEqual(keepPreview.reclaimableBytes, 6144)
+
+        let result = store.pruneVault(policy: .keepLatestPerProject(2), deleteFiles: true)
+        XCTAssertEqual(result.removedCount, 2)
+        XCTAssertEqual(result.freedBytes, 6144)
+        XCTAssertEqual(store.buildHistory.count, 3)
+        XCTAssertFalse(fm.fileExists(atPath: ipaA1))
+        XCTAssertFalse(fm.fileExists(atPath: dsymA1))
+        XCTAssertTrue(fm.fileExists(atPath: ipaA2))
+        XCTAssertTrue(fm.fileExists(atPath: ipaA3))
+        XCTAssertTrue(fm.fileExists(atPath: ipaB1))
+    }
+
+    func testBackwardCompatibleV101BuildHooksDecoding() throws {
+        // 验证 v1.0.1 的 IOSProjectRecord（不含 preBuildScript / postBuildScript）可无损解码
+        let legacyJSON = """
+        {
+          "id": "\(UUID().uuidString)",
+          "rootPath": "/tmp/v101-ios",
+          "selectedScheme": "Demo",
+          "selectedConfiguration": "Release"
+        }
+        """
+        var decoded = try JSONDecoder().decode(IOSProjectRecord.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.preBuildScript, "")
+        XCTAssertEqual(decoded.postBuildScript, "")
+
+        // 配置脚本后编码再解码可无损往返
+        decoded.preBuildScript = "echo pre"
+        decoded.postBuildScript = "echo $IPA_BUILDER_DSYM_PATH"
+        let roundTrip = try JSONDecoder().decode(IOSProjectRecord.self, from: try JSONEncoder().encode(decoded))
+        XCTAssertEqual(roundTrip.preBuildScript, "echo pre")
+        XCTAssertEqual(roundTrip.postBuildScript, "echo $IPA_BUILDER_DSYM_PATH")
+    }
+
+    @MainActor
+    func testAllViewsRenderWithoutCrashing() {
+        let store = makeDemoShowcaseStore()
+        if let curr = store.ipaInspection {
+            var base = curr
+            base.version = "2.3.0"
+            base.ipaFileSizeBytes = 34_000_000
+            base.uncompressedAppBytes = 79_000_000
+            store.ipaDiffReport = IPAInspectorService.diff(baseline: base, current: curr)
+        }
+        if let rec = store.latestBuildRecord {
+            store.buildHistory = [rec]
+        }
+
+        let size = NSSize(width: 1180, height: 760)
+        func renderCheck<V: View>(_ view: V) {
+            let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+            host.frame = NSRect(origin: .zero, size: size)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.fittingSize.width, 0)
+        }
+
+        renderCheck(MainWorkbenchView(store: store))
+        store.selectedTab = .build
+        renderCheck(MainWorkbenchView(store: store))
+        store.selectedTab = .history
+        renderCheck(MainWorkbenchView(store: store))
+        store.selectedTab = .ipaInspector
+        renderCheck(MainWorkbenchView(store: store))
+        store.selectedTab = .distribute
+        renderCheck(MainWorkbenchView(store: store))
+        store.selectedTab = .settings
+        renderCheck(MainWorkbenchView(store: store))
+        renderCheck(VaultPruneSheet(store: store))
+        renderCheck(DeviceInstallSheet(
+            store: store,
+            target: DeviceInstallTarget(ipaPath: "/tmp/demo.ipa", displayName: "Demo.ipa", isAppStoreBuild: false)
+        ))
+    }
+
     private static func repoRootPath() -> String {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // IPABuilderTests

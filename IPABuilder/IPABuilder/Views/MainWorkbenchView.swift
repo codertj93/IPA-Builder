@@ -209,7 +209,7 @@ struct MainWorkbenchView: View {
             VStack(spacing: 24) {
                 Spacer(minLength: 48)
 
-                if let appIcon = NSApp.applicationIconImage {
+                if let appIcon = NSApp?.applicationIconImage {
                     Image(nsImage: appIcon)
                         .resizable()
                         .interpolation(.high)

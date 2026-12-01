@@ -4,6 +4,7 @@ import AppKit
 struct SettingsView: View {
     @Bindable var store: AppStore
     @State private var redactSecretsOnExport = true
+    @State private var showPruneSheet = false
 
     var body: some View {
         ScrollView {
@@ -30,16 +31,27 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         SectionHeaderRow(
                             title: "软件沙盒产物存储库",
-                            subtitle: "所有打包生成的 IPA 均统一归档于此，整洁隔离且可随时导出或访问",
+                            subtitle: "所有打包生成的 IPA 与 dSYM 均统一归档于此，整洁隔离且可随时导出或智能清理",
                             icon: "archivebox.fill"
                         ) {
-                            Button {
-                                store.openManagedVaultFolder()
-                            } label: {
-                                Label("在 Finder 中打开", systemImage: "folder")
+                            HStack(spacing: 8) {
+                                Button {
+                                    showPruneSheet = true
+                                } label: {
+                                    Label("智能清理", systemImage: "sparkles.rectangle.stack")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(store.buildHistory.isEmpty)
+
+                                Button {
+                                    store.openManagedVaultFolder()
+                                } label: {
+                                    Label("在 Finder 中打开", systemImage: "folder")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
                         }
                         Divider()
                         HStack {
@@ -153,6 +165,9 @@ struct SettingsView: View {
             }
             .padding(20)
         }
+        .sheet(isPresented: $showPruneSheet) {
+            VaultPruneSheet(store: store)
+        }
     }
 
     private func themeCard(mode: AppThemeMode) -> some View {
@@ -220,8 +235,8 @@ struct SettingsView: View {
     }
 
     private var appVersionLabel: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.1"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "2"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.2"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "3"
         return "v\(short) (\(build))"
     }
 

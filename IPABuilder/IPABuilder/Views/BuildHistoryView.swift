@@ -6,6 +6,11 @@ struct BuildHistoryView: View {
     let project: IOSProjectRecord?
 
     @State private var searchText = ""
+    @State private var scopeAllProjects = false
+    @State private var statusFilter: String = "all" // all / succeeded / failed
+    @State private var packTypeFilter: PackagingType? = nil
+    @State private var showPruneSheet = false
+    @State private var showClearConfirm = false
     @State private var inspectingLogRecord: BuildRecord?
     @State private var qrPreviewURL: String?
     @State private var installTarget: DeviceInstallTarget?
@@ -15,14 +20,17 @@ struct BuildHistoryView: View {
     @State private var redistChangelog: String = ""
 
     private var records: [BuildRecord] {
-        let base = project != nil ? store.historyForSelectedProject() : store.buildHistory
-        if searchText.isEmpty { return base }
+        let base = (project != nil && !scopeAllProjects) ? store.historyForSelectedProject() : store.buildHistory
         return base.filter { rec in
-            rec.projectName.localizedCaseInsensitiveContains(searchText) ||
-            rec.ipaFileName.localizedCaseInsensitiveContains(searchText) ||
-            rec.version.localizedCaseInsensitiveContains(searchText) ||
-            rec.gitBranch.localizedCaseInsensitiveContains(searchText) ||
-            rec.changelog.localizedCaseInsensitiveContains(searchText)
+            if statusFilter == "succeeded" && rec.status != .succeeded { return false }
+            if statusFilter == "failed" && rec.status != .failed && rec.status != .cancelled { return false }
+            if let packTypeFilter, rec.packagingType != packTypeFilter { return false }
+            if searchText.isEmpty { return true }
+            return rec.projectName.localizedCaseInsensitiveContains(searchText) ||
+                rec.ipaFileName.localizedCaseInsensitiveContains(searchText) ||
+                rec.version.localizedCaseInsensitiveContains(searchText) ||
+                rec.gitBranch.localizedCaseInsensitiveContains(searchText) ||
+                rec.changelog.localizedCaseInsensitiveContains(searchText)
         }
     }
 
@@ -46,22 +54,80 @@ struct BuildHistoryView: View {
                     .frame(width: 210)
 
                 Button {
+                    showPruneSheet = true
+                } label: {
+                    Label("智能清理", systemImage: "sparkles.rectangle.stack")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.buildHistory.isEmpty)
+
+                Button {
                     store.openManagedVaultFolder()
                 } label: {
-                    Label("打开产物目录", systemImage: "folder")
+                    Label("产物目录", systemImage: "folder")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
                 if !records.isEmpty {
                     Button("清空记录", role: .destructive) {
-                        store.clearHistoryForSelectedProject()
+                        showClearConfirm = true
                     }
                     .controlSize(.small)
                 }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
+
+            // 筛选工具条（工程范围 + 构建状态 + 打包类型）
+            HStack(spacing: 10) {
+                if project != nil && store.projects.count > 1 {
+                    Picker("", selection: $scopeAllProjects) {
+                        Text("当前工程").tag(false)
+                        Text("全部工程").tag(true)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 156)
+                }
+
+                Picker("", selection: $statusFilter) {
+                    Text("全部状态").tag("all")
+                    Text("仅成功").tag("succeeded")
+                    Text("异常/取消").tag("failed")
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 204)
+
+                Menu {
+                    Button("全部打包类型") { packTypeFilter = nil }
+                    Divider()
+                    ForEach(PackagingType.allCases) { t in
+                        Button(t.title) { packTypeFilter = t }
+                    }
+                } label: {
+                    Label(packTypeFilter?.title ?? "全部类型", systemImage: "line.3.horizontal.decrease.circle")
+                        .font(AppFont.caption)
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+
+                if statusFilter != "all" || packTypeFilter != nil || !searchText.isEmpty {
+                    Button("重置筛选") {
+                        statusFilter = "all"
+                        packTypeFilter = nil
+                        searchText = ""
+                    }
+                    .buttonStyle(.link)
+                    .font(AppFont.caption)
+                }
+
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 10)
 
             Divider()
 
@@ -150,6 +216,26 @@ struct BuildHistoryView: View {
         }
         .sheet(item: $redistributingRecord) { rec in
             redistributeSheet(record: rec)
+        }
+        .sheet(isPresented: $showPruneSheet) {
+            VaultPruneSheet(store: store)
+        }
+        .confirmationDialog(
+            scopeAllProjects || project == nil ? "确认清空全部工程的构建历史记录？" : "确认清空当前工程的构建历史记录？",
+            isPresented: $showClearConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("确认清空记录（保留沙盒 IPA 文件）", role: .destructive) {
+                if scopeAllProjects || project == nil {
+                    store.clearAllHistory()
+                } else {
+                    store.clearHistoryForSelectedProject()
+                }
+                store.showToast("已清空历史记录列表")
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("该操作仅清空历史记录列表，不会删除已归档的 IPA 与 dSYM 文件；如需释放磁盘空间请使用「智能清理」。")
         }
     }
 
@@ -242,80 +328,82 @@ struct BuildHistoryView: View {
 
                 Divider()
 
-                HStack(spacing: 8) {
-                    if let ipa = record.ipaPath, fileExists {
-                        Button {
-                            store.exportIPA(at: ipa)
-                        } label: {
-                            Label("导出 IPA", systemImage: "square.and.arrow.up")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-
-                        Button {
-                            installTarget = DeviceInstallTarget(
-                                ipaPath: ipa,
-                                displayName: record.ipaFileName,
-                                isAppStoreBuild: record.packagingType == .testFlight
-                            )
-                        } label: {
-                            Label("安装到真机", systemImage: "iphone.and.arrow.forward")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Button {
-                            prepareRedistribution(for: record)
-                        } label: {
-                            Label("补传分发", systemImage: "icloud.and.arrow.up")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        if let dsym = record.dsymZipPath, FileManager.default.fileExists(atPath: dsym) {
+                HStack(alignment: .center, spacing: 8) {
+                    FlowLayout(spacing: 7) {
+                        if let ipa = record.ipaPath, fileExists {
                             Button {
-                                store.exportDSYM(at: dsym)
+                                store.exportIPA(at: ipa)
                             } label: {
-                                Label("导出 dSYM", systemImage: "doc.zipper")
+                                Label("导出 IPA", systemImage: "square.and.arrow.up")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+
+                            Button {
+                                installTarget = DeviceInstallTarget(
+                                    ipaPath: ipa,
+                                    displayName: record.ipaFileName,
+                                    isAppStoreBuild: record.packagingType == .testFlight
+                                )
+                            } label: {
+                                Label("安装真机", systemImage: "iphone.and.arrow.forward")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button {
+                                prepareRedistribution(for: record)
+                            } label: {
+                                Label("补传分发", systemImage: "icloud.and.arrow.up")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            if let dsym = record.dsymZipPath, FileManager.default.fileExists(atPath: dsym) {
+                                Button {
+                                    store.exportDSYM(at: dsym)
+                                } label: {
+                                    Label("导出 dSYM", systemImage: "doc.zipper")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+
+                            Button {
+                                store.inspectIPA(at: ipa)
+                            } label: {
+                                Label("体检", systemImage: "magnifyingglass.circle")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: ipa)])
+                            } label: {
+                                Label("Finder", systemImage: "folder")
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
 
                         Button {
-                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: ipa)])
+                            Task { await store.resendBotNotifications(for: record) }
                         } label: {
-                            Label("Finder", systemImage: "folder")
+                            Label("群通知", systemImage: "paperplane")
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
                         Button {
-                            store.inspectIPA(at: ipa)
+                            inspectingLogRecord = record
                         } label: {
-                            Label("体检", systemImage: "magnifyingglass.circle")
+                            Label("日志", systemImage: "doc.plaintext")
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
 
-                    Button {
-                        Task { await store.resendBotNotifications(for: record) }
-                    } label: {
-                        Label("群通知", systemImage: "paperplane")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button {
-                        inspectingLogRecord = record
-                    } label: {
-                        Label("日志", systemImage: "doc.plaintext")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Spacer()
+                    Spacer(minLength: 6)
 
                     Menu {
                         Button("仅移除历史记录") {
