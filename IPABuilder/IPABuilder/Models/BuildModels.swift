@@ -90,7 +90,7 @@ nonisolated enum BuildStage: Int, CaseIterable, Identifiable, Codable, Sendable 
         case .archive: return "编译归档"
         case .exportIPA: return "封装 IPA"
         case .distribute: return "云端分发"
-        case .notify: return "群通知"
+        case .notify: return "消息通知"
         }
     }
 
@@ -180,6 +180,7 @@ nonisolated struct BuildRequest: Sendable {
     var changelog: String
     var distributions: [DistributionProfile]
     var bots: [BotConfig]
+    var emails: [EmailNotificationConfig] = []
 }
 
 nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
@@ -204,6 +205,7 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
     var errorSummary: String?
     var distributionOutcomes: [DistributionOutcome] = []
     var botOutcomes: [BotNotificationOutcome] = []
+    var emailOutcomes: [EmailNotificationOutcome] = []
     var logSnippet: String = ""
 
     enum CodingKeys: String, CodingKey {
@@ -211,7 +213,7 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         case packagingType, version, buildNumber, gitBranch, changelog
         case startedAt, finishedAt, status, ipaPath, ipaSizeBytes
         case dsymZipPath, dsymSizeBytes, errorSummary
-        case distributionOutcomes, botOutcomes, logSnippet
+        case distributionOutcomes, botOutcomes, emailOutcomes, logSnippet
     }
 
     init(
@@ -236,6 +238,7 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         errorSummary: String? = nil,
         distributionOutcomes: [DistributionOutcome] = [],
         botOutcomes: [BotNotificationOutcome] = [],
+        emailOutcomes: [EmailNotificationOutcome] = [],
         logSnippet: String = ""
     ) {
         self.id = id
@@ -259,6 +262,7 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         self.errorSummary = errorSummary
         self.distributionOutcomes = distributionOutcomes
         self.botOutcomes = botOutcomes
+        self.emailOutcomes = emailOutcomes
         self.logSnippet = logSnippet
     }
 
@@ -285,6 +289,7 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         errorSummary = try c.decodeIfPresent(String.self, forKey: .errorSummary)
         distributionOutcomes = try c.decodeIfPresent([DistributionOutcome].self, forKey: .distributionOutcomes) ?? []
         botOutcomes = try c.decodeIfPresent([BotNotificationOutcome].self, forKey: .botOutcomes) ?? []
+        emailOutcomes = try c.decodeIfPresent([EmailNotificationOutcome].self, forKey: .emailOutcomes) ?? []
         logSnippet = try c.decodeIfPresent(String.self, forKey: .logSnippet) ?? ""
     }
 

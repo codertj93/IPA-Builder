@@ -16,6 +16,12 @@ struct DeviceInstallSheet: View {
     @State private var installingDeviceID: String?
     @State private var lastResultMessage: String?
     @State private var lastResultSucceeded: Bool = false
+    @State private var installPolicy: IPAInstallPolicy? = nil
+    @State private var isReadingPolicy: Bool = false
+
+    private var effectiveIsAppStore: Bool {
+        (installPolicy?.isAppStoreBuild ?? false) || target.isAppStoreBuild
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
@@ -45,7 +51,7 @@ struct DeviceInstallSheet: View {
                 .disabled(store.isScanningDevices)
             }
 
-            if target.isAppStoreBuild {
+            if effectiveIsAppStore {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
@@ -55,14 +61,42 @@ struct DeviceInstallSheet: View {
                 }
                 .padding(10)
                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+            } else if let policy = installPolicy, policy.isProfileExpired {
+                HStack(spacing: 8) {
+                    Image(systemName: "xmark.octagon.fill")
+                        .foregroundStyle(.red)
+                    Text("该 IPA 内嵌描述文件已过期，安装到真机也无法正常启动，请更新描述文件后重新打包。")
+                        .font(AppFont.secondary)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(10)
+                .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+            } else if let policy = installPolicy {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.green)
+                    let scopeLabel = policy.isEnterpriseAllDevices
+                        ? "企业全设备签名"
+                        : "描述文件白名单含 \(policy.provisionedUDIDs.count) 台设备"
+                    let osLabel = policy.minimumOSVersion.isEmpty ? "" : " · 需 iOS \(policy.minimumOSVersion)+"
+                    Text("已校验安装包准入条件：\(scopeLabel)\(osLabel)（仅列出物理真机，自动排除模拟器）")
+                        .font(AppFont.captionRegular)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.green.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
             }
 
             Divider()
 
-            if store.isScanningDevices && store.connectedDevices.isEmpty {
+            if (store.isScanningDevices || isReadingPolicy) && store.connectedDevices.isEmpty {
                 VStack(spacing: 10) {
                     ProgressView()
-                    Text("正在通过 xcrun devicectl 扫描已连接的 iPhone / iPad...")
+                    Text("正在扫描已连接的物理 iPhone / iPad 并校验安装准入条件...")
                         .font(AppFont.secondary)
                         .foregroundStyle(.secondary)
                 }
@@ -72,9 +106,9 @@ struct DeviceInstallSheet: View {
                     Image(systemName: "iphone.slash")
                         .font(.system(size: 32))
                         .foregroundStyle(.tertiary)
-                    Text("未检测到已配对的 iOS 真机")
+                    Text("未检测到已配对的物理 iOS 真机")
                         .font(AppFont.bodySemibold)
-                    Text("请通过 USB 连接 iPhone / iPad，解锁屏幕并在手机上点击「信任此电脑」，然后点击右上角「刷新设备」。")
+                    Text("真机打包的 IPA 无法在 Xcode 模拟器上运行，列表已自动过滤模拟器。请通过 USB 连接物理 iPhone / iPad，解锁并信任此电脑后点击「刷新设备」。")
                         .font(AppFont.secondary)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -85,63 +119,95 @@ struct DeviceInstallSheet: View {
                 ScrollView {
                     VStack(spacing: 8) {
                         ForEach(store.connectedDevices) { device in
-                            HStack(spacing: 12) {
-                                Image(systemName: device.model.lowercased().contains("ipad") ? "ipad" : "iphone")
-                                    .font(.system(size: 22))
-                                    .foregroundStyle(device.isAvailableNow ? Color.accentColor : Color.secondary)
-                                    .frame(width: 30)
+                            let eligibility = DeviceInstallService.evaluateEligibility(
+                                device: device,
+                                policy: installPolicy,
+                                fallbackIsAppStore: target.isAppStoreBuild
+                            )
+                            let pillTint: Color = eligibility.canInstall ? .green : (device.isAvailableNow ? .orange : .secondary)
 
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text(device.name)
-                                            .font(AppFont.bodySemibold)
-                                        StatusPill(
-                                            text: device.isAvailableNow ? "已连接" : "离线/待唤醒",
-                                            tint: device.isAvailableNow ? .green : .secondary
-                                        )
-                                    }
-                                    if !device.displaySubtitle.isEmpty {
-                                        Text(device.displaySubtitle)
-                                            .font(AppFont.captionRegular)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Text("UDID: \(device.udid)")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(.tertiary)
-                                        .lineLimit(1)
-                                }
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 12) {
+                                    Image(systemName: device.model.lowercased().contains("ipad") ? "ipad" : "iphone")
+                                        .font(.system(size: 22))
+                                        .foregroundStyle(eligibility.canInstall ? Color.accentColor : Color.secondary)
+                                        .frame(width: 30)
 
-                                Spacer()
-
-                                Button {
-                                    installingDeviceID = device.id
-                                    lastResultMessage = nil
-                                    Task {
-                                        let res = await store.installIPA(target.ipaPath, to: device)
-                                        lastResultSucceeded = res.0
-                                        lastResultMessage = res.1
-                                        installingDeviceID = nil
-                                    }
-                                } label: {
-                                    if installingDeviceID == device.id {
-                                        HStack(spacing: 5) {
-                                            ProgressView().controlSize(.mini)
-                                            Text("安装中...")
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text(device.name)
+                                                .font(AppFont.bodySemibold)
+                                            if isReadingPolicy {
+                                                StatusPill(text: "校验准入中...", tint: .secondary)
+                                            } else {
+                                                StatusPill(text: eligibility.badgeText, tint: pillTint)
+                                            }
                                         }
+                                        if !device.displaySubtitle.isEmpty {
+                                            Text(device.displaySubtitle)
+                                                .font(AppFont.captionRegular)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text("UDID: \(device.udid)")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.tertiary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+
+                                    Spacer()
+
+                                    if eligibility.allowCopyUDID {
+                                        Button {
+                                            ClipboardHelper.copy(device.udid)
+                                            store.showToast("已复制设备 UDID，可前往开发者后台添加到描述文件")
+                                        } label: {
+                                            Label("复制 UDID", systemImage: "doc.on.doc")
+                                                .font(AppFont.caption)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
                                     } else {
-                                        Text("立即安装")
+                                        Button {
+                                            installingDeviceID = device.id
+                                            lastResultMessage = nil
+                                            Task {
+                                                let res = await store.installIPA(target.ipaPath, to: device)
+                                                lastResultSucceeded = res.0
+                                                lastResultMessage = res.1
+                                                installingDeviceID = nil
+                                            }
+                                        } label: {
+                                            if installingDeviceID == device.id {
+                                                HStack(spacing: 5) {
+                                                    ProgressView().controlSize(.mini)
+                                                    Text("安装中...")
+                                                }
+                                            } else {
+                                                Text(eligibility.canInstall ? "立即安装" : "不可安装")
+                                            }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        .disabled(!eligibility.canInstall || isReadingPolicy || store.isInstallingToDevice)
                                     }
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .disabled(store.isInstallingToDevice || target.isAppStoreBuild)
+
+                                if let reason = eligibility.blockingReason {
+                                    Text(reason)
+                                        .font(AppFont.captionRegular)
+                                        .foregroundStyle(device.isAvailableNow ? .orange : .secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .padding(.leading, 42)
+                                }
                             }
                             .padding(11)
                             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                            .opacity(eligibility.canInstall ? 1.0 : 0.78)
                         }
                     }
                 }
-                .frame(maxHeight: 240)
+                .frame(maxHeight: 260)
             }
 
             if let msg = lastResultMessage {
@@ -167,9 +233,14 @@ struct DeviceInstallSheet: View {
             }
         }
         .padding(22)
-        .frame(width: 520)
+        .frame(width: 550)
         .task {
-            await store.refreshConnectedDevices()
+            isReadingPolicy = true
+            async let devicesTask: Void = store.refreshConnectedDevices()
+            async let policyTask = DeviceInstallService.readInstallPolicy(forIPAAt: target.ipaPath)
+            _ = await devicesTask
+            installPolicy = await policyTask
+            isReadingPolicy = false
         }
     }
 }

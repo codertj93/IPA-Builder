@@ -221,3 +221,58 @@ enum FormatHelper {
         return ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
     }
 }
+
+/// 支持明文 / 密文一键切换（眼睛图标）的密钥输入框：
+/// - API Key / Token / 加签密钥默认明文显示，便于核对与粘贴，同时支持一键切换密文防录屏泄露；
+/// - 密码类字段支持设置 defaultRevealed = false，默认掩码并随时可点击眼睛查看明文。
+struct RevealableSecretField: View {
+    let placeholder: String
+    @Binding var text: String
+    var useMonospace: Bool
+    @State private var isRevealed: Bool
+
+    init(
+        _ placeholder: String,
+        text: Binding<String>,
+        defaultRevealed: Bool = true,
+        useMonospace: Bool = true
+    ) {
+        self.placeholder = placeholder
+        self._text = text
+        self.useMonospace = useMonospace
+        self._isRevealed = State(initialValue: defaultRevealed)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Group {
+                if isRevealed {
+                    TextField(placeholder, text: $text)
+                } else {
+                    SecureField(placeholder, text: $text)
+                }
+            }
+            .textFieldStyle(.plain)
+            .font(useMonospace ? AppFont.mono : AppFont.body)
+
+            Button {
+                isRevealed.toggle()
+            } label: {
+                Image(systemName: isRevealed ? "eye.slash" : "eye")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isRevealed ? "隐藏内容（共享屏幕或录屏时防泄露）" : "显示明文")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.9)
+        )
+    }
+}

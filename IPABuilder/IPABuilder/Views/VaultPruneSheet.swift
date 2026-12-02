@@ -5,24 +5,30 @@ struct VaultPruneSheet: View {
     @Bindable var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var selectedPolicy: VaultPrunePolicy = .keepLatestPerProject(5)
+    @State private var selectedPolicy: VaultPrunePolicy = .keepLatestPerProject(1)
     @State private var alsoDeleteFiles: Bool = true
 
     private let policies: [VaultPrunePolicy] = [
+        .keepLatestPerProject(1),
+        .keepLatestPerProject(3),
         .keepLatestPerProject(5),
-        .keepLatestPerProject(10),
-        .failedAndCancelledOnly
+        .failedAndCancelledOnly,
+        .orphanedSandboxFilesOnly
     ]
 
     var body: some View {
         let preview = store.previewVaultPrune(policy: selectedPolicy)
-        let reclaimStr = ByteCountFormatter.string(fromByteCount: preview.reclaimableBytes, countStyle: .file)
+        let reclaimStr = FormatHelper.bytes(preview.reclaimableBytes)
+        let targetCount = selectedPolicy == .orphanedSandboxFilesOnly
+            ? preview.orphanFilesToRemove.count
+            : preview.recordsToRemove.count
+        let canPrune = targetCount > 0
 
         VStack(alignment: .leading, spacing: 15) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("智能清理沙盒产物库")
                     .font(AppFont.pageTitle)
-                Text("按策略自动清理过期 IPA 与 dSYM 符号表，释放本机磁盘空间。")
+                Text("按策略自动清理过期 IPA、dSYM 符号表及未关联记录的孤立文件，释放本机磁盘空间。")
                     .font(AppFont.secondary)
                     .foregroundStyle(.secondary)
             }
@@ -35,6 +41,10 @@ struct VaultPruneSheet: View {
 
                 ForEach(policies, id: \.self) { policy in
                     let isSelected = selectedPolicy == policy
+                    let pPreview = store.previewVaultPrune(policy: policy)
+                    let pCount = policy == .orphanedSandboxFilesOnly
+                        ? pPreview.orphanFilesToRemove.count
+                        : pPreview.recordsToRemove.count
                     Button {
                         selectedPolicy = policy
                     } label: {
@@ -44,6 +54,17 @@ struct VaultPruneSheet: View {
                             Text(policy.title)
                                 .font(AppFont.bodyMedium)
                             Spacer()
+                            if pCount > 0 {
+                                let sizeNote = pPreview.reclaimableBytes > 0 ? " · \(FormatHelper.bytes(pPreview.reclaimableBytes))" : ""
+                                let unit = policy == .orphanedSandboxFilesOnly ? "个文件" : "条"
+                                Text("可清理 \(pCount) \(unit)\(sizeNote)")
+                                    .font(AppFont.caption)
+                                    .foregroundStyle(.orange)
+                            } else {
+                                Text("0 项")
+                                    .font(AppFont.captionRegular)
+                                    .foregroundStyle(.tertiary)
+                            }
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)
@@ -60,19 +81,24 @@ struct VaultPruneSheet: View {
                 }
             }
 
-            Toggle("同时删除沙盒目录中的 .ipa 与 .dSYM.zip 文件", isOn: $alsoDeleteFiles)
-                .toggleStyle(.checkbox)
-                .font(AppFont.body)
+            if selectedPolicy != .orphanedSandboxFilesOnly {
+                Toggle("同时删除沙盒目录中的 .ipa 与 .dSYM.zip 文件", isOn: $alsoDeleteFiles)
+                    .toggleStyle(.checkbox)
+                    .font(AppFont.body)
+            }
 
             HStack(spacing: 10) {
-                Image(systemName: preview.recordsToRemove.isEmpty ? "checkmark.circle.fill" : "internaldrive.fill")
-                    .foregroundStyle(preview.recordsToRemove.isEmpty ? .green : .orange)
-                if preview.recordsToRemove.isEmpty {
-                    Text("当前策略下暂无需要清理的旧产物，存储库很整洁。")
+                Image(systemName: canPrune ? "internaldrive.fill" : "checkmark.circle.fill")
+                    .foregroundStyle(canPrune ? .orange : .green)
+                if !canPrune {
+                    Text("当前策略下暂无符合条件的旧产物，可切换上方其他清理策略。")
                         .font(AppFont.secondary)
                         .foregroundStyle(.secondary)
+                } else if selectedPolicy == .orphanedSandboxFilesOnly {
+                    Text("将彻底删除 \(targetCount) 个未关联历史记录的孤立沙盒文件，释放约 \(reclaimStr) 磁盘空间。")
+                        .font(AppFont.bodyMedium)
                 } else {
-                    Text("预计移除 \(preview.recordsToRemove.count) 条历史记录" + (alsoDeleteFiles && preview.reclaimableBytes > 0 ? "，释放约 \(reclaimStr) 磁盘空间。" : "。"))
+                    Text("预计移除 \(targetCount) 条历史记录" + (alsoDeleteFiles && preview.reclaimableBytes > 0 ? "，释放约 \(reclaimStr) 磁盘空间。" : "（保留沙盒文件）。"))
                         .font(AppFont.bodyMedium)
                 }
                 Spacer()
@@ -86,18 +112,37 @@ struct VaultPruneSheet: View {
                 Spacer()
                 Button("取消") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button(role: .destructive) {
-                    store.pruneVault(policy: selectedPolicy, deleteFiles: alsoDeleteFiles)
-                    dismiss()
-                } label: {
-                    Label("确认清理", systemImage: "trash")
+                if canPrune {
+                    Button(role: .destructive) {
+                        store.pruneVault(policy: selectedPolicy, deleteFiles: selectedPolicy == .orphanedSandboxFilesOnly ? true : alsoDeleteFiles)
+                        dismiss()
+                    } label: {
+                        let suffix = ((selectedPolicy == .orphanedSandboxFilesOnly || alsoDeleteFiles) && preview.reclaimableBytes > 0)
+                            ? "（释放 \(reclaimStr)）"
+                            : ""
+                        Label("确认清理\(suffix)", systemImage: "trash")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                } else {
+                    Button {} label: {
+                        Label("暂无可清理项", systemImage: "checkmark.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(true)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .disabled(preview.recordsToRemove.isEmpty)
             }
         }
         .padding(22)
-        .frame(width: 460)
+        .frame(width: 500)
+        .onAppear {
+            // 智能默认选中首个「确实有可清理内容」的策略，避免一打开就落在 0 项死胡同
+            if let actionable = policies.first(where: { policy in
+                let p = store.previewVaultPrune(policy: policy)
+                return policy == .orphanedSandboxFilesOnly ? !p.orphanFilesToRemove.isEmpty : !p.recordsToRemove.isEmpty
+            }) {
+                selectedPolicy = actionable
+            }
+        }
     }
 }

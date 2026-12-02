@@ -87,7 +87,7 @@ struct SidebarView: View {
                         .buttonStyle(.plain)
                     } else {
                         VStack(spacing: 4) {
-                            ForEach(store.projects) { project in
+                            ForEach(store.sortedProjects) { project in
                                 projectSwitchRow(project: project)
                             }
                         }
@@ -131,6 +131,30 @@ struct SidebarView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 Divider()
+                if let release = store.latestAvailableRelease {
+                    Button {
+                        store.showUpdateSheet = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(Color.accentColor)
+                                .frame(width: 6.5, height: 6.5)
+                            Text("发现新版 v\(release.version)")
+                                .font(AppFont.caption)
+                                .foregroundStyle(Color.accentColor)
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 11)
+                    .padding(.top, 9)
+                }
                 HStack(spacing: 4) {
                     ForEach(AppThemeMode.allCases) { mode in
                         Button {
@@ -256,7 +280,12 @@ struct SidebarView: View {
                 )
 
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        if project.isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Color.accentColor)
+                        }
                         Text(project.displayTitle)
                             .font(isSelected ? AppFont.navItemActive : AppFont.navItem)
                             .lineLimit(1)
@@ -300,6 +329,15 @@ struct SidebarView: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
+            Button(project.isPinned ? "取消置顶" : "置顶此工程") {
+                store.togglePinProject(id: project.id)
+            }
+            Button("前往并开始打包") {
+                store.navigate(to: .build, projectID: project.id)
+                store.requestStartBuild(for: project.id)
+            }
+            .disabled(store.isBuilding)
+            Divider()
             Button("重新扫描工程") {
                 Task { await store.rescanProject(id: project.id) }
             }

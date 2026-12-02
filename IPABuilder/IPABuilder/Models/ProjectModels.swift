@@ -733,6 +733,60 @@ nonisolated struct BuildPreset: Identifiable, Codable, Sendable, Hashable {
     var namingRule: IPANamingRule
     var selectedDistributionID: UUID?
     var selectedBotIDs: [UUID]
+    var selectedEmailIDs: [UUID] = []
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, packagingType, scheme, configuration, signingMode
+        case fastPackForDev, cleanBeforeBuild, autoIncrementBuild, namingRule
+        case selectedDistributionID, selectedBotIDs, selectedEmailIDs
+    }
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        packagingType: PackagingType,
+        scheme: String,
+        configuration: String,
+        signingMode: SigningMode,
+        fastPackForDev: Bool,
+        cleanBeforeBuild: Bool,
+        autoIncrementBuild: Bool,
+        namingRule: IPANamingRule,
+        selectedDistributionID: UUID?,
+        selectedBotIDs: [UUID],
+        selectedEmailIDs: [UUID] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.packagingType = packagingType
+        self.scheme = scheme
+        self.configuration = configuration
+        self.signingMode = signingMode
+        self.fastPackForDev = fastPackForDev
+        self.cleanBeforeBuild = cleanBeforeBuild
+        self.autoIncrementBuild = autoIncrementBuild
+        self.namingRule = namingRule
+        self.selectedDistributionID = selectedDistributionID
+        self.selectedBotIDs = selectedBotIDs
+        self.selectedEmailIDs = selectedEmailIDs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        packagingType = try c.decode(PackagingType.self, forKey: .packagingType)
+        scheme = try c.decode(String.self, forKey: .scheme)
+        configuration = try c.decode(String.self, forKey: .configuration)
+        signingMode = try c.decode(SigningMode.self, forKey: .signingMode)
+        fastPackForDev = try c.decode(Bool.self, forKey: .fastPackForDev)
+        cleanBeforeBuild = try c.decode(Bool.self, forKey: .cleanBeforeBuild)
+        autoIncrementBuild = try c.decode(Bool.self, forKey: .autoIncrementBuild)
+        namingRule = try c.decode(IPANamingRule.self, forKey: .namingRule)
+        selectedDistributionID = try c.decodeIfPresent(UUID.self, forKey: .selectedDistributionID)
+        selectedBotIDs = try c.decodeIfPresent([UUID].self, forKey: .selectedBotIDs) ?? []
+        selectedEmailIDs = try c.decodeIfPresent([UUID].self, forKey: .selectedEmailIDs) ?? []
+    }
 }
 
 /// 持久化保存的已添加 iOS 工程记录（含向后兼容解码，升级版本不丢历史配置）
@@ -769,8 +823,14 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
     var selectedDistributionID: UUID? = nil
     // 群机器人支持多选（可同时通知研发群与测试群）
     var selectedBotIDs: [UUID] = []
+    // 邮件通知支持多选（可同时发给内部测试邮箱组与外部验收邮箱组）
+    var selectedEmailIDs: [UUID] = []
     // 快捷打包方案列表
     var presets: [BuildPreset] = []
+    /// 侧边栏置顶常用工程
+    var isPinned: Bool = false
+    /// 上次成功打包时的 Git Commit 短哈希（用于智能生成增量更新说明）
+    var lastBuiltCommitHash: String = ""
 
     var displayTitle: String {
         lastScan?.effectiveDisplayName ?? URL(fileURLWithPath: rootPath).lastPathComponent
@@ -783,7 +843,8 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         case preferredContainerPath, extensionManualProfileUUIDs
         case fastPackForDev, cleanBeforeBuild, autoIncrementBuild, namingRule
         case extraXcodebuildArgs, preBuildScript, postBuildScript, allowProvisioningUpdates, exportIncludeSymbols
-        case selectedDistributionID, selectedDistributionIDs, selectedBotIDs, presets
+        case selectedDistributionID, selectedDistributionIDs, selectedBotIDs, selectedEmailIDs, presets
+        case isPinned, lastBuiltCommitHash
     }
 
     init(id: UUID = UUID(), rootPath: String, addedAt: Date = Date(), lastScan: ProjectScanResult? = nil) {
@@ -825,7 +886,10 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
             selectedDistributionID = nil
         }
         selectedBotIDs = try c.decodeIfPresent([UUID].self, forKey: .selectedBotIDs) ?? []
+        selectedEmailIDs = try c.decodeIfPresent([UUID].self, forKey: .selectedEmailIDs) ?? []
         presets = try c.decodeIfPresent([BuildPreset].self, forKey: .presets) ?? []
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        lastBuiltCommitHash = try c.decodeIfPresent(String.self, forKey: .lastBuiltCommitHash) ?? ""
     }
 
     func encode(to encoder: Encoder) throws {
@@ -854,7 +918,10 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         try c.encode(exportIncludeSymbols, forKey: .exportIncludeSymbols)
         try c.encodeIfPresent(selectedDistributionID, forKey: .selectedDistributionID)
         try c.encode(selectedBotIDs, forKey: .selectedBotIDs)
+        try c.encode(selectedEmailIDs, forKey: .selectedEmailIDs)
         try c.encode(presets, forKey: .presets)
+        try c.encode(isPinned, forKey: .isPinned)
+        try c.encode(lastBuiltCommitHash, forKey: .lastBuiltCommitHash)
     }
 }
 

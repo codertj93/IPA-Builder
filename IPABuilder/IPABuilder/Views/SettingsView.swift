@@ -42,7 +42,7 @@ struct SettingsView: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
-                                .disabled(store.buildHistory.isEmpty)
+                                .disabled(store.buildHistory.isEmpty && store.toolchainInfo.managedVaultSizeBytes == 0)
 
                                 Button {
                                     store.openManagedVaultFolder()
@@ -74,10 +74,10 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         SectionHeaderRow(
                             title: "安全凭证与团队协作配置",
-                            subtitle: "敏感 API Key 与机器人加签密钥由 macOS 钥匙串托管，支持团队一键共享模板",
+                            subtitle: "敏感 API Key、机器人加签密钥与 SMTP 授权码采用本机 AES-256-GCM 独立加密托管（免钥匙串反复弹窗）",
                             icon: "key.fill"
                         ) {
-                            StatusPill(text: "Keychain 加密托管", icon: "lock.shield.fill", tint: .green)
+                            StatusPill(text: "AES-256 加密托管", icon: "lock.shield.fill", tint: .green)
                         }
                         Divider()
                         HStack(spacing: 12) {
@@ -92,6 +92,7 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .disabled(store.distributionProfiles.isEmpty && store.botConfigs.isEmpty && store.emailConfigs.isEmpty)
 
                             Button {
                                 store.importTeamConfig()
@@ -123,6 +124,7 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .disabled(store.isRefreshingToolchain)
                         }
                         Divider()
                         let needsPods = store.projects.contains { $0.lastScan?.dependencyStatus.usesCocoaPods == true }
@@ -176,17 +178,39 @@ struct SettingsView: View {
                                 Text("IPA Builder · 开源 macOS iOS 打包与分发工作台")
                                     .font(AppFont.sectionTitle)
                                 StatusPill(text: appVersionLabel, tint: .accentColor)
+                                if let latest = store.latestAvailableRelease {
+                                    Button {
+                                        store.showUpdateSheet = true
+                                    } label: {
+                                        StatusPill(text: "发现新版 v\(latest.version)", icon: "arrow.down.circle.fill", tint: .green)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
                             Text("纯原生 SwiftUI 构建，支持原生/Flutter/React Native 工程动态体检、自动与手动证书签名、dSYM 自动归档、真机一键安装与主流办公群机器人推送。")
                                 .font(AppFont.secondary)
                                 .foregroundStyle(.secondary)
                         }
-                        Spacer()
+                        Spacer(minLength: 8)
+                        Button {
+                            Task { await store.checkForUpdates(userInitiated: true) }
+                        } label: {
+                            if store.isCheckingUpdate {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Label("检查更新", systemImage: "arrow.down.circle")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(store.isCheckingUpdate)
+                        .fixedSize()
                     }
                 }
             }
             .padding(20)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(isPresented: $showPruneSheet) {
             VaultPruneSheet(store: store)
         }
@@ -257,8 +281,8 @@ struct SettingsView: View {
     }
 
     private var appVersionLabel: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.4"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "5"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.5"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "6"
         return "v\(short) (\(build))"
     }
 

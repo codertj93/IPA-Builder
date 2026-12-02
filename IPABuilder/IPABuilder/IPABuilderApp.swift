@@ -29,6 +29,7 @@ struct IPABuilderApp: App {
                         Task { await store.rescanProject(id: id) }
                     }
                     .keyboardShortcut("r", modifiers: [.command])
+                    .disabled(store.scanningProjectIDs.contains(id))
 
                     Button("开始一键打包") {
                         store.navigate(to: .build, projectID: id)
@@ -40,6 +41,11 @@ struct IPABuilderApp: App {
             }
 
             CommandMenu("导航") {
+                Button("快捷命令面板...") { store.showCommandPalette = true }
+                    .keyboardShortcut("k", modifiers: [.command])
+
+                Divider()
+
                 Button("返回上一页") { store.goBack() }
                     .keyboardShortcut("[", modifiers: [.command])
                     .disabled(!store.canGoBack)
@@ -59,10 +65,14 @@ struct IPABuilderApp: App {
                 Divider()
                 Button("IPA 体检仪") { store.navigate(to: .ipaInspector) }
                     .keyboardShortcut("4", modifiers: [.command])
-                Button("分发与机器人") { store.navigate(to: .distribute) }
+                Button("分发与通知") { store.navigate(to: .distribute) }
                     .keyboardShortcut("5", modifiers: [.command])
                 Button("环境与设置") { store.navigate(to: .settings) }
                     .keyboardShortcut("6", modifiers: [.command])
+                Divider()
+                Button("检查软件更新...") {
+                    Task { await store.checkForUpdates(userInitiated: true) }
+                }
             }
 
             CommandMenu("外观主题") {

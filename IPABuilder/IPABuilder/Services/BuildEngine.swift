@@ -34,7 +34,8 @@ nonisolated enum BuildEngine {
             dsymSize: Int64? = nil,
             errorSummary: String? = nil,
             distOutcomes: [DistributionOutcome] = [],
-            botOutcomes: [BotNotificationOutcome] = []
+            botOutcomes: [BotNotificationOutcome] = [],
+            emailOutcomes: [EmailNotificationOutcome] = []
         ) -> BuildRecord {
             BuildRecord(
                 projectID: request.projectID,
@@ -57,6 +58,7 @@ nonisolated enum BuildEngine {
                 errorSummary: errorSummary,
                 distributionOutcomes: distOutcomes,
                 botOutcomes: botOutcomes,
+                emailOutcomes: emailOutcomes,
                 logSnippet: logSnippetCollector.snapshot()
             )
         }
@@ -540,13 +542,15 @@ nonisolated enum BuildEngine {
         }
         callbacks.onProgress(0.92)
 
-        // MARK: - Stage 5: 办公群机器人通知
-        callbacks.onStageChange(.notify, "正在向群机器人推送构建消息...")
+        // MARK: - Stage 5: 办公群机器人 & 邮件通知
+        callbacks.onStageChange(.notify, "正在推送群机器人与邮件通知...")
         var botOutcomes: [BotNotificationOutcome] = []
+        var emailOutcomes: [EmailNotificationOutcome] = []
         let enabledBots = request.bots.filter { $0.isEnabled && $0.isConfigured }
+        let enabledEmails = request.emails.filter { $0.isEnabled && $0.isConfigured }
 
-        if enabledBots.isEmpty {
-            emit(.info, "🔕 未勾选群机器人，跳过消息推送")
+        if enabledBots.isEmpty && enabledEmails.isEmpty {
+            emit(.info, "🔕 未勾选群机器人或邮件通知，跳过消息推送")
         } else {
             let durationSec = Int(max(0, Date().timeIntervalSince(startedAt)))
             let mins = durationSec / 60
@@ -580,6 +584,17 @@ nonisolated enum BuildEngine {
                     emit(.warning, "⚠️ \(outcome.message) (\(bot.name))")
                 }
             }
+
+            for email in enabledEmails {
+                emit(.info, "✉️ 正在通过「\(email.name)」向 \(email.parsedRecipients.count) 位收件人发送发版邮件...")
+                let outcome = await EmailNotifierService.send(config: email, context: context)
+                emailOutcomes.append(outcome)
+                if outcome.succeeded {
+                    emit(.success, "✅ \(outcome.message) (\(email.name))")
+                } else {
+                    emit(.warning, "⚠️ 邮件「\(email.name)」发送失败：\(outcome.message)")
+                }
+            }
         }
 
         callbacks.onProgress(1.0)
@@ -594,7 +609,8 @@ nonisolated enum BuildEngine {
             dsymSize: archivedDSYMSize,
             errorSummary: anyDistFailed ? "IPA 已生成，但部分分发上传失败" : nil,
             distOutcomes: distOutcomes,
-            botOutcomes: botOutcomes
+            botOutcomes: botOutcomes,
+            emailOutcomes: emailOutcomes
         )
     }
 

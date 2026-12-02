@@ -153,6 +153,68 @@ final class IPABuilderTests: XCTestCase {
         XCTAssertTrue(rendered.contains("(108)"))
         XCTAssertTrue(rendered.contains("release/2.4.0"))
         XCTAssertTrue(rendered.contains("https://www.pgyer.com/demo"))
+
+        // 钉钉 Markdown 单换行会被客户端折叠为空格，必须自动补齐「两空格 + 换行」硬换行符
+        let dingFormatted = BotNotifierService.formatDingTalkMarkdown("**应用版本**：v1.0.14\n**打包类型**：Dev\n\n**更新说明**：\n1. 修复问题\n2. 优化体验")
+        XCTAssertEqual(dingFormatted, "**应用版本**：v1.0.14  \n**打包类型**：Dev  \n\n**更新说明**：  \n1. 修复问题  \n2. 优化体验")
+
+        // 1. 飞书：Interactive 卡片 + <at id=all></at> + HMAC-SHA256 签名
+        let feishuBot = BotConfig(name: "飞书群", platform: .feishu, webhookURL: "https://open.feishu.cn/open-apis/bot/v2/hook/demo", signingSecret: "feishu-sec", mentionAll: true)
+        let feishuPayload = BotNotifierService.buildFeishuPayload(bot: feishuBot, context: ctx, timestamp: "1700000000")
+        XCTAssertEqual(feishuPayload["msg_type"] as? String, "interactive")
+        XCTAssertEqual(feishuPayload["timestamp"] as? String, "1700000000")
+        XCTAssertFalse((feishuPayload["sign"] as? String ?? "").isEmpty)
+        let feishuCard = feishuPayload["card"] as? [String: Any]
+        let feishuElements = feishuCard?["elements"] as? [[String: Any]] ?? []
+        let feishuMd = ((feishuElements.first?["text"] as? [String: Any])?["content"] as? String) ?? ""
+        XCTAssertTrue(feishuMd.contains("<at id=all></at>"))
+        XCTAssertEqual(feishuElements.count, 3, "应包含正文、分割线与下载按钮")
+
+        // 2. 钉钉：签名 URL 百分号转义 + ActionCard（无@）与 Markdown（含@手机号正文显式 @mobile）
+        let signedURL = BotNotifierService.buildDingTalkSignedURL(
+            webhook: "https://oapi.dingtalk.com/robot/send?access_token=abc",
+            secret: "SECdemo123",
+            timestampMs: "1700000000000"
+        )
+        XCTAssertTrue(signedURL.contains("&timestamp=1700000000000&sign="))
+        XCTAssertFalse(signedURL.components(separatedBy: "sign=").last?.contains("+") ?? false)
+        XCTAssertFalse(signedURL.components(separatedBy: "sign=").last?.contains("/") ?? false)
+
+        let dingCardBot = BotConfig(name: "钉钉卡片", platform: .dingTalk, webhookURL: "https://oapi.dingtalk.com/robot/send?access_token=abc", mentionAll: false)
+        let dingCardPayload = BotNotifierService.buildDingTalkPayload(bot: dingCardBot, context: ctx)
+        XCTAssertEqual(dingCardPayload["msgtype"] as? String, "actionCard")
+
+        let dingMobileBot = BotConfig(name: "钉钉@人", platform: .dingTalk, webhookURL: "https://oapi.dingtalk.com/robot/send?access_token=abc", mentionAll: false, mentionMobiles: "13800138000，13900139000")
+        let dingMobilePayload = BotNotifierService.buildDingTalkPayload(bot: dingMobileBot, context: ctx)
+        XCTAssertEqual(dingMobilePayload["msgtype"] as? String, "markdown")
+        let dingText = (dingMobilePayload["markdown"] as? [String: Any])?["text"] as? String ?? ""
+        XCTAssertTrue(dingText.contains("@13800138000 @13900139000"), "钉钉 markdown 正文必须显式包含 @手机号")
+
+        // 3. 企业微信：Markdown 4096 字节安全截断 + 保留下载链接 + @所有人配套 text 提醒
+        var longCtx = ctx
+        longCtx.changelog = String(repeating: "修复长文本换行与稳定性问题；", count: 300)
+        let wecomBot = BotConfig(name: "企微群", platform: .weCom, webhookURL: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo", mentionAll: true)
+        let (wecomMd, wecomPing) = BotNotifierService.buildWeComPayloads(bot: wecomBot, context: longCtx)
+        let wecomContent = (wecomMd["markdown"] as? [String: Any])?["content"] as? String ?? ""
+        XCTAssertLessThanOrEqual(wecomContent.utf8.count, 4096, "企业微信 markdown 内容严禁超过 4096 UTF-8 字节")
+        XCTAssertTrue(wecomContent.contains("https://www.pgyer.com/demo"), "截断超长日志后仍须完整保留下载链接")
+        let pingMentions = (wecomPing?["text"] as? [String: Any])?["mentioned_list"] as? [String] ?? []
+        XCTAssertEqual(pingMentions, ["@all"])
+
+        // 4. Slack：mrkdwn 粗体转换 + <!channel> + 标准链接语法
+        let slackBot = BotConfig(name: "Slack", platform: .slack, webhookURL: "https://hooks.slack.com/services/T00/B00/XXX", mentionAll: true)
+        let slackPayload = BotNotifierService.buildSlackPayload(bot: slackBot, context: ctx)
+        let slackText = slackPayload["text"] as? String ?? ""
+        XCTAssertTrue(slackText.hasPrefix("<!channel>\n"))
+        XCTAssertFalse(slackText.contains("**"))
+        XCTAssertTrue(slackText.contains("<https://www.pgyer.com/demo|"))
+
+        // 5. 自定义 Webhook：完整 JSON 字段含 mentionAll / errorSummary / timestamp
+        let customBot = BotConfig(name: "Custom", platform: .customWebhook, webhookURL: "https://example.com/hook", mentionAll: true)
+        let customPayload = BotNotifierService.buildGenericWebhookPayload(bot: customBot, context: ctx)
+        XCTAssertEqual(customPayload["mentionAll"] as? Bool, true)
+        XCTAssertEqual(customPayload["downloadUrl"] as? String, "https://www.pgyer.com/demo")
+        XCTAssertFalse((customPayload["timestamp"] as? String ?? "").isEmpty)
     }
 
     func testThemeModes() {
@@ -555,30 +617,45 @@ final class IPABuilderTests: XCTestCase {
             signingSecret: "SEC-secret-sign"
         )
 
+        let email = EmailNotificationConfig(
+            name: "外部客户验收邮件组",
+            provider: .qq,
+            smtpHost: "smtp.qq.com",
+            smtpPort: 465,
+            securityMode: .sslTLS,
+            senderAddress: "release@example.com",
+            smtpPassword: "secret-smtp-auth-code",
+            recipients: "qa@example.com, pm@example.com"
+        )
+
         // 提取并脱敏
-        let (cleanDists, cleanBots, secrets) = KeychainService.extractAndRedact(
+        let (cleanDists, cleanBots, cleanEmails, secrets) = KeychainService.extractAndRedact(
             distributions: [pgy, fir, tf, custom],
-            bots: [bot]
+            bots: [bot],
+            emails: [email]
         )
         XCTAssertEqual(cleanDists[0].pgyerAPIKey, "")
         XCTAssertEqual(cleanDists[0].pgyerPassword, "")
         XCTAssertEqual(cleanDists[1].firAPIToken, "")
         XCTAssertEqual(cleanDists[3].customAuthHeaderValue, "")
         XCTAssertEqual(cleanBots[0].signingSecret, "")
-        XCTAssertEqual(secrets.count, 5)
+        XCTAssertEqual(cleanEmails[0].smtpPassword, "")
+        XCTAssertEqual(secrets.count, 6)
 
         // 还原回填
-        let restored = KeychainService.hydrate(distributions: cleanDists, bots: cleanBots, secrets: secrets)
+        let restored = KeychainService.hydrate(distributions: cleanDists, bots: cleanBots, emails: cleanEmails, secrets: secrets)
         XCTAssertEqual(restored.dists[0].pgyerAPIKey, "secret-pgy-api-key")
         XCTAssertEqual(restored.dists[0].pgyerPassword, "secret-install-pwd")
         XCTAssertEqual(restored.dists[1].firAPIToken, "secret-fir-token")
         XCTAssertEqual(restored.dists[3].customAuthHeaderValue, "Bearer super-secret")
         XCTAssertEqual(restored.bots[0].signingSecret, "SEC-secret-sign")
+        XCTAssertEqual(restored.emails[0].smtpPassword, "secret-smtp-auth-code")
 
-        // 团队共享配置包默认脱敏（同时脱敏 .p8 私钥路径）
+        // 团队共享配置包默认脱敏（同时脱敏 .p8 私钥路径与 SMTP 授权码）
         let redactedBundle = KeychainService.makeTeamConfigBundle(
             distributions: [pgy, tf],
             bots: [bot],
+            emails: [email],
             redactSecrets: true
         )
         XCTAssertTrue(redactedBundle.redactedSecrets)
@@ -586,15 +663,18 @@ final class IPABuilderTests: XCTestCase {
         XCTAssertEqual(redactedBundle.distributionProfiles[1].ascKeyID, "KEY12345")
         XCTAssertEqual(redactedBundle.distributionProfiles[1].ascP8FilePath, "")
         XCTAssertEqual(redactedBundle.botConfigs[0].signingSecret, "")
+        XCTAssertEqual(redactedBundle.emailConfigs[0].smtpPassword, "")
 
         let fullBundle = KeychainService.makeTeamConfigBundle(
             distributions: [pgy, tf],
             bots: [bot],
+            emails: [email],
             redactSecrets: false
         )
         XCTAssertFalse(fullBundle.redactedSecrets)
         XCTAssertEqual(fullBundle.distributionProfiles[0].pgyerAPIKey, "secret-pgy-api-key")
         XCTAssertEqual(fullBundle.distributionProfiles[1].ascP8FilePath, "/tmp/private/AuthKey_KEY12345.p8")
+        XCTAssertEqual(fullBundle.emailConfigs[0].smtpPassword, "secret-smtp-auth-code")
     }
 
     @MainActor
@@ -782,6 +862,70 @@ final class IPABuilderTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: ipaA2))
         XCTAssertTrue(fm.fileExists(atPath: ipaA3))
         XCTAssertTrue(fm.fileExists(atPath: ipaB1))
+
+        // 策略3：孤立沙盒文件清理（仅删除未关联历史记录的残留 .ipa，绝不误删仍在历史中的文件）
+        let orphanIPA = try makeTempFile("Orphaned.ipa", size: 3072)
+        let orphanPreview = store.previewVaultPrune(policy: .orphanedSandboxFilesOnly, customVaultRoot: tempDir.path)
+        XCTAssertEqual(orphanPreview.orphanFilesToRemove.count, 1)
+        XCTAssertEqual(orphanPreview.reclaimableBytes, 3072)
+        let orphanRes = store.pruneVault(policy: .orphanedSandboxFilesOnly, deleteFiles: true, customVaultRoot: tempDir.path)
+        XCTAssertEqual(orphanRes.removedCount, 1)
+        XCTAssertFalse(fm.fileExists(atPath: orphanIPA))
+        XCTAssertTrue(fm.fileExists(atPath: ipaA2), "孤立文件清理绝不能误删仍被历史记录引用的 IPA")
+    }
+
+    @MainActor
+    func testClearHistoryOptionsKeepOrDeleteSandboxFilesAndRefreshState() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("ipabuilder-clear-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let ipaKeep = tmpDir.appendingPathComponent("Keep.ipa")
+        let ipaDelete = tmpDir.appendingPathComponent("Delete.ipa")
+        let dsymDelete = tmpDir.appendingPathComponent("Delete.dSYM.zip")
+        try Data(repeating: 0x41, count: 2048).write(to: ipaKeep)
+        try Data(repeating: 0x42, count: 4096).write(to: ipaDelete)
+        try Data(repeating: 0x43, count: 1024).write(to: dsymDelete)
+
+        let store = AppStore(inMemoryOnly: true)
+        let projA = IOSProjectRecord(rootPath: "/tmp/ProjA")
+        let projB = IOSProjectRecord(rootPath: "/tmp/ProjB")
+        store.projects = [projA, projB]
+        store.selectedProjectID = projA.id
+
+        let recKeep = BuildRecord(
+            projectID: projA.id, projectName: "ProjA", bundleIdentifier: "com.demo.a",
+            scheme: "ProjA", configuration: "Debug", packagingType: .development,
+            version: "1.0.0", buildNumber: "1", gitBranch: "main", changelog: "",
+            startedAt: Date(), finishedAt: Date(), status: .succeeded,
+            ipaPath: ipaKeep.path, ipaSizeBytes: 2048
+        )
+        let recDelete = BuildRecord(
+            projectID: projB.id, projectName: "ProjB", bundleIdentifier: "com.demo.b",
+            scheme: "ProjB", configuration: "Release", packagingType: .adHoc,
+            version: "2.0.0", buildNumber: "2", gitBranch: "main", changelog: "",
+            startedAt: Date(), finishedAt: Date(), status: .succeeded,
+            ipaPath: ipaDelete.path, ipaSizeBytes: 4096,
+            dsymZipPath: dsymDelete.path, dsymSizeBytes: 1024
+        )
+        store.buildHistory = [recKeep, recDelete]
+        store.latestBuildRecord = recDelete
+        store.buildStatus = .succeeded
+
+        // 1. 仅清空当前工程记录（保留沙盒文件）：ProjA 记录清空，Keep.ipa 保留在磁盘，ProjB 记录不受影响
+        store.clearHistoryForSelectedProject(deleteFiles: false)
+        XCTAssertEqual(store.buildHistory.count, 1)
+        XCTAssertEqual(store.buildHistory.first?.id, recDelete.id)
+        XCTAssertTrue(fm.fileExists(atPath: ipaKeep.path), "保留模式不应删除沙盒 IPA 文件")
+
+        // 2. 清空全部记录并彻底删除文件：记录清空、Delete.ipa 与 dSYM 同步移除、latestBuildRecord 同步重置
+        store.clearAllHistory(deleteFiles: true)
+        XCTAssertTrue(store.buildHistory.isEmpty)
+        XCTAssertFalse(fm.fileExists(atPath: ipaDelete.path), "彻底删除模式必须移除沙盒 IPA")
+        XCTAssertFalse(fm.fileExists(atPath: dsymDelete.path), "彻底删除模式必须移除沙盒 dSYM")
+        XCTAssertNil(store.latestBuildRecord)
+        XCTAssertEqual(store.buildStatus, .idle)
     }
 
     func testBackwardCompatibleV101BuildHooksDecoding() throws {
@@ -870,11 +1014,28 @@ final class IPABuilderTests: XCTestCase {
         }
         renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "build_manual_1060")
         store.selectedTab = .history
-        renderCheck(MainWorkbenchView(store: store))
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "history_1060")
         store.selectedTab = .ipaInspector
-        renderCheck(MainWorkbenchView(store: store))
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "inspector_1060")
         store.selectedTab = .distribute
-        renderCheck(MainWorkbenchView(store: store))
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "distribute_1060")
+        // 专项回归测试：空机器人 + 空邮件通知页绝不撑爆 NavigationSplitView 窗口高度
+        let emptyDistStore = AppStore(inMemoryOnly: true)
+        emptyDistStore.selectedTab = .distribute
+        renderCheck(DistributionAndBotsView(store: emptyDistStore, project: nil, initialSection: 1), size: NSSize(width: 1060, height: 740), auditName: "bots_empty_1060")
+        renderCheck(DistributionAndBotsView(store: emptyDistStore, project: nil, initialSection: 2), size: NSSize(width: 1060, height: 740), auditName: "emails_empty_1060")
+        let emailDemo = EmailNotificationConfig(
+            name: "甲方客户验收邮件组",
+            provider: .qq,
+            smtpHost: "smtp.qq.com",
+            smtpPort: 465,
+            securityMode: .sslTLS,
+            senderAddress: "release@cloudnotes.app",
+            smtpPassword: "demo-auth-code",
+            recipients: "qa@cloudnotes.app, pm@cloudnotes.app"
+        )
+        store.emailConfigs = [emailDemo]
+        renderCheck(DistributionAndBotsView(store: store, project: store.selectedProject, initialSection: 2), size: NSSize(width: 1060, height: 740), auditName: "emails_1060")
         store.selectedTab = .settings
         renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "settings_1060")
         renderCheck(VaultPruneSheet(store: store))
@@ -882,6 +1043,16 @@ final class IPABuilderTests: XCTestCase {
             store: store,
             target: DeviceInstallTarget(ipaPath: "/tmp/demo.ipa", displayName: "Demo.ipa", isAppStoreBuild: false)
         ))
+        renderCheck(CommandPaletteSheet(store: store))
+        renderCheck(UpdateAvailableSheet(release: AppReleaseInfo(
+            tagName: "v1.0.5",
+            version: "1.0.5",
+            title: "IPA Builder v1.0.5",
+            releaseNotes: "## 新增\n- 快捷命令面板 (⌘K)\n- 软件内检查更新",
+            htmlURL: "https://github.com/codertj93/IPA-Builder/releases/tag/v1.0.5",
+            dmgDownloadURL: "https://github.com/codertj93/IPA-Builder/releases/download/v1.0.5/IPABuilder-v1.0.5-macOS.dmg",
+            publishedAt: "2026-12-02T12:00:00Z"
+        )))
         if let proj = store.selectedProject {
             renderCheck(GitBranchSwitcherSheet(store: store, project: proj))
             renderCheck(PreBuildGitAlertSheet(
@@ -1041,6 +1212,11 @@ final class IPABuilderTests: XCTestCase {
         try FileManager.default.createDirectory(atPath: assetsDir, withIntermediateDirectories: true)
 
         let demoStore = makeDemoShowcaseStore()
+        // 为文档截图创建临时占位 IPA 路径，使成功卡片真实呈现全部动作按钮与内联二维码
+        let demoIPA = FileManager.default.temporaryDirectory.appendingPathComponent("CloudNotes_2.4.0_dev.ipa")
+        try? Data(repeating: 0x50, count: 1024).write(to: demoIPA)
+        defer { try? FileManager.default.removeItem(at: demoIPA) }
+        demoStore.latestBuildRecord?.ipaPath = demoIPA.path
 
         // 1. 工程概览（白天模式）
         demoStore.selectedTab = .overview
@@ -1067,6 +1243,15 @@ final class IPABuilderTests: XCTestCase {
             view: ShowcaseWindowFrame(store: demoStore, colorScheme: .light),
             appearance: NSAppearance(named: .aqua)!,
             outputPath: "\(assetsDir)/screenshot_inspector_light.png"
+        )
+
+        // 4. 分发与通知中心 · 多邮箱与群机器人（夜间模式）
+        demoStore.selectedTab = .distribute
+        demoStore.themeMode = .dark
+        try renderShowcaseScreenshot(
+            view: ShowcaseWindowFrame(store: demoStore, colorScheme: .dark, distributeSection: 2),
+            appearance: NSAppearance(named: .darkAqua)!,
+            outputPath: "\(assetsDir)/screenshot_notify_dark.png"
         )
     }
 
@@ -1230,24 +1415,51 @@ final class IPABuilderTests: XCTestCase {
         let tfDist = DistributionProfile(name: "TestFlight 审核", platform: .testFlight, isEnabled: true, ascKeyID: "K123", ascIssuerID: "UUID", ascP8FilePath: "/tmp/key.p8")
         let feishuBot = BotConfig(name: "研发测试飞书群", platform: .feishu, webhookURL: "https://open.feishu.cn/open-apis/bot/v2/hook/demo")
         let dingBot = BotConfig(name: "发布播报钉钉群", platform: .dingTalk, webhookURL: "https://oapi.dingtalk.com/robot/send?access_token=demo")
+        let qaEmail = EmailNotificationConfig(
+            name: "外部客户验收邮件组",
+            provider: .qq,
+            smtpHost: "smtp.qq.com",
+            smtpPort: 465,
+            securityMode: .sslTLS,
+            senderAddress: "release@cloudnotes.app",
+            senderDisplayName: "CloudNotes 发版助手",
+            smtpPassword: "demo-smtp-auth-code",
+            recipients: "qa@cloudnotes.app, pm@cloudnotes.app",
+            ccRecipients: "lead@cloudnotes.app"
+        )
+        let dailyEmail = EmailNotificationConfig(
+            name: "内部 QA 发版日报",
+            provider: .exmailQQ,
+            smtpHost: "smtp.exmail.qq.com",
+            smtpPort: 465,
+            securityMode: .sslTLS,
+            senderAddress: "ci@cloudnotes.app",
+            senderDisplayName: "IPA Builder",
+            smtpPassword: "demo-exmail-code",
+            recipients: "ios-qa@cloudnotes.app"
+        )
 
         store.distributionProfiles = [pgyDist, tfDist]
         store.botConfigs = [feishuBot, dingBot]
+        store.emailConfigs = [qaEmail, dailyEmail]
 
         var proj = IOSProjectRecord(rootPath: scan.projectRootPath, lastScan: scan)
+        proj.isPinned = true
         proj.selectedScheme = "CloudNotes"
         proj.selectedConfiguration = "Debug"
         proj.selectedPackagingType = .development
         proj.selectedDistributionID = pgyDist.id
         proj.selectedBotIDs = [feishuBot.id]
+        proj.selectedEmailIDs = [qaEmail.id]
         proj.presets = [
-            BuildPreset(name: "日常测试包 · 蒲公英", packagingType: .development, scheme: "CloudNotes", configuration: "Debug", signingMode: .projectDefault, fastPackForDev: true, cleanBeforeBuild: false, autoIncrementBuild: false, namingRule: .appVersionChannel, selectedDistributionID: pgyDist.id, selectedBotIDs: [feishuBot.id]),
-            BuildPreset(name: "TestFlight 提审包", packagingType: .testFlight, scheme: "CloudNotes", configuration: "Release", signingMode: .projectDefault, fastPackForDev: false, cleanBeforeBuild: true, autoIncrementBuild: true, namingRule: .appVersionChannel, selectedDistributionID: tfDist.id, selectedBotIDs: [feishuBot.id, dingBot.id])
+            BuildPreset(name: "日常测试包 · 蒲公英", packagingType: .development, scheme: "CloudNotes", configuration: "Debug", signingMode: .projectDefault, fastPackForDev: true, cleanBeforeBuild: false, autoIncrementBuild: false, namingRule: .appVersionChannel, selectedDistributionID: pgyDist.id, selectedBotIDs: [feishuBot.id], selectedEmailIDs: [qaEmail.id]),
+            BuildPreset(name: "TestFlight 提审包", packagingType: .testFlight, scheme: "CloudNotes", configuration: "Release", signingMode: .projectDefault, fastPackForDev: false, cleanBeforeBuild: true, autoIncrementBuild: true, namingRule: .appVersionChannel, selectedDistributionID: tfDist.id, selectedBotIDs: [feishuBot.id, dingBot.id], selectedEmailIDs: [dailyEmail.id])
         ]
 
         store.projects = [proj]
         store.selectedProjectID = proj.id
-        store.changelogDraft = "- 支持 Markdown 实时预览与 iCloud 同步性能优化\n- 冷启动耗时降低 28%\n- 修复夜间模式下编辑器工具栏对比度问题"
+        store.lastBuildProjectID = proj.id
+        store.changelogDraft = "新增：\n1. 支持 Markdown 实时预览与 iCloud 同步\n\n修复：\n1. 修复夜间模式下编辑器工具栏对比度问题"
         store.buildStatus = .succeeded
         store.buildProgress = 1.0
         store.currentBuildStage = .notify
@@ -1266,7 +1478,16 @@ final class IPABuilderTests: XCTestCase {
             finishedAt: Date(),
             status: .succeeded,
             ipaPath: "/Users/dev/Library/Application Support/IPABuilder/Archives/CloudNotes/CloudNotes_2.4.0_dev.ipa",
-            ipaSizeBytes: 38_420_000
+            ipaSizeBytes: 38_420_000,
+            distributionOutcomes: [
+                DistributionOutcome(profileName: "蒲公英内测", platform: .pgyer, succeeded: true, downloadURL: "https://www.pgyer.com/cloudnotes", qrCodeURL: nil, message: "上传成功")
+            ],
+            botOutcomes: [
+                BotNotificationOutcome(botName: "研发测试飞书群", platform: .feishu, succeeded: true, message: "飞书消息发送成功")
+            ],
+            emailOutcomes: [
+                EmailNotificationOutcome(configName: "外部客户验收邮件组", recipientCount: 2, succeeded: true, message: "邮件已发送至 2 位收件人")
+            ]
         )
         store.liveLogs = [
             BuildLogLine(level: .info, text: "🚀 开始打包：CloudNotes [Development / Debug] · 技术栈：原生 iOS"),
@@ -1914,6 +2135,480 @@ final class IPABuilderTests: XCTestCase {
         XCTAssertTrue(scan.readinessReport.blockers.contains(where: { $0.id == "platform" && $0.quickAction == .openInXcode }))
     }
 
+    func testDeviceInstallFiltersOutXcode27SimulatorsAndTranslatesCoreDeviceErrors() {
+        let sampleJSON = """
+        {
+          "result": {
+            "devices": [
+              {
+                "identifier": "sim-uuid-1",
+                "visibilityClass": "simulators",
+                "properties": {
+                  "hardware": { "reality": "simulated", "deviceType": "iPhone", "platform": "iOS", "marketingName": "iPhone Duo" },
+                  "device": { "name": "iPhone Duo", "osVersionNumber": "27.2" },
+                  "connection": { "transportType": "sameMachine", "pairingState": "paired" }
+                }
+              },
+              {
+                "identifier": "real-offline-1",
+                "visibilityClass": "default",
+                "properties": {
+                  "hardware": { "deviceType": "iPhone", "platform": "iOS", "productType": "iPhone18,3", "udid": "00008150-OFFLINE" },
+                  "device": { "name": "Dev_iPhone_Offline", "osVersionNumber": "26.5.2" },
+                  "connection": { "pairingState": "paired" }
+                }
+              },
+              {
+                "identifier": "real-wired-1",
+                "visibilityClass": "default",
+                "properties": {
+                  "hardware": { "reality": "physical", "deviceType": "iPhone", "platform": "iOS", "marketingName": "iPhone 17 Pro", "udid": "00008150-WIRED" },
+                  "device": { "name": "Dev_iPhone_USB", "osVersionNumber": "26.5.2" },
+                  "connection": { "transportType": "wired", "tunnelState": "connected", "pairingState": "paired" }
+                }
+              }
+            ]
+          }
+        }
+        """
+
+        let devices = DeviceInstallService.parseDevicesJSON(Data(sampleJSON.utf8))
+        XCTAssertEqual(devices.count, 2, "必须过滤掉 Xcode 27 返回的 Simulator 设备")
+        XCTAssertEqual(devices[0].name, "Dev_iPhone_USB")
+        XCTAssertTrue(devices[0].isAvailableNow)
+        XCTAssertTrue(devices[0].displaySubtitle.contains("USB 有线"))
+        XCTAssertEqual(devices[1].name, "Dev_iPhone_Offline")
+        XCTAssertFalse(devices[1].isAvailableNow)
+        XCTAssertFalse(devices[1].displaySubtitle.contains("Wi-Fi"), "离线未知传输类型不应误标为 Wi-Fi 无线")
+
+        let coreDevErr = DeviceInstallService.friendlyInstallError(
+            rawOutput: "ERROR: Unable to connect\n\"com.apple.coredevice.remoteServiceDiscoveryTrustedConnectivityAvailable\",\n\"com.apple.coredevice.powerAssertionTaken\"\n)",
+            exitCode: 1,
+            device: devices[1]
+        )
+        XCTAssertTrue(coreDevErr.contains("受信任调试连接"))
+
+        let devModeErr = DeviceInstallService.friendlyInstallError(
+            rawOutput: "ERROR: Developer Mode is disabled on this device",
+            exitCode: 1,
+            device: devices[0]
+        )
+        XCTAssertTrue(devModeErr.contains("开发者模式"))
+
+        // 6 维真机安装准入前置门禁测试
+        let devPolicy = IPAInstallPolicy(
+            isAppStoreBuild: false,
+            isEnterpriseAllDevices: false,
+            isProfileExpired: false,
+            hasEmbeddedProfile: true,
+            provisionedUDIDs: ["00008150-WIRED"],
+            minimumOSVersion: "16.0",
+            profileName: "Demo Dev Profile"
+        )
+        // 1) 在线物理真机 + UDID 命中白名单 + 系统版本达标 -> 允许安装
+        let okRes = DeviceInstallService.evaluateEligibility(device: devices[0], policy: devPolicy, fallbackIsAppStore: false)
+        XCTAssertTrue(okRes.canInstall)
+        XCTAssertEqual(okRes.badgeText, "可安装")
+
+        // 2) UDID 不在白名单 -> 禁止安装并允许复制 UDID
+        var unauthorizedDev = devices[0]
+        unauthorizedDev.udid = "00008150-NOT-IN-LIST"
+        let unauthRes = DeviceInstallService.evaluateEligibility(device: unauthorizedDev, policy: devPolicy, fallbackIsAppStore: false)
+        XCTAssertFalse(unauthRes.canInstall)
+        XCTAssertEqual(unauthRes.badgeText, "UDID 未授权")
+        XCTAssertTrue(unauthRes.allowCopyUDID)
+
+        // 3) 设备系统低于 MinimumOSVersion -> 禁止安装
+        var lowOSDev = devices[0]
+        lowOSDev.osVersion = "15.8"
+        let lowOSRes = DeviceInstallService.evaluateEligibility(device: lowOSDev, policy: devPolicy, fallbackIsAppStore: false)
+        XCTAssertFalse(lowOSRes.canInstall)
+        XCTAssertEqual(lowOSRes.badgeText, "系统版本过低")
+
+        // 4) 未开启开发者模式 -> 禁止安装
+        var devModeOff = devices[0]
+        devModeOff.developerModeDisabled = true
+        let devModeRes = DeviceInstallService.evaluateEligibility(device: devModeOff, policy: devPolicy, fallbackIsAppStore: false)
+        XCTAssertFalse(devModeRes.canInstall)
+        XCTAssertEqual(devModeRes.badgeText, "未开开发者模式")
+
+        // 5) 描述文件过期 -> 禁止安装
+        var expiredPolicy = devPolicy
+        expiredPolicy.isProfileExpired = true
+        let expiredRes = DeviceInstallService.evaluateEligibility(device: devices[0], policy: expiredPolicy, fallbackIsAppStore: false)
+        XCTAssertFalse(expiredRes.canInstall)
+        XCTAssertEqual(expiredRes.badgeText, "签名已过期")
+
+        // 6) 企业全设备签名 -> 任意在线真机允许安装
+        let entPolicy = IPAInstallPolicy(
+            isAppStoreBuild: false,
+            isEnterpriseAllDevices: true,
+            isProfileExpired: false,
+            hasEmbeddedProfile: true,
+            provisionedUDIDs: [],
+            minimumOSVersion: "15.0",
+            profileName: "InHouse"
+        )
+        let entRes = DeviceInstallService.evaluateEligibility(device: unauthorizedDev, policy: entPolicy, fallbackIsAppStore: false)
+        XCTAssertTrue(entRes.canInstall)
+    }
+
+    func testUpdateCheckServiceSemanticVersionAndJSONParsing() throws {
+        XCTAssertTrue(UpdateCheckService.isNewerVersion("v1.0.5", than: "1.0.4"))
+        XCTAssertTrue(UpdateCheckService.isNewerVersion("1.1.0", than: "1.0.9"))
+        XCTAssertTrue(UpdateCheckService.isNewerVersion("2.0.0", than: "1.9.9"))
+        XCTAssertFalse(UpdateCheckService.isNewerVersion("v1.0.4", than: "1.0.4"))
+        XCTAssertFalse(UpdateCheckService.isNewerVersion("1.0.3", than: "1.0.4"))
+
+        let releaseJSON = """
+        {
+          "tag_name": "v1.0.5",
+          "name": "IPA Builder v1.0.5",
+          "body": "新增快捷命令面板与检查更新",
+          "html_url": "https://github.com/codertj93/IPA-Builder/releases/tag/v1.0.5",
+          "published_at": "2026-12-02T12:00:00Z",
+          "assets": [
+            { "name": "IPABuilder-v1.0.5-macOS.zip", "browser_download_url": "https://example.com/app.zip" },
+            { "name": "IPABuilder-v1.0.5-macOS.dmg", "browser_download_url": "https://example.com/app.dmg" }
+          ]
+        }
+        """
+        let parsed = try XCTUnwrap(UpdateCheckService.parseLatestReleaseJSON(Data(releaseJSON.utf8)))
+        XCTAssertEqual(parsed.version, "1.0.5")
+        XCTAssertEqual(parsed.dmgDownloadURL, "https://example.com/app.dmg")
+    }
+
+    func testSmartChangelogFormattingAndIncrementalGitRange() async throws {
+        // 1. 去噪、去重、去前缀与去哈希测试
+        let raw = [
+            "a1b2c3d\u{1F}Merge branch 'main' into feature/pay",
+            "b2c3d4e\u{1F}feat(ui): 支持快捷命令面板",
+            "b2c3d4f\u{1F}feat: 支持快捷命令面板。",
+            "c3d4e5f\u{1F}fix: 修复真机安装列表出现模拟器的问题",
+            "d4e5f6a\u{1F}chore: 更新依赖",
+            "e5f6a7b\u{1F}docs: 补充说明文档",
+            "f6a7b8c\u{1F}wip",
+            "g7h8i9j\u{1F}12",
+            "h8i9j0k\u{1F}perf: 优化冷启动速度 20%"
+        ].joined(separator: "\n")
+
+        let formatted = GitService.formatSmartChangelog(fromRawLog: raw)
+        XCTAssertFalse(formatted.contains("Merge branch"), "应过滤 Merge 提交")
+        XCTAssertFalse(formatted.contains("chore:"), "应过滤 chore 噪音")
+        XCTAssertFalse(formatted.contains("docs:"), "应过滤 docs 噪音")
+        XCTAssertFalse(formatted.contains("wip"), "应过滤 wip 噪音")
+        XCTAssertFalse(formatted.contains("b2c3d4e"), "不应包含原始 Commit 哈希")
+        XCTAssertFalse(formatted.contains("feat(ui):"), "应剥离 Conventional Commit 英文前缀")
+        XCTAssertTrue(formatted.contains("新增：\n1. 支持快捷命令面板"))
+        XCTAssertTrue(formatted.contains("修复：\n1. 修复真机安装列表出现模拟器的问题"))
+        XCTAssertTrue(formatted.contains("优化：\n1. 优化冷启动速度 20%"))
+        // 重复的「支持快捷命令面板」只能出现一次
+        XCTAssertEqual(formatted.components(separatedBy: "支持快捷命令面板").count - 1, 1)
+
+        // 2. 单一分类省略多余标题 + 严格上限（最多 6 条，绝不倾倒流水账）
+        let floodLines = (1...12).map { "h\($0)\u{1F}feat: 新增核心能力 \($0)" }.joined(separator: "\n")
+        let floodRes = GitService.formatSmartChangelogDetailed(
+            fromTimestampedLog: floodLines.split(separator: "\n").map { "1700000000\u{1F}\($0)" }.joined(separator: "\n"),
+            maxItems: 6
+        )
+        XCTAssertEqual(floodRes.includedCount, 6)
+        XCTAssertEqual(floodRes.filteredCount, 6)
+        XCTAssertFalse(floodRes.text.contains("新增："), "单一分类应省去多余分组标题")
+        XCTAssertTrue(floodRes.text.contains("6. 新增核心能力 6"))
+        XCTAssertFalse(floodRes.text.contains("新增核心能力 7"))
+
+        // 3. 真实 Git 仓库增量提取 + 无新提交防倾倒测试
+        let fm = FileManager.default
+        let repo = fm.temporaryDirectory.appendingPathComponent("IPABuilderChangelog-\(UUID().uuidString)")
+        try fm.createDirectory(at: repo, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: repo) }
+
+        func git(_ args: [String]) async -> String {
+            let res = await ShellRunner.run(executable: "/usr/bin/git", arguments: ["-C", repo.path] + args)
+            XCTAssertTrue(res.succeeded, res.combinedOutput)
+            return res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        _ = await git(["init", "-b", "main"])
+        _ = await git(["config", "user.email", "test@example.com"])
+        _ = await git(["config", "user.name", "Tester"])
+        try "1".write(to: repo.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        _ = await git(["add", "."])
+        _ = await git(["commit", "-m", "feat: old baseline commit"])
+        let baseHash = await git(["rev-parse", "--short", "HEAD"])
+
+        try "2".write(to: repo.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        _ = await git(["add", "."])
+        _ = await git(["commit", "-m", "fix: resolve crash on launch"])
+        let headHash = await git(["rev-parse", "--short", "HEAD"])
+
+        let liveHead = await GitService.currentHeadShortHash(at: repo.path)
+        XCTAssertEqual(liveHead, headHash)
+
+        let incremental = await GitService.generateSmartChangelogDetailed(at: repo.path, sinceCommitHash: baseHash)
+        XCTAssertEqual(incremental.includedCount, 1)
+        XCTAssertTrue(incremental.text.contains("resolve crash on launch"))
+        XCTAssertFalse(incremental.text.contains("old baseline commit"))
+
+        // 距上次打包无新提交时，仅附最新 1 条且提示暂无新提交，绝不回退倾倒历史
+        let noNewCommits = await GitService.generateSmartChangelogDetailed(at: repo.path, sinceCommitHash: headHash)
+        XCTAssertEqual(noNewCommits.includedCount, 1)
+        XCTAssertTrue(noNewCommits.scopeLabel.contains("暂无新提交"))
+        XCTAssertFalse(noNewCommits.text.contains("old baseline commit"))
+    }
+
+    @MainActor
+    func testProjectPinningBuildETAAndHistoryConfigReuse() {
+        let store = AppStore(inMemoryOnly: true)
+        let p1 = IOSProjectRecord(rootPath: "/tmp/AppA")
+        let p2 = IOSProjectRecord(rootPath: "/tmp/AppB")
+        store.projects = [p1, p2]
+        store.selectedProjectID = p1.id
+
+        store.togglePinProject(id: p2.id)
+        XCTAssertEqual(store.sortedProjects.first?.id, p2.id)
+
+        let now = Date()
+        let r1 = BuildRecord(
+            projectID: p1.id, projectName: "AppA", bundleIdentifier: "com.demo.a",
+            scheme: "AppA", configuration: "Release", packagingType: .adHoc,
+            version: "1.0.0", buildNumber: "1", gitBranch: "main", changelog: "",
+            startedAt: now.addingTimeInterval(-90), finishedAt: now.addingTimeInterval(-30),
+            status: .succeeded
+        )
+        let r2 = BuildRecord(
+            projectID: p1.id, projectName: "AppA", bundleIdentifier: "com.demo.a",
+            scheme: "AppA", configuration: "Release", packagingType: .adHoc,
+            version: "1.0.1", buildNumber: "2", gitBranch: "main", changelog: "",
+            startedAt: now.addingTimeInterval(-120), finishedAt: now,
+            status: .succeeded
+        )
+        store.buildHistory = [r2, r1]
+
+        store.applyBuildRecordConfig(r2)
+        XCTAssertEqual(store.selectedTab, .build)
+        XCTAssertEqual(store.selectedProject?.selectedPackagingType, .adHoc)
+        XCTAssertEqual(store.selectedProject?.selectedConfiguration, "Release")
+
+        if let updatedP1 = store.projects.first(where: { $0.id == p1.id }) {
+            let eta = store.estimatedBuildDuration(for: updatedP1)
+            XCTAssertNotNil(eta)
+            XCTAssertEqual(Int(eta ?? 0), 90)
+        }
+
+        // 多工程更新说明草稿严格隔离，且不切工程直接编辑也能实时生效（绝不丢失）
+        store.navigate(to: .build, projectID: p1.id)
+        store.changelogDraft = "工程 A 的专属发版说明"
+        XCTAssertEqual(store.effectiveChangelog(for: p1.id), "工程 A 的专属发版说明", "未切换工程直接编辑时打包读取必须立即生效")
+        store.navigate(to: .build, projectID: p2.id)
+        XCTAssertEqual(store.changelogDraft, "", "切到工程 B 后不应残留工程 A 的更新说明")
+        XCTAssertEqual(store.effectiveChangelog(for: p1.id), "工程 A 的专属发版说明", "切换工程后后台工程 A 的草稿仍应保留")
+        store.changelogDraft = "工程 B 的修复记录"
+        XCTAssertEqual(store.effectiveChangelog(for: p2.id), "工程 B 的修复记录")
+        store.navigate(to: .build, projectID: p1.id)
+        XCTAssertEqual(store.changelogDraft, "工程 A 的专属发版说明", "切回工程 A 后应恢复工程 A 自己的草稿")
+    }
+
+    func testEncryptedLocalVaultStoresCiphertextWithoutKeychainPrompt() throws {
+        let tmpVault = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ipabuilder-vault-test-\(UUID().uuidString).vault")
+        defer { try? FileManager.default.removeItem(at: tmpVault) }
+
+        let secrets = [
+            "dist.1.pgyerAPIKey": "secret-pgyer-token-998877",
+            "bot.1.signingSecret": "SEC-feishu-sign-xyz"
+        ]
+        XCTAssertTrue(KeychainService.saveSecretsMap(secrets, vaultURL: tmpVault))
+
+        // 验证磁盘上落盘的是 AES-256-GCM 密文而非明文
+        let rawBytes = try Data(contentsOf: tmpVault)
+        let rawText = String(data: rawBytes, encoding: .utf8) ?? ""
+        XCTAssertFalse(rawText.contains("secret-pgyer-token-998877"))
+        XCTAssertFalse(rawText.contains("SEC-feishu-sign-xyz"))
+
+        // 验证无损解密读回
+        let loaded = KeychainService.loadSecretsMap(vaultURL: tmpVault, allowLegacyKeychainMigration: false)
+        XCTAssertEqual(loaded?["dist.1.pgyerAPIKey"], "secret-pgyer-token-998877")
+        XCTAssertEqual(loaded?["bot.1.signingSecret"], "SEC-feishu-sign-xyz")
+
+        // 验证清空后同步移除保险箱文件，不留残留
+        KeychainService.clearVaultIfPresent(vaultURL: tmpVault)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tmpVault.path))
+    }
+
+    @MainActor
+    func testPersistenceSurvivesMultipleRestartsWithSecretsAndTheme() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ipabuilder-restart-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 1. 首次启动：添加并保存蒲公英（含 API Key & 密码）、TestFlight、飞书机器人（含加签密钥），并切换夜间主题
+        do {
+            let store1 = AppStore(inMemoryOnly: false, storageDirectory: tmpDir)
+            var pgy = store1.addDistributionProfile(platform: .pgyer)
+            pgy.pgyerAPIKey = "pgyer-live-key-abc123"
+            pgy.pgyerInstallType = .passwordInstall
+            pgy.pgyerPassword = "install-pass-888"
+            store1.updateDistributionProfile(pgy)
+
+            var tf = store1.addDistributionProfile(platform: .testFlight)
+            tf.ascKeyID = "KEYID9988"
+            tf.ascIssuerID = "00000000-1111-2222-3333-444444444444"
+            tf.ascP8FilePath = "/tmp/AuthKey_KEYID9988.p8"
+            store1.updateDistributionProfile(tf)
+
+            var bot = store1.addBotConfig(platform: .feishu)
+            bot.webhookURL = "https://open.feishu.cn/open-apis/bot/v2/hook/test-123"
+            bot.signingSecret = "feishu-secret-xyz"
+            store1.updateBotConfig(bot)
+
+            store1.themeMode = .dark
+        }
+
+        // 验证 state.json 上绝不明文落盘 API Key 与 Secret
+        let stateRaw = try String(contentsOf: tmpDir.appendingPathComponent("state.json"), encoding: .utf8)
+        XCTAssertFalse(stateRaw.contains("pgyer-live-key-abc123"))
+        XCTAssertFalse(stateRaw.contains("install-pass-888"))
+        XCTAssertFalse(stateRaw.contains("feishu-secret-xyz"))
+
+        // 2. 模拟第 1 次重启（不做任何编辑直接退出，确保 loadPersistedState 不会因 themeMode.didSet 反向清空磁盘）
+        do {
+            let store2 = AppStore(inMemoryOnly: false, storageDirectory: tmpDir)
+            XCTAssertEqual(store2.themeMode, .dark)
+            XCTAssertEqual(store2.distributionProfiles.count, 2)
+            XCTAssertEqual(store2.botConfigs.count, 1)
+            let pgy = try XCTUnwrap(store2.distributionProfiles.first(where: { $0.platform == .pgyer }))
+            XCTAssertEqual(pgy.pgyerAPIKey, "pgyer-live-key-abc123")
+            XCTAssertEqual(pgy.pgyerPassword, "install-pass-888")
+            XCTAssertTrue(pgy.isConfigured)
+            let tf = try XCTUnwrap(store2.distributionProfiles.first(where: { $0.platform == .testFlight }))
+            XCTAssertEqual(tf.ascKeyID, "KEYID9988")
+            let bot = try XCTUnwrap(store2.botConfigs.first)
+            XCTAssertEqual(bot.webhookURL, "https://open.feishu.cn/open-apis/bot/v2/hook/test-123")
+            XCTAssertEqual(bot.signingSecret, "feishu-secret-xyz")
+        }
+
+        // 3. 模拟第 2 次重启（验证第 1 次空闲启动没有破坏任何配置或加密库）
+        do {
+            let store3 = AppStore(inMemoryOnly: false, storageDirectory: tmpDir)
+            XCTAssertEqual(store3.themeMode, .dark)
+            XCTAssertEqual(store3.distributionProfiles.count, 2)
+            XCTAssertEqual(store3.botConfigs.count, 1)
+            let pgy = try XCTUnwrap(store3.distributionProfiles.first(where: { $0.platform == .pgyer }))
+            XCTAssertEqual(pgy.pgyerAPIKey, "pgyer-live-key-abc123")
+            let bot = try XCTUnwrap(store3.botConfigs.first)
+            XCTAssertEqual(bot.signingSecret, "feishu-secret-xyz")
+        }
+    }
+
+    @MainActor
+    func testEmailNotificationConfigValidationMIMEQRPersistenceAndCloudGating() throws {
+        // 1. 多分隔符收件人解析与邮箱合法性校验
+        let parsed = EmailNotificationConfig.parseEmailAddresses("qa@demo.com, pm@demo.com；lead@demo.com\nops@demo.com")
+        XCTAssertEqual(parsed, ["qa@demo.com", "pm@demo.com", "lead@demo.com", "ops@demo.com"])
+        XCTAssertTrue(EmailNotificationConfig.isValidEmail("dev@company.co.uk"))
+        XCTAssertFalse(EmailNotificationConfig.isValidEmail("not-an-email"))
+        XCTAssertFalse(EmailNotificationConfig.isValidEmail("bad@localhost"))
+
+        // 2. 配置校验与 SMTP URL 构建
+        var cfg = EmailNotificationConfig(
+            name: "测试发版邮件",
+            provider: .outlook,
+            smtpHost: EmailProviderPreset.outlook.defaultHost,
+            smtpPort: EmailProviderPreset.outlook.defaultPort,
+            securityMode: EmailProviderPreset.outlook.defaultSecurity,
+            senderAddress: "ci@demo.com",
+            smtpPassword: "app-password-123",
+            recipients: "qa@demo.com, pm@demo.com",
+            ccRecipients: "boss@demo.com"
+        )
+        XCTAssertTrue(cfg.isConfigured, cfg.configurationWarning ?? "")
+        XCTAssertEqual(EmailNotifierService.buildSMTPURL(for: cfg), "smtp://smtp.office365.com:587")
+
+        cfg.securityMode = .sslTLS
+        cfg.smtpHost = "smtp.qq.com"
+        cfg.smtpPort = 465
+        XCTAssertEqual(EmailNotifierService.buildSMTPURL(for: cfg), "smtps://smtp.qq.com:465")
+
+        var badCfg = cfg
+        badCfg.recipients = "qa@demo.com, invalid_addr"
+        XCTAssertFalse(badCfg.isConfigured)
+        XCTAssertTrue(badCfg.configurationWarning?.contains("invalid_addr") ?? false)
+
+        // 3. HTML 邮件卡片 + XSS 转义 + 内嵌二维码 CID + MIME multipart/related 构建
+        var ctx = BotMessageContext.sample()
+        ctx.changelog = "1. 修复 <script>alert(1)</script> 异常\n2. 优化登录速度"
+        let qrPNG = try XCTUnwrap(EmailNotifierService.generateQRCodePNG(for: "https://www.pgyer.com/demo"))
+        XCTAssertGreaterThan(qrPNG.count, 100)
+
+        let html = EmailNotifierService.buildHTMLBody(config: cfg, context: ctx, hasInlineQR: true)
+        XCTAssertFalse(html.contains("<script>"), "HTML 邮件必须对用户输入做严格转义")
+        XCTAssertTrue(html.contains("&lt;script&gt;"))
+        XCTAssertTrue(html.contains("cid:install-qr@ipabuilder"))
+        XCTAssertTrue(html.contains("https://www.pgyer.com/demo"))
+
+        let mimeData = EmailNotifierService.buildMIMEMessage(config: cfg, context: ctx, qrPNGData: qrPNG)
+        let mimeStr = String(decoding: mimeData, as: UTF8.self)
+        XCTAssertTrue(mimeStr.contains("Content-Type: multipart/related;"))
+        XCTAssertTrue(mimeStr.contains("Content-ID: <install-qr@ipabuilder>"))
+        XCTAssertTrue(mimeStr.contains("Subject: =?UTF-8?B?"))
+        XCTAssertTrue(mimeStr.contains("Cc: boss@demo.com"))
+
+        // TestFlight 无下载链接时应自动切换为 TestFlight 查收文案
+        var tfCtx = ctx
+        tfCtx.downloadURL = nil
+        let tfHTML = EmailNotifierService.buildHTMLBody(config: cfg, context: tfCtx, hasInlineQR: false)
+        XCTAssertTrue(tfHTML.contains("TestFlight"))
+        XCTAssertFalse(tfHTML.contains("立即下载 / 安装测试包"))
+
+        // 4. 常见 SMTP 报错中文诊断翻译
+        XCTAssertTrue(EmailNotifierService.friendlySMTPError(rawOutput: "535 Login fail", exitCode: 67).contains("授权码"))
+        XCTAssertTrue(EmailNotifierService.friendlySMTPError(rawOutput: "SSL connect error", exitCode: 35).contains("465"))
+        XCTAssertTrue(EmailNotifierService.friendlySMTPError(rawOutput: "550 Invalid recipient", exitCode: 55).contains("拒收"))
+
+        // 5. 多邮箱复制 + 强依赖云端分发门禁 + 真实磁盘重启加密持久化
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ipabuilder-email-restart-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        do {
+            let store1 = AppStore(inMemoryOnly: false, storageDirectory: tmpDir)
+            var pgy = store1.addDistributionProfile(platform: .pgyer)
+            pgy.pgyerAPIKey = "pgy-key-xyz"
+            store1.updateDistributionProfile(pgy)
+
+            var mail1 = store1.addEmailConfig(provider: .qq)
+            mail1.senderAddress = "release@demo.com"
+            mail1.smtpPassword = "qq-auth-secret-999"
+            mail1.recipients = "qa@demo.com"
+            store1.updateEmailConfig(mail1)
+
+            let mail2 = store1.duplicateEmailConfig(mail1)
+            XCTAssertNotEqual(mail1.id, mail2.id)
+            XCTAssertEqual(mail2.smtpPassword, "qq-auth-secret-999")
+
+            var proj = IOSProjectRecord(rootPath: "/tmp/EmailGateApp")
+            proj.selectedPackagingType = .development
+            proj.selectedDistributionID = nil
+            proj.selectedEmailIDs = [mail1.id, mail2.id]
+            store1.projects = [proj]
+            // 仅本地打包时，邮件通知必须被严格门禁拦截（返回空）
+            XCTAssertTrue(store1.effectiveSelectedEmails(for: proj).isEmpty)
+            // 绑定云端分发渠道后，两个已配置邮箱均生效
+            proj.selectedDistributionID = pgy.id
+            XCTAssertEqual(store1.effectiveSelectedEmails(for: proj).count, 2)
+        }
+
+        // 验证 state.json 中绝无明文 SMTP 授权码，重启后仍无损解密还原
+        let stateRaw = try String(contentsOf: tmpDir.appendingPathComponent("state.json"), encoding: .utf8)
+        XCTAssertFalse(stateRaw.contains("qq-auth-secret-999"))
+
+        let store2 = AppStore(inMemoryOnly: false, storageDirectory: tmpDir)
+        XCTAssertEqual(store2.emailConfigs.count, 2)
+        XCTAssertTrue(store2.emailConfigs.allSatisfy { $0.smtpPassword == "qq-auth-secret-999" && $0.isConfigured })
+    }
+
     func testRealIOSProjectScanIfAvailable() async throws {
         guard let samplePath = ProcessInfo.processInfo.environment["IPABUILDER_SAMPLE_IOS_PROJECT"],
               !samplePath.isEmpty,
@@ -1932,6 +2627,7 @@ final class IPABuilderTests: XCTestCase {
 private struct ShowcaseWindowFrame: View {
     @Bindable var store: AppStore
     let colorScheme: ColorScheme
+    var distributeSection: Int = 0
 
     var body: some View {
         HStack(spacing: 0) {
@@ -1944,15 +2640,18 @@ private struct ShowcaseWindowFrame: View {
                     Image(systemName: "chevron.left").foregroundStyle(.secondary)
                     Image(systemName: "chevron.right").foregroundStyle(.tertiary)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(store.selectedTab == .ipaInspector ? "IPA 体检仪" : (store.selectedProject?.displayTitle ?? "IPA Builder"))
+                        Text(WorkspaceTab.globalTabs.contains(store.selectedTab) ? store.selectedTab.title : (store.selectedProject?.displayTitle ?? "IPA Builder"))
                             .font(.system(size: 14, weight: .semibold))
-                        Text(store.selectedTab.title + " · com.cloudnotes.ios")
+                        Text(WorkspaceTab.globalTabs.contains(store.selectedTab) ? "IPA Builder" : (store.selectedTab.title + " · com.cloudnotes.ios"))
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Image(systemName: "hammer").foregroundStyle(.secondary)
-                    Image(systemName: "arrow.clockwise").foregroundStyle(.secondary)
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    if WorkspaceTab.projectTabs.contains(store.selectedTab) {
+                        Image(systemName: "hammer").foregroundStyle(.secondary)
+                        Image(systemName: "arrow.clockwise").foregroundStyle(.secondary)
+                    }
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 11)
@@ -1971,6 +2670,8 @@ private struct ShowcaseWindowFrame: View {
                         }
                     case .ipaInspector:
                         IPAInspectorView(store: store)
+                    case .distribute:
+                        DistributionAndBotsView(store: store, project: store.selectedProject, initialSection: distributeSection)
                     default:
                         EmptyView()
                     }

@@ -6,26 +6,37 @@ struct DistributionAndBotsView: View {
     @Bindable var store: AppStore
     let project: IOSProjectRecord?
 
-    @State private var selectedSection: Int = 0
+    @State private var selectedSection: Int
+
+    init(store: AppStore, project: IOSProjectRecord?, initialSection: Int = 0) {
+        self.store = store
+        self.project = project
+        _selectedSection = State(initialValue: initialSection)
+    }
     @State private var selectedDistributionID: UUID?
     @State private var selectedBotID: UUID?
+    @State private var selectedEmailID: UUID?
 
     // 草稿编辑状态：提供明确的「保存配置 / 还原修改 / 删除配置」闭环体验
     @State private var draftDistribution: DistributionProfile?
     @State private var draftBot: BotConfig?
+    @State private var draftEmail: EmailNotificationConfig?
     @State private var testingBotID: UUID?
+    @State private var testingEmailID: UUID?
 
     // 删除二次确认弹窗
     @State private var pendingDeleteDistribution: DistributionProfile?
     @State private var pendingDeleteBot: BotConfig?
+    @State private var pendingDeleteEmail: EmailNotificationConfig?
 
     var body: some View {
         VStack(spacing: 0) {
             // Sub-navigation Header
             HStack {
                 Picker("", selection: $selectedSection) {
-                    Text("分发渠道配置 (\(store.distributionProfiles.count))").tag(0)
+                    Text("分发渠道 (\(store.distributionProfiles.count))").tag(0)
                     Text("办公群机器人 (\(store.botConfigs.count))").tag(1)
+                    Text("邮件通知 (\(store.emailConfigs.count))").tag(2)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
@@ -48,7 +59,7 @@ struct DistributionAndBotsView: View {
                         Label("新增分发渠道", systemImage: "plus")
                     }
                     .menuStyle(.borderedButton)
-                } else {
+                } else if selectedSection == 1 {
                     Menu {
                         ForEach(BotPlatform.allCases) { platform in
                             Button {
@@ -63,6 +74,21 @@ struct DistributionAndBotsView: View {
                         Label("新增群机器人", systemImage: "plus")
                     }
                     .menuStyle(.borderedButton)
+                } else {
+                    Menu {
+                        ForEach(EmailProviderPreset.allCases) { preset in
+                            Button {
+                                let created = store.addEmailConfig(provider: preset)
+                                selectedEmailID = created.id
+                                draftEmail = created
+                            } label: {
+                                Label(preset.title, systemImage: "envelope.fill")
+                            }
+                        }
+                    } label: {
+                        Label("新增邮件通知", systemImage: "plus")
+                    }
+                    .menuStyle(.borderedButton)
                 }
             }
             .padding(.horizontal, 22)
@@ -72,23 +98,34 @@ struct DistributionAndBotsView: View {
 
             if selectedSection == 0 {
                 distributionSplitView
-            } else {
+            } else if selectedSection == 1 {
                 botsSplitView
+            } else {
+                emailsSplitView
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .clipped()
         .onAppear {
             if let focusID = store.pendingDistributionFocusID {
                 selectedSection = 0
                 selectedDistributionID = focusID
                 store.pendingDistributionFocusID = nil
+            } else if let targetSec = store.pendingDistributeSection {
+                selectedSection = targetSec
+                store.pendingDistributeSection = nil
             } else if selectedDistributionID == nil {
                 selectedDistributionID = store.distributionProfiles.first?.id
             }
             if selectedBotID == nil {
                 selectedBotID = store.botConfigs.first?.id
             }
+            if selectedEmailID == nil {
+                selectedEmailID = store.emailConfigs.first?.id
+            }
             syncDraftDistribution()
             syncDraftBot()
+            syncDraftEmail()
         }
         .onChange(of: store.pendingDistributionFocusID) { _, newFocus in
             if let focusID = newFocus {
@@ -98,11 +135,47 @@ struct DistributionAndBotsView: View {
                 syncDraftDistribution()
             }
         }
-        .onChange(of: selectedDistributionID) { _, _ in
+        .onChange(of: store.pendingDistributeSection) { _, newSec in
+            if let targetSec = newSec {
+                selectedSection = targetSec
+                store.pendingDistributeSection = nil
+            }
+        }
+        .onChange(of: selectedDistributionID) { oldID, _ in
+            autoSavePendingDistributionIfValid(previousID: oldID)
             syncDraftDistribution()
         }
-        .onChange(of: selectedBotID) { _, _ in
+        .onChange(of: selectedBotID) { oldID, _ in
+            autoSavePendingBotIfValid(previousID: oldID)
             syncDraftBot()
+        }
+        .onChange(of: selectedEmailID) { oldID, _ in
+            autoSavePendingEmailIfValid(previousID: oldID)
+            syncDraftEmail()
+        }
+        .onChange(of: selectedSection) { oldSec, newSec in
+            if oldSec == 0 {
+                autoSavePendingDistributionIfValid(previousID: selectedDistributionID)
+            } else if oldSec == 1 {
+                autoSavePendingBotIfValid(previousID: selectedBotID)
+            } else {
+                autoSavePendingEmailIfValid(previousID: selectedEmailID)
+            }
+            if newSec == 0 {
+                if selectedDistributionID == nil { selectedDistributionID = store.distributionProfiles.first?.id }
+                syncDraftDistribution()
+            } else if newSec == 1 {
+                if selectedBotID == nil { selectedBotID = store.botConfigs.first?.id }
+                syncDraftBot()
+            } else {
+                if selectedEmailID == nil { selectedEmailID = store.emailConfigs.first?.id }
+                syncDraftEmail()
+            }
+        }
+        .onDisappear {
+            autoSavePendingDistributionIfValid(previousID: selectedDistributionID)
+            autoSavePendingBotIfValid(previousID: selectedBotID)
+            autoSavePendingEmailIfValid(previousID: selectedEmailID)
         }
         .confirmationDialog(
             "确认删除分发渠道？",
@@ -146,6 +219,75 @@ struct DistributionAndBotsView: View {
         } message: { target in
             Text("删除后「\(target.name)」将不再接收打包通知。")
         }
+        .confirmationDialog(
+            "确认删除邮件通知方案？",
+            isPresented: Binding(
+                get: { pendingDeleteEmail != nil },
+                set: { if !$0 { pendingDeleteEmail = nil } }
+            ),
+            presenting: pendingDeleteEmail
+        ) { target in
+            Button("确认删除「\(target.name)」", role: .destructive) {
+                store.deleteEmailConfig(id: target.id)
+                pendingDeleteEmail = nil
+                selectedEmailID = store.emailConfigs.first?.id
+                syncDraftEmail()
+                store.showToast("已删除邮件通知方案「\(target.name)」")
+            }
+            Button("取消", role: .cancel) {
+                pendingDeleteEmail = nil
+            }
+        } message: { target in
+            Text("删除后「\(target.name)」将不再接收发版通知邮件。")
+        }
+    }
+
+    private func autoSavePendingEmailIfValid(previousID: UUID?) {
+        guard let prevID = previousID,
+              var draft = draftEmail,
+              draft.id == prevID,
+              let saved = store.emailConfigs.first(where: { $0.id == prevID }),
+              draft != saved else { return }
+        let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, draft.configurationWarning == nil else { return }
+        draft.name = trimmedName
+        store.updateEmailConfig(draft)
+        store.showToast("已自动保存对「\(draft.name)」的修改")
+    }
+
+    private func syncDraftEmail() {
+        if let id = selectedEmailID,
+           let saved = store.emailConfigs.first(where: { $0.id == id }) {
+            draftEmail = saved
+        } else {
+            draftEmail = nil
+        }
+    }
+
+    private func autoSavePendingDistributionIfValid(previousID: UUID?) {
+        guard let prevID = previousID,
+              var draft = draftDistribution,
+              draft.id == prevID,
+              let saved = store.distributionProfiles.first(where: { $0.id == prevID }),
+              draft != saved else { return }
+        let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, draft.configurationWarning == nil else { return }
+        draft.name = trimmedName
+        store.updateDistributionProfile(draft)
+        store.showToast("已自动保存对「\(draft.name)」的修改")
+    }
+
+    private func autoSavePendingBotIfValid(previousID: UUID?) {
+        guard let prevID = previousID,
+              var draft = draftBot,
+              draft.id == prevID,
+              let saved = store.botConfigs.first(where: { $0.id == prevID }),
+              draft != saved else { return }
+        let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, draft.isConfigured else { return }
+        draft.name = trimmedName
+        store.updateBotConfig(draft)
+        store.showToast("已自动保存对「\(draft.name)」的修改")
     }
 
     private func syncDraftDistribution() {
@@ -184,7 +326,7 @@ struct DistributionAndBotsView: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 18)
-                        HStack(spacing: 8) {
+                        VStack(spacing: 8) {
                             Button("添加蒲公英") {
                                 let created = store.addDistributionProfile(platform: .pgyer)
                                 selectedDistributionID = created.id
@@ -261,6 +403,7 @@ struct DistributionAndBotsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func distributionEditor(saved: DistributionProfile) -> some View {
@@ -315,8 +458,7 @@ struct DistributionAndBotsView: View {
                     case .pgyer:
                         GridRow {
                             Text("API Key")
-                            SecureField("输入蒲公英 _api_key", text: strBinding(\.pgyerAPIKey))
-                                .textFieldStyle(.roundedBorder)
+                            RevealableSecretField("输入蒲公英 _api_key", text: strBinding(\.pgyerAPIKey), defaultRevealed: true)
                         }
                         GridRow {
                             Text("安装方式")
@@ -334,16 +476,14 @@ struct DistributionAndBotsView: View {
                         if current.pgyerInstallType == .passwordInstall {
                             GridRow {
                                 Text("安装密码")
-                                SecureField("输入安装密码", text: strBinding(\.pgyerPassword))
-                                    .textFieldStyle(.roundedBorder)
+                                RevealableSecretField("输入安装密码", text: strBinding(\.pgyerPassword), defaultRevealed: false, useMonospace: false)
                             }
                         }
 
                     case .firIm:
                         GridRow {
                             Text("API Token")
-                            SecureField("输入 fir.im API Token", text: strBinding(\.firAPIToken))
-                                .textFieldStyle(.roundedBorder)
+                            RevealableSecretField("输入 fir.im API Token", text: strBinding(\.firAPIToken), defaultRevealed: true)
                         }
 
                     case .testFlight:
@@ -395,8 +535,7 @@ struct DistributionAndBotsView: View {
                         }
                         GridRow {
                             Text("鉴权 Header 值")
-                            SecureField("Bearer xxxxxx", text: strBinding(\.customAuthHeaderValue))
-                                .textFieldStyle(.roundedBorder)
+                            RevealableSecretField("Bearer xxxxxx", text: strBinding(\.customAuthHeaderValue), defaultRevealed: true)
                         }
                         GridRow {
                             Text("响应链接字段路径")
@@ -462,6 +601,7 @@ struct DistributionAndBotsView: View {
                         Label("保存配置", systemImage: "checkmark.circle.fill")
                     }
                     .buttonStyle(.borderedProminent)
+                    .keyboardShortcut("s", modifiers: .command)
                     .disabled(!hasUnsavedChanges && saved.isConfigured)
                 }
             }
@@ -501,14 +641,14 @@ struct DistributionAndBotsView: View {
     private var botsSplitView: some View {
         VStack(spacing: 0) {
             if !store.hasAnyConfiguredDistribution {
-                HStack(spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
                     Image(systemName: "info.circle.fill")
                         .foregroundStyle(.orange)
                     Text("群机器人推送的是分发平台生成的「iOS 在线安装链接卡片」（iOS 无法通过聊天文件直接安装 .ipa）。请先配置并启用至少一个分发渠道（如蒲公英 / fir.im / TestFlight），打包时才可联动群推送。")
                         .font(AppFont.captionRegular)
                         .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
+                        .lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     Button("先去配置分发渠道 →") {
                         selectedSection = 0
                     }
@@ -524,98 +664,100 @@ struct DistributionAndBotsView: View {
             }
 
             HStack(spacing: 0) {
-            VStack(spacing: 0) {
-                if store.botConfigs.isEmpty {
-                    VStack(spacing: 12) {
-                        Spacer()
-                        Image(systemName: "bell.and.waves.left.and.right")
-                            .font(.system(size: 34))
-                            .foregroundStyle(.secondary)
-                        Text("尚未配置群机器人")
-                            .font(AppFont.sectionTitle)
-                        Text("打包与上传完成后，自动向研发/测试群推送带下载按钮的富文本卡片")
-                            .font(AppFont.secondary)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 18)
-                        HStack(spacing: 8) {
-                            Button("添加飞书机器人") {
-                                let created = store.addBotConfig(platform: .feishu)
-                                selectedBotID = created.id
-                                draftBot = created
+                VStack(spacing: 0) {
+                    if store.botConfigs.isEmpty {
+                        VStack(spacing: 12) {
+                            Spacer()
+                            Image(systemName: "bell.and.waves.left.and.right")
+                                .font(.system(size: 34))
+                                .foregroundStyle(.secondary)
+                            Text("尚未配置群机器人")
+                                .font(AppFont.sectionTitle)
+                            Text("打包与上传完成后，自动向研发/测试群推送带下载按钮的富文本卡片")
+                                .font(AppFont.secondary)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 18)
+                            VStack(spacing: 8) {
+                                Button("添加飞书机器人") {
+                                    let created = store.addBotConfig(platform: .feishu)
+                                    selectedBotID = created.id
+                                    draftBot = created
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                Button("添加钉钉机器人") {
+                                    let created = store.addBotConfig(platform: .dingTalk)
+                                    selectedBotID = created.id
+                                    draftBot = created
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            Button("添加钉钉机器人") {
-                                let created = store.addBotConfig(platform: .dingTalk)
-                                selectedBotID = created.id
-                                draftBot = created
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            Spacer()
                         }
-                        Spacer()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        List(selection: $selectedBotID) {
+                            ForEach(store.botConfigs) { bot in
+                                HStack(spacing: 10) {
+                                    Image(systemName: bot.platform.iconName)
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(.green)
+                                        .frame(width: 24)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(bot.name)
+                                            .font(AppFont.bodyMedium)
+                                            .lineLimit(1)
+                                        Text(bot.platform.title)
+                                            .font(AppFont.captionRegular)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Circle()
+                                        .fill(bot.isConfigured && bot.isEnabled ? Color.green : Color.orange)
+                                        .frame(width: 7.5, height: 7.5)
+                                }
+                                .padding(.vertical, 5)
+                                .tag(bot.id)
+                                .contextMenu {
+                                    Button("删除配置", role: .destructive) {
+                                        pendingDeleteBot = bot
+                                    }
+                                }
+                            }
+                        }
+                        .listStyle(.inset)
+                    }
+                }
+                .frame(width: 256)
+                .frame(maxHeight: .infinity)
+
+                Divider()
+
+                if let draft = draftBot,
+                   let saved = store.botConfigs.first(where: { $0.id == draft.id }) {
+                    ScrollView {
+                        botEditor(saved: saved)
+                            .padding(22)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    List(selection: $selectedBotID) {
-                        ForEach(store.botConfigs) { bot in
-                            HStack(spacing: 10) {
-                                Image(systemName: bot.platform.iconName)
-                                    .font(.system(size: 15))
-                                    .foregroundStyle(.green)
-                                    .frame(width: 24)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(bot.name)
-                                        .font(AppFont.bodyMedium)
-                                        .lineLimit(1)
-                                    Text(bot.platform.title)
-                                        .font(AppFont.captionRegular)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                Circle()
-                                    .fill(bot.isConfigured && bot.isEnabled ? Color.green : Color.orange)
-                                    .frame(width: 7.5, height: 7.5)
-                            }
-                            .padding(.vertical, 5)
-                            .tag(bot.id)
-                            .contextMenu {
-                                Button("删除配置", role: .destructive) {
-                                    pendingDeleteBot = bot
-                                }
-                            }
-                        }
+                    VStack(spacing: 10) {
+                        Image(systemName: "bubble.left.and.exclamationmark.bubble.right")
+                            .font(.system(size: 34))
+                            .foregroundStyle(.tertiary)
+                        Text("请在左侧选择或新建一个办公群机器人")
+                            .font(AppFont.body)
+                            .foregroundStyle(.secondary)
                     }
-                    .listStyle(.inset)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .frame(width: 256)
-            .frame(maxHeight: .infinity)
-
-            Divider()
-
-            if let draft = draftBot,
-               let saved = store.botConfigs.first(where: { $0.id == draft.id }) {
-                ScrollView {
-                    botEditor(saved: saved)
-                        .padding(22)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                VStack(spacing: 10) {
-                    Image(systemName: "bubble.left.and.exclamationmark.bubble.right")
-                        .font(.system(size: 34))
-                        .foregroundStyle(.tertiary)
-                    Text("请在左侧选择或新建一个办公群机器人")
-                        .font(AppFont.body)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func botEditor(saved: BotConfig) -> some View {
@@ -681,8 +823,18 @@ struct DistributionAndBotsView: View {
                     if current.platform.supportsSigningSecret {
                         GridRow {
                             Text("加签密钥 Secret")
-                            SecureField("可选：若机器人开启了「签名校验」请填写 Secret", text: strBinding(\.signingSecret))
-                                .textFieldStyle(.roundedBorder)
+                            VStack(alignment: .leading, spacing: 4) {
+                                RevealableSecretField("可选：若机器人开启了「签名校验」请填写 Secret", text: strBinding(\.signingSecret), defaultRevealed: true)
+                                if current.platform == .dingTalk {
+                                    Text("提示：钉钉安全设置中若同时勾选「自定义关键词」与「加签」，需同时满足两者（建议仅勾选「加签」，或在下方标题/正文模板中加入关键词）。")
+                                        .font(AppFont.captionRegular)
+                                        .foregroundStyle(.secondary)
+                                } else if current.platform == .feishu {
+                                    Text("提示：若飞书机器人同时开启了「自定义关键词」与「签名校验」，需确保标题或正文模板包含关键词（建议仅开启「签名校验」）。")
+                                        .font(AppFont.captionRegular)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                         }
                     }
                     GridRow {
@@ -773,6 +925,7 @@ struct DistributionAndBotsView: View {
                         Label("保存配置", systemImage: "checkmark.circle.fill")
                     }
                     .buttonStyle(.borderedProminent)
+                    .keyboardShortcut("s", modifiers: .command)
                     .disabled(!hasUnsavedChanges && saved.isConfigured)
                 }
             }
@@ -794,5 +947,403 @@ struct DistributionAndBotsView: View {
         store.updateBotConfig(draft)
         draftBot = draft
         store.showToast("已保存群机器人「\(draft.name)」")
+    }
+
+    // MARK: - Multi-Email Notifications (SMTP)
+
+    private var emailsSplitView: some View {
+        VStack(spacing: 0) {
+            if !store.hasAnyConfiguredDistribution {
+                HStack(spacing: 10) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text("邮件通知发送的是分发平台生成的「iOS 在线安装链接与二维码」（不附带过大且 iPhone 无法直接安装的 .ipa 附件）。请先配置并启用至少一个云端分发渠道，打包时即可勾选自动发信。")
+                        .font(AppFont.captionRegular)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("先去配置分发渠道 →") {
+                        selectedSection = 0
+                    }
+                    .buttonStyle(.link)
+                    .font(AppFont.caption)
+                    .fixedSize()
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(Color.orange.opacity(0.08))
+                Divider()
+            }
+
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    if store.emailConfigs.isEmpty {
+                        VStack(spacing: 12) {
+                            Spacer()
+                            Image(systemName: "envelope.badge.shield.half.filled")
+                                .font(.system(size: 34))
+                                .foregroundStyle(.secondary)
+                            Text("尚未配置邮件通知")
+                                .font(AppFont.sectionTitle)
+                            Text("支持配置多个发件箱或收件人群组，上传成功后自动发送含安装链接与二维码的 HTML 发版邮件")
+                                .font(AppFont.secondary)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 18)
+                            VStack(spacing: 8) {
+                                Button("添加 QQ 邮箱通知") {
+                                    let created = store.addEmailConfig(provider: .qq)
+                                    selectedEmailID = created.id
+                                    draftEmail = created
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                Button("添加企业邮箱通知") {
+                                    let created = store.addEmailConfig(provider: .exmailQQ)
+                                    selectedEmailID = created.id
+                                    draftEmail = created
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        List(selection: $selectedEmailID) {
+                            ForEach(store.emailConfigs) { item in
+                                HStack(spacing: 10) {
+                                    Image(systemName: "envelope.fill")
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(.blue)
+                                        .frame(width: 24)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.name)
+                                            .font(AppFont.bodyMedium)
+                                            .lineLimit(1)
+                                        let rcptCount = item.parsedRecipients.count
+                                        let sub = rcptCount > 0 ? "\(item.provider.shortTitle) · \(rcptCount) 位收件人" : item.provider.shortTitle
+                                        Text(sub)
+                                            .font(AppFont.captionRegular)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Circle()
+                                        .fill(item.isConfigured && item.isEnabled ? Color.green : Color.orange)
+                                        .frame(width: 7.5, height: 7.5)
+                                }
+                                .padding(.vertical, 5)
+                                .tag(item.id)
+                                .contextMenu {
+                                    Button("复制发件箱配置") {
+                                        let cloned = store.duplicateEmailConfig(item)
+                                        selectedEmailID = cloned.id
+                                        draftEmail = cloned
+                                    }
+                                    Divider()
+                                    Button("删除配置", role: .destructive) {
+                                        pendingDeleteEmail = item
+                                    }
+                                }
+                            }
+                        }
+                        .listStyle(.inset)
+                    }
+                }
+                .frame(width: 256)
+                .frame(maxHeight: .infinity)
+
+                Divider()
+
+                if let draft = draftEmail,
+                   let saved = store.emailConfigs.first(where: { $0.id == draft.id }) {
+                    ScrollView {
+                        emailEditor(saved: saved)
+                            .padding(22)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "envelope.open")
+                            .font(.system(size: 34))
+                            .foregroundStyle(.tertiary)
+                        Text("请在左侧选择或新建一个邮件通知方案")
+                            .font(AppFont.body)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func emailEditor(saved: EmailNotificationConfig) -> some View {
+        let strBinding: (WritableKeyPath<EmailNotificationConfig, String>) -> Binding<String> = { keyPath in
+            Binding(
+                get: { draftEmail?[keyPath: keyPath] ?? "" },
+                set: { draftEmail?[keyPath: keyPath] = $0 }
+            )
+        }
+        let hasUnsavedChanges = draftEmail != saved
+        let current = draftEmail ?? saved
+        let templateVars = ["{appName}", "{version}", "{build}", "{branch}", "{packType}", "{configuration}", "{ipaSize}", "{duration}", "{changelog}", "{downloadUrl}"]
+
+        return SurfaceCard(padding: 20) {
+            VStack(alignment: .leading, spacing: 16) {
+                SectionHeaderRow(
+                    title: current.name.isEmpty ? "邮件通知方案" : current.name,
+                    subtitle: "上传至云端分发平台后，自动发送含下载按钮与扫码二维码的 HTML 发版邮件",
+                    icon: "envelope.fill"
+                ) {
+                    HStack(spacing: 8) {
+                        Toggle("启用", isOn: Binding(
+                            get: { draftEmail?.isEnabled ?? true },
+                            set: { draftEmail?.isEnabled = $0 }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                        Button {
+                            let cloned = store.duplicateEmailConfig(current)
+                            selectedEmailID = cloned.id
+                            draftEmail = cloned
+                        } label: {
+                            Label("复制配置", systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("复用当前发件箱 SMTP 配置，快速新建另一个收件人群组")
+
+                        Button {
+                            testingEmailID = current.id
+                            Task {
+                                _ = await store.sendTestEmail(current)
+                                testingEmailID = nil
+                            }
+                        } label: {
+                            if testingEmailID == current.id {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Label("发送测试邮件", systemImage: "paperplane.fill")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!current.isConfigured || testingEmailID == current.id)
+                    }
+                    .fixedSize()
+                }
+
+                HStack(spacing: 8) {
+                    StatusPill(text: "发送在线下载链接 + 二维码（不发 .ipa 附件）", icon: "link", tint: .accentColor)
+                    if let warn = current.configurationWarning {
+                        StatusPill(text: warn, icon: "exclamationmark.triangle.fill", tint: .orange)
+                    } else {
+                        StatusPill(text: "配置已就绪 · \(current.parsedRecipients.count) 位收件人", icon: "checkmark.circle.fill", tint: .green)
+                    }
+                    Spacer()
+                }
+
+                Divider()
+
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
+                    GridRow {
+                        Text("方案名称").frame(width: 118, alignment: .leading)
+                        TextField("例如：甲方客户验收邮件组", text: strBinding(\.name))
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    GridRow {
+                        Text("邮箱服务预设")
+                        Picker("", selection: Binding(
+                            get: { draftEmail?.provider ?? .qq },
+                            set: { newProvider in
+                                draftEmail?.provider = newProvider
+                                if newProvider != .custom {
+                                    draftEmail?.smtpHost = newProvider.defaultHost
+                                    draftEmail?.smtpPort = newProvider.defaultPort
+                                    draftEmail?.securityMode = newProvider.defaultSecurity
+                                }
+                            }
+                        )) {
+                            ForEach(EmailProviderPreset.allCases) { p in
+                                Text(p.title).tag(p)
+                            }
+                        }
+                        .labelsHidden()
+                    }
+                    GridRow {
+                        Text("SMTP 服务器")
+                        HStack(spacing: 8) {
+                            TextField("smtp.example.com", text: strBinding(\.smtpHost))
+                                .textFieldStyle(.roundedBorder)
+                                .font(AppFont.mono)
+                            Text("端口")
+                                .font(AppFont.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("465", value: Binding(
+                                get: { draftEmail?.smtpPort ?? 465 },
+                                set: { draftEmail?.smtpPort = $0 }
+                            ), format: .number.grouping(.never))
+                            .textFieldStyle(.roundedBorder)
+                            .font(AppFont.mono)
+                            .frame(width: 68)
+                            Picker("", selection: Binding(
+                                get: { draftEmail?.securityMode ?? .sslTLS },
+                                set: { draftEmail?.securityMode = $0 }
+                            )) {
+                                ForEach(SMTPSecurityMode.allCases) { mode in
+                                    Text(mode.title).tag(mode)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 146)
+                        }
+                    }
+                    GridRow {
+                        Text("发件人邮箱")
+                        HStack(spacing: 8) {
+                            TextField("release@company.com", text: strBinding(\.senderAddress))
+                                .textFieldStyle(.roundedBorder)
+                                .font(AppFont.mono)
+                            TextField("发件人名称（可选）", text: strBinding(\.senderDisplayName))
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 160)
+                        }
+                    }
+                    GridRow {
+                        Text("SMTP 授权码")
+                        VStack(alignment: .leading, spacing: 4) {
+                            RevealableSecretField("输入邮箱 SMTP 授权码 / 客户端专用密码", text: strBinding(\.smtpPassword), defaultRevealed: true)
+                            Text(current.provider.authHint)
+                                .font(AppFont.captionRegular)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    GridRow {
+                        Text("收件人 (To)")
+                        VStack(alignment: .leading, spacing: 3) {
+                            TextField("qa@company.com, pm@company.com（支持逗号 / 分号 / 空格分隔多个邮箱）", text: strBinding(\.recipients))
+                                .textFieldStyle(.roundedBorder)
+                                .font(AppFont.mono)
+                            if !current.parsedRecipients.isEmpty {
+                                Text("已识别 \(current.parsedRecipients.count) 位收件人：\(current.parsedRecipients.joined(separator: "、"))")
+                                    .font(AppFont.captionRegular)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                    }
+                    GridRow {
+                        Text("抄送 (CC)")
+                        TextField("可选：多个邮箱以逗号分隔", text: strBinding(\.ccRecipients))
+                            .textFieldStyle(.roundedBorder)
+                            .font(AppFont.mono)
+                    }
+                    GridRow {
+                        Text("二维码展示")
+                        Toggle("在邮件正文中自动内嵌扫码安装二维码（推荐，电脑看邮件手机直接扫）", isOn: Binding(
+                            get: { draftEmail?.embedQRCode ?? true },
+                            set: { draftEmail?.embedQRCode = $0 }
+                        ))
+                    }
+                }
+                .font(AppFont.body)
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 9) {
+                    Text("邮件主题模板")
+                        .font(AppFont.bodySemibold)
+                    TextField("邮件主题", text: strBinding(\.customSubjectTemplate))
+                        .textFieldStyle(.roundedBorder)
+
+                    Text("邮件正文模板（将自动渲染为精美 HTML 卡片并附带下载按钮）")
+                        .font(AppFont.bodySemibold)
+                        .padding(.top, 4)
+
+                    TextEditor(text: strBinding(\.customBodyTemplate))
+                        .font(AppFont.monoSmall)
+                        .frame(minHeight: 110)
+                        .padding(6)
+                        .scrollContentBackground(.hidden)
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+
+                    Text("点击变量快速追加到正文模板：")
+                        .font(AppFont.captionRegular)
+                        .foregroundStyle(.secondary)
+
+                    FlowChipWrap(items: templateVars) { variable in
+                        Button {
+                            draftEmail?.customBodyTemplate += " \(variable)"
+                        } label: {
+                            Text(variable)
+                                .font(AppFont.monoSmall)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Divider()
+
+                HStack(spacing: 10) {
+                    if hasUnsavedChanges {
+                        StatusPill(text: "有未保存的修改", icon: "pencil.circle.fill", tint: .orange)
+                    } else if current.isConfigured {
+                        StatusPill(text: "配置已保存", icon: "checkmark.circle.fill", tint: .green)
+                    } else {
+                        StatusPill(text: current.configurationWarning ?? "待完善必填参数", icon: "exclamationmark.circle", tint: .orange)
+                    }
+
+                    Spacer()
+
+                    Button(role: .destructive) {
+                        pendingDeleteEmail = saved
+                    } label: {
+                        Label("删除配置", systemImage: "trash")
+                    }
+                    .buttonStyle(.bordered)
+
+                    if hasUnsavedChanges {
+                        Button("还原修改") {
+                            draftEmail = saved
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    Button {
+                        saveDraftEmail()
+                    } label: {
+                        Label("保存配置", systemImage: "checkmark.circle.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut("s", modifiers: .command)
+                    .disabled(!hasUnsavedChanges && saved.isConfigured)
+                }
+            }
+        }
+    }
+
+    private func saveDraftEmail() {
+        guard var draft = draftEmail else { return }
+        let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            store.showToast("请填写邮件通知方案名称", isError: true)
+            return
+        }
+        draft.name = trimmedName
+        if let warning = draft.configurationWarning {
+            store.showToast("无法保存：\(warning)", isError: true)
+            return
+        }
+        store.updateEmailConfig(draft)
+        draftEmail = draft
+        store.showToast("已保存邮件通知方案「\(draft.name)」")
     }
 }

@@ -17,6 +17,7 @@ struct BuildHistoryView: View {
     @State private var redistributingRecord: BuildRecord?
     @State private var selectedRedistID: UUID?
     @State private var selectedRedistBotIDs: Set<UUID> = []
+    @State private var selectedRedistEmailIDs: Set<UUID> = []
     @State private var redistChangelog: String = ""
 
     private var records: [BuildRecord] {
@@ -58,7 +59,7 @@ struct BuildHistoryView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(store.buildHistory.isEmpty)
+                    .disabled(store.buildHistory.isEmpty && store.toolchainInfo.managedVaultSizeBytes == 0)
 
                     Button {
                         store.openManagedVaultFolder()
@@ -164,6 +165,7 @@ struct BuildHistoryView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(item: $inspectingLogRecord) { rec in
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
@@ -228,22 +230,44 @@ struct BuildHistoryView: View {
         .sheet(isPresented: $showPruneSheet) {
             VaultPruneSheet(store: store)
         }
+        .onAppear {
+            store.refreshManagedVaultSize()
+        }
         .confirmationDialog(
-            scopeAllProjects || project == nil ? "确认清空全部工程的构建历史记录？" : "确认清空当前工程的构建历史记录？",
+            scopeAllProjects || project == nil ? "选择清空全部工程构建历史的方式" : "选择清空当前工程构建历史的方式",
             isPresented: $showClearConfirm,
             titleVisibility: .visible
         ) {
-            Button("确认清空记录（保留沙盒 IPA 文件）", role: .destructive) {
-                if scopeAllProjects || project == nil {
-                    store.clearAllHistory()
-                } else {
-                    store.clearHistoryForSelectedProject()
+            let scopeTargets = (scopeAllProjects || project == nil) ? store.buildHistory : store.historyForSelectedProject()
+            let reclaimBytes = store.computeReclaimableBytes(for: scopeTargets)
+
+            if reclaimBytes > 0 {
+                Button("清空记录并彻底删除 IPA / dSYM（释放 \(FormatHelper.bytes(reclaimBytes))）", role: .destructive) {
+                    if scopeAllProjects || project == nil {
+                        store.clearAllHistory(deleteFiles: true)
+                    } else {
+                        store.clearHistoryForSelectedProject(deleteFiles: true)
+                    }
                 }
-                store.showToast("已清空历史记录列表")
             }
+
+            Button("仅清空历史记录（保留沙盒 IPA 文件）", role: reclaimBytes > 0 ? nil : .destructive) {
+                if scopeAllProjects || project == nil {
+                    store.clearAllHistory(deleteFiles: false)
+                } else {
+                    store.clearHistoryForSelectedProject(deleteFiles: false)
+                }
+            }
+
             Button("取消", role: .cancel) {}
         } message: {
-            Text("该操作仅清空历史记录列表，不会删除已归档的 IPA 与 dSYM 文件；如需释放磁盘空间请使用「智能清理」。")
+            let scopeTargets = (scopeAllProjects || project == nil) ? store.buildHistory : store.historyForSelectedProject()
+            let reclaimBytes = store.computeReclaimableBytes(for: scopeTargets)
+            if reclaimBytes > 0 {
+                Text("当前范围内共有 \(scopeTargets.count) 条记录，对应沙盒 IPA / dSYM 共占用 \(FormatHelper.bytes(reclaimBytes))。可选择彻底删除文件释放磁盘空间，或仅清除列表并保留沙盒产物。")
+            } else {
+                Text("当前范围内共有 \(scopeTargets.count) 条历史记录（无残留本地 IPA 文件），确认后将立即清空列表。")
+            }
         }
     }
 
@@ -304,32 +328,67 @@ struct BuildHistoryView: View {
                         .lineLimit(3)
                 }
 
-                if !record.distributionOutcomes.isEmpty {
-                    HStack(spacing: 8) {
-                        ForEach(record.distributionOutcomes) { out in
-                            HStack(spacing: 4) {
-                                Image(systemName: out.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                    .foregroundStyle(out.succeeded ? .green : .red)
-                                Text(out.profileName)
-                                if let link = out.downloadURL, !link.isEmpty {
-                                    Button("复制链接") {
-                                        ClipboardHelper.copy(link)
-                                        store.showToast("已复制分发链接")
+                if !record.distributionOutcomes.isEmpty || !record.botOutcomes.isEmpty || !record.emailOutcomes.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !record.distributionOutcomes.isEmpty {
+                            HStack(spacing: 8) {
+                                ForEach(record.distributionOutcomes) { out in
+                                    HStack(spacing: 4) {
+                                        Image(systemName: out.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                            .foregroundStyle(out.succeeded ? .green : .red)
+                                        Text(out.profileName)
+                                        if let link = out.downloadURL, !link.isEmpty {
+                                            Button("复制链接") {
+                                                ClipboardHelper.copy(link)
+                                                store.showToast("已复制分发链接")
+                                            }
+                                            .buttonStyle(.link)
+                                            Button {
+                                                qrPreviewURL = link
+                                            } label: {
+                                                Image(systemName: "qrcode")
+                                            }
+                                            .buttonStyle(.borderless)
+                                            .help("查看二维码")
+                                        }
                                     }
-                                    .buttonStyle(.link)
-                                    Button {
-                                        qrPreviewURL = link
-                                    } label: {
-                                        Image(systemName: "qrcode")
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .help("查看二维码")
+                                    .font(.system(size: 11.5))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
                                 }
                             }
-                            .font(.system(size: 11.5))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+                        }
+
+                        if !record.botOutcomes.isEmpty || !record.emailOutcomes.isEmpty {
+                            FlowLayout(spacing: 6) {
+                                ForEach(record.botOutcomes) { botOut in
+                                    HStack(spacing: 4) {
+                                        Image(systemName: botOut.succeeded ? "bell.badge.fill" : "exclamationmark.triangle.fill")
+                                            .foregroundStyle(botOut.succeeded ? .green : .orange)
+                                        Text(botOut.succeeded ? "\(botOut.botName)：已推送" : "\(botOut.botName)：\(botOut.message)")
+                                            .lineLimit(2)
+                                    }
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(botOut.succeeded ? Color.secondary : Color.orange)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background((botOut.succeeded ? Color.primary : Color.orange).opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+                                }
+                                ForEach(record.emailOutcomes) { emailOut in
+                                    HStack(spacing: 4) {
+                                        Image(systemName: emailOut.succeeded ? "envelope.badge.fill" : "exclamationmark.triangle.fill")
+                                            .foregroundStyle(emailOut.succeeded ? .blue : .orange)
+                                        Text("\(emailOut.configName)：\(emailOut.message)")
+                                            .lineLimit(2)
+                                    }
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(emailOut.succeeded ? Color.secondary : Color.orange)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background((emailOut.succeeded ? Color.blue : Color.orange).opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+                                }
+                            }
                         }
                     }
                 }
@@ -385,6 +444,17 @@ struct BuildHistoryView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
 
+                            if store.previousSucceededRecord(before: record) != nil {
+                                Button {
+                                    store.compareHistoryRecordWithPrevious(record)
+                                } label: {
+                                    Label("与上次对比", systemImage: "arrow.left.arrow.right")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("在 IPA 体检仪中对比该包与上一次成功构建的体积、权限与签名差异")
+                            }
+
                             Button {
                                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: ipa)])
                             } label: {
@@ -394,17 +464,28 @@ struct BuildHistoryView: View {
                             .controlSize(.small)
                         }
 
+                        if store.projects.contains(where: { $0.id == record.projectID }) {
+                            Button {
+                                store.applyBuildRecordConfig(record)
+                            } label: {
+                                Label("复用配置", systemImage: "arrow.uturn.backward.circle")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("恢复该次构建的 Scheme、配置环境与打包类型，并跳转至打包页")
+                        }
+
                         let hasCloudDist = record.primaryDownloadURL != nil
                             || record.distributionOutcomes.contains(where: { $0.platform == .testFlight && $0.succeeded })
                         Button {
                             Task { await store.resendBotNotifications(for: record) }
                         } label: {
-                            Label("群通知", systemImage: "paperplane")
+                            Label("重发通知", systemImage: "paperplane")
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(!hasCloudDist)
-                        .help(hasCloudDist ? "重新推送带在线安装链接的群机器人卡片" : "该历史产物仅本地归档、暂无在线安装链接，请先点击「补传分发」")
+                        .help(hasCloudDist ? "重新推送带在线安装链接的群机器人卡片与发版邮件" : "该历史产物仅本地归档、暂无在线安装链接，请先点击「补传分发」")
 
                         Button {
                             inspectingLogRecord = record
@@ -417,12 +498,13 @@ struct BuildHistoryView: View {
 
                     Spacer(minLength: 6)
 
+                    let dsymExists = record.dsymZipPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
                     Menu {
-                        Button("仅移除历史记录") {
+                        Button("仅移除历史记录（保留沙盒文件）") {
                             store.deleteHistoryRecord(id: record.id, deleteFile: false)
                         }
-                        if fileExists {
-                            Button("删除记录并清理 IPA / dSYM", role: .destructive) {
+                        if fileExists || dsymExists {
+                            Button("删除记录并彻底删除 IPA / dSYM", role: .destructive) {
                                 store.deleteHistoryRecord(id: record.id, deleteFile: true)
                             }
                         }
@@ -444,8 +526,10 @@ struct BuildHistoryView: View {
         selectedRedistID = compatible.first?.id
         if let proj = store.projects.first(where: { $0.id == record.projectID }) {
             selectedRedistBotIDs = Set(proj.selectedBotIDs)
+            selectedRedistEmailIDs = Set(proj.selectedEmailIDs)
         } else {
             selectedRedistBotIDs = []
+            selectedRedistEmailIDs = []
         }
         redistributingRecord = record
     }
@@ -455,6 +539,7 @@ struct BuildHistoryView: View {
             $0.isEnabled && $0.isConfigured && $0.platform.compatibility(with: record.packagingType).compatible
         }
         let configuredBots = store.botConfigs.filter { $0.isEnabled && $0.isConfigured }
+        let configuredEmails = store.emailConfigs.filter { $0.isEnabled && $0.isConfigured }
 
         return VStack(alignment: .leading, spacing: 15) {
             VStack(alignment: .leading, spacing: 3) {
@@ -474,7 +559,7 @@ struct BuildHistoryView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle")
                             .foregroundStyle(.orange)
-                        Text("暂无与「\(record.packagingType.title)」兼容且已配置的分发渠道，请先前往「分发与机器人」添加并保存。")
+                        Text("暂无与「\(record.packagingType.title)」兼容且已配置的分发渠道，请先前往「分发与通知」添加并保存。")
                             .font(AppFont.secondary)
                             .foregroundStyle(.secondary)
                     }
@@ -507,7 +592,7 @@ struct BuildHistoryView: View {
                 }
             }
 
-            if !configuredBots.isEmpty {
+            if !configuredBots.isEmpty && !compatibleDists.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("上传成功后同时通知群机器人（可选）")
                         .font(AppFont.bodySemibold)
@@ -533,6 +618,41 @@ struct BuildHistoryView: View {
                                         .fill(selected ? Color.green.opacity(0.15) : Color.primary.opacity(0.05))
                                 )
                                 .foregroundStyle(selected ? Color.green : Color.primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            if !configuredEmails.isEmpty && !compatibleDists.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("上传成功后同时发送发版邮件（可选）")
+                        .font(AppFont.bodySemibold)
+                    FlowLayout(spacing: 8) {
+                        ForEach(configuredEmails) { email in
+                            let selected = selectedRedistEmailIDs.contains(email.id)
+                            Button {
+                                if selected {
+                                    selectedRedistEmailIDs.remove(email.id)
+                                } else {
+                                    selectedRedistEmailIDs.insert(email.id)
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: selected ? "checkmark.square.fill" : "square")
+                                    Image(systemName: "envelope.fill")
+                                        .font(.system(size: 11))
+                                    Text(email.name)
+                                }
+                                .font(AppFont.bodyMedium)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(selected ? Color.blue.opacity(0.15) : Color.primary.opacity(0.05))
+                                )
+                                .foregroundStyle(selected ? Color.blue : Color.primary)
                             }
                             .buttonStyle(.plain)
                         }
@@ -575,6 +695,7 @@ struct BuildHistoryView: View {
                             recordID: record.id,
                             distributionID: distID,
                             botIDs: Array(selectedRedistBotIDs),
+                            emailIDs: Array(selectedRedistEmailIDs),
                             changelog: redistChangelog
                         )
                         if outcome.succeeded {

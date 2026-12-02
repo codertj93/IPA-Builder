@@ -81,18 +81,19 @@ nonisolated enum BotNotifierService {
 
     // MARK: - 飞书群机器人 (Interactive Card + Optional HMAC-SHA256 Sign)
 
-    private static func sendFeishu(bot: BotConfig, webhook: String, context: BotMessageContext) async throws -> BotNotificationOutcome {
-        guard let url = URL(string: webhook) else {
-            return BotNotificationOutcome(botName: bot.name, platform: .feishu, succeeded: false, message: "无效的飞书 Webhook")
-        }
-
+    static func buildFeishuPayload(
+        bot: BotConfig,
+        context: BotMessageContext,
+        timestamp: String? = nil
+    ) -> [String: Any] {
         let title = context.render(bot.customTitleTemplate)
         var bodyMd = context.render(bot.customBodyTemplate)
-        if bot.mentionAll {
-            bodyMd += "\n\n<at id=all></at>"
-        }
+            .replacingOccurrences(of: "\r\n", with: "\n")
         if !context.succeeded, let err = context.errorSummary, !err.isEmpty {
             bodyMd += "\n\n**失败原因**：\(err)"
+        }
+        if bot.mentionAll {
+            bodyMd += "\n\n<at id=all></at>"
         }
 
         var elements: [[String: Any]] = [
@@ -140,63 +141,83 @@ nonisolated enum BotNotifierService {
 
         let secret = bot.signingSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         if !secret.isEmpty {
-            let timestamp = String(Int(Date().timeIntervalSince1970))
-            let stringToSign = "\(timestamp)\n\(secret)"
+            let ts = timestamp ?? String(Int(Date().timeIntervalSince1970))
+            let stringToSign = "\(ts)\n\(secret)"
             let key = SymmetricKey(data: Data(stringToSign.utf8))
             let mac = HMAC<SHA256>.authenticationCode(for: Data(), using: key)
-            payload["timestamp"] = timestamp
+            payload["timestamp"] = ts
             payload["sign"] = Data(mac).base64EncodedString()
         }
+        return payload
+    }
 
+    private static func sendFeishu(bot: BotConfig, webhook: String, context: BotMessageContext) async throws -> BotNotificationOutcome {
+        guard let url = URL(string: webhook) else {
+            return BotNotificationOutcome(botName: bot.name, platform: .feishu, succeeded: false, message: "无效的飞书 Webhook")
+        }
+
+        let payload = buildFeishuPayload(bot: bot, context: context)
         let (status, data) = try await postJSON(payload, to: url)
         if (200...299).contains(status),
-           let resp = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let code = (resp["code"] as? Int) ?? (resp["StatusCode"] as? Int) ?? 0
+           let resp = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let code = (resp["code"] as? Int) ?? (resp["StatusCode"] as? Int) {
             if code == 0 {
                 return BotNotificationOutcome(botName: bot.name, platform: .feishu, succeeded: true, message: "飞书消息发送成功")
             }
             let msg = (resp["msg"] as? String) ?? (resp["StatusMessage"] as? String) ?? "code=\(code)"
-            return BotNotificationOutcome(botName: bot.name, platform: .feishu, succeeded: false, message: "飞书返回错误：\(msg)")
+            if code == 19021 || msg.lowercased().contains("sign") {
+                return BotNotificationOutcome(
+                    botName: bot.name,
+                    platform: .feishu,
+                    succeeded: false,
+                    message: "飞书加签校验失败：请检查「加签密钥 Secret」是否与飞书机器人「签名校验」配置完全一致"
+                )
+            }
+            if code == 19024 || msg.lowercased().contains("key word") || msg.contains("关键词") {
+                return BotNotificationOutcome(
+                    botName: bot.name,
+                    platform: .feishu,
+                    succeeded: false,
+                    message: "飞书拒绝推送（关键词不匹配）：请在标题/正文模板中加入飞书机器人设置的自定义关键词，或关闭关键词仅保留签名校验"
+                )
+            }
+            return BotNotificationOutcome(botName: bot.name, platform: .feishu, succeeded: false, message: "飞书返回错误：\(msg) (code=\(code))")
         }
-        return BotNotificationOutcome(botName: bot.name, platform: .feishu, succeeded: false, message: "HTTP \(status)")
+        return BotNotificationOutcome(botName: bot.name, platform: .feishu, succeeded: false, message: formatHTTPError(platform: "飞书", status: status, data: data))
     }
 
     // MARK: - 钉钉群机器人 (ActionCard / Markdown + Optional HMAC-SHA256 Sign)
 
-    private static func sendDingTalk(bot: BotConfig, webhook: String, context: BotMessageContext) async throws -> BotNotificationOutcome {
-        var finalURLString = webhook
-        let secret = bot.signingSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !secret.isEmpty {
-            let timestampMs = String(Int64(Date().timeIntervalSince1970 * 1000))
-            let stringToSign = "\(timestampMs)\n\(secret)"
-            let key = SymmetricKey(data: Data(secret.utf8))
-            let mac = HMAC<SHA256>.authenticationCode(for: Data(stringToSign.utf8), using: key)
-            let base64 = Data(mac).base64EncodedString()
-            var allowed = CharacterSet.urlQueryAllowed
-            allowed.remove(charactersIn: "+/=")
-            let encodedSign = base64.addingPercentEncoding(withAllowedCharacters: allowed) ?? base64
-            let separator = finalURLString.contains("?") ? "&" : "?"
-            finalURLString += "\(separator)timestamp=\(timestampMs)&sign=\(encodedSign)"
-        }
+    static func buildDingTalkSignedURL(webhook: String, secret: String, timestampMs: String? = nil) -> String {
+        let trimmedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSecret.isEmpty else { return webhook }
+        let ts = timestampMs ?? String(Int64(Date().timeIntervalSince1970 * 1000))
+        let stringToSign = "\(ts)\n\(trimmedSecret)"
+        let key = SymmetricKey(data: Data(trimmedSecret.utf8))
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(stringToSign.utf8), using: key)
+        let base64 = Data(mac).base64EncodedString()
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "+/=")
+        let encodedSign = base64.addingPercentEncoding(withAllowedCharacters: allowed) ?? base64
+        let separator = webhook.contains("?") ? "&" : "?"
+        return "\(webhook)\(separator)timestamp=\(ts)&sign=\(encodedSign)"
+    }
 
-        guard let url = URL(string: finalURLString) else {
-            return BotNotificationOutcome(botName: bot.name, platform: .dingTalk, succeeded: false, message: "钉钉 Webhook URL 拼接失败")
-        }
-
+    static func buildDingTalkPayload(bot: BotConfig, context: BotMessageContext) -> [String: Any] {
         let title = context.render(bot.customTitleTemplate)
-        var text = "### \(title)\n\n" + context.render(bot.customBodyTemplate)
+        let renderedBody = formatDingTalkMarkdown(context.render(bot.customBodyTemplate))
+        var text = "### \(title)\n\n" + renderedBody
         if !context.succeeded, let err = context.errorSummary, !err.isEmpty {
             text += "\n\n**失败原因**：\(err)"
         }
 
         let mobiles = bot.mentionMobiles
             .split(whereSeparator: { $0 == "," || $0 == " " || $0 == "，" })
-            .map(String.init)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        let payload: [String: Any]
         if let link = context.downloadURL, !link.isEmpty, !bot.mentionAll && mobiles.isEmpty {
-            payload = [
+            return [
                 "msgtype": "actionCard",
                 "actionCard": [
                     "title": title,
@@ -210,7 +231,11 @@ nonisolated enum BotNotifierService {
             if let link = context.downloadURL, !link.isEmpty {
                 text += "\n\n[点击下载安装包](\(link))"
             }
-            payload = [
+            // 钉钉官方要求：markdown 消息 @指定手机号 时，正文中也必须显式包含 @手机号 才会高亮并触发提醒
+            if !mobiles.isEmpty {
+                text += "\n\n" + mobiles.map { "@\($0)" }.joined(separator: " ")
+            }
+            return [
                 "msgtype": "markdown",
                 "markdown": [
                     "title": title,
@@ -222,87 +247,169 @@ nonisolated enum BotNotifierService {
                 ]
             ]
         }
+    }
 
+    private static func sendDingTalk(bot: BotConfig, webhook: String, context: BotMessageContext) async throws -> BotNotificationOutcome {
+        let finalURLString = buildDingTalkSignedURL(webhook: webhook, secret: bot.signingSecret)
+        guard let url = URL(string: finalURLString) else {
+            return BotNotificationOutcome(botName: bot.name, platform: .dingTalk, succeeded: false, message: "钉钉 Webhook URL 拼接失败")
+        }
+
+        let payload = buildDingTalkPayload(bot: bot, context: context)
         let (status, data) = try await postJSON(payload, to: url)
         if (200...299).contains(status),
-           let resp = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let errcode = resp["errcode"] as? Int ?? -1
+           let resp = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let errcode = resp["errcode"] as? Int {
             if errcode == 0 {
                 return BotNotificationOutcome(botName: bot.name, platform: .dingTalk, succeeded: true, message: "钉钉消息发送成功")
             }
             let errmsg = resp["errmsg"] as? String ?? "errcode=\(errcode)"
+            if errmsg.contains("关键词") || errmsg.lowercased().contains("keywords") {
+                return BotNotificationOutcome(
+                    botName: bot.name,
+                    platform: .dingTalk,
+                    succeeded: false,
+                    message: "钉钉拒绝推送（关键词不匹配）：请在消息标题/正文模板中加入机器人设置的自定义关键词，或在钉钉机器人安全设置中取消「自定义关键词」（仅保留「加签」）"
+                )
+            }
+            if errmsg.lowercased().contains("sign not match") || errmsg.contains("签名") {
+                return BotNotificationOutcome(
+                    botName: bot.name,
+                    platform: .dingTalk,
+                    succeeded: false,
+                    message: "钉钉加签校验失败：请检查「加签密钥 Secret」(SEC...) 是否与钉钉机器人设置完全一致"
+                )
+            }
             return BotNotificationOutcome(botName: bot.name, platform: .dingTalk, succeeded: false, message: "钉钉返回错误：\(errmsg)")
         }
-        return BotNotificationOutcome(botName: bot.name, platform: .dingTalk, succeeded: false, message: "HTTP \(status)")
+        return BotNotificationOutcome(botName: bot.name, platform: .dingTalk, succeeded: false, message: formatHTTPError(platform: "钉钉", status: status, data: data))
     }
 
-    // MARK: - 企业微信群机器人 (WeCom Markdown)
+    /// 钉钉 Markdown / ActionCard 严格遵循 CommonMark 规则：单个 `\n` 会被折叠为空格，
+    /// 必须在每行末尾补齐两个空格（`  \n`）才能在 macOS / iOS / Android 钉钉客户端稳定换行展示。
+    static func formatDingTalkMarkdown(_ raw: String) -> String {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        return lines.enumerated().map { idx, line in
+            let trimmedEnd = line.replacingOccurrences(of: #"[ \t]+$"#, with: "", options: .regularExpression)
+            guard idx < lines.count - 1 else { return trimmedEnd }
+            if trimmedEnd.isEmpty { return "" }
+            return trimmedEnd + "  "
+        }.joined(separator: "\n")
+    }
 
-    private static func sendWeCom(bot: BotConfig, webhook: String, context: BotMessageContext) async throws -> BotNotificationOutcome {
-        guard let url = URL(string: webhook) else {
-            return BotNotificationOutcome(botName: bot.name, platform: .weCom, succeeded: false, message: "无效的企业微信 Webhook")
-        }
+    // MARK: - 企业微信群机器人 (WeCom Markdown + Optional @all Text Ping)
 
+    static func buildWeComPayloads(bot: BotConfig, context: BotMessageContext) -> (markdownPayload: [String: Any], mentionAllTextPayload: [String: Any]?) {
         let title = context.render(bot.customTitleTemplate)
-        var content = "## \(title)\n" + context.render(bot.customBodyTemplate)
+        var body = "## \(title)\n" + context.render(bot.customBodyTemplate)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+        if !context.succeeded, let err = context.errorSummary, !err.isEmpty {
+            body += "\n\n> **失败原因**：\(err)"
+        }
+        let linkSuffix: String
         if let link = context.downloadURL, !link.isEmpty {
-            content += "\n\n[点击下载 / 查看安装包](\(link))"
+            linkSuffix = "\n\n[点击下载 / 查看安装包](\(link))"
+        } else {
+            linkSuffix = ""
         }
 
-        let payload: [String: Any] = [
+        // 企业微信 markdown.content 严格限制 <= 4096 UTF-8 字节；超限时安全按字节截断正文并保留底部下载链接
+        let maxTotalBytes = 3950
+        let suffixBytes = linkSuffix.utf8.count
+        let budget = max(256, maxTotalBytes - suffixBytes)
+        let safeBody = truncateUTF8(body, maxBytes: budget)
+        let content = safeBody + linkSuffix
+
+        let mdPayload: [String: Any] = [
             "msgtype": "markdown",
             "markdown": [
                 "content": content
             ]
         ]
 
-        let (status, data) = try await postJSON(payload, to: url)
+        // 企业微信官方规范：markdown 消息不支持 @all 强提醒，仅 text 消息的 mentioned_list: ["@all"] 生效
+        let pingPayload: [String: Any]? = bot.mentionAll ? [
+            "msgtype": "text",
+            "text": [
+                "content": "📢 \(context.appName) v\(context.version) (\(context.buildNumber)) 已完成打包分发，请查看上方安装卡片。",
+                "mentioned_list": ["@all"]
+            ]
+        ] : nil
+
+        return (mdPayload, pingPayload)
+    }
+
+    private static func sendWeCom(bot: BotConfig, webhook: String, context: BotMessageContext) async throws -> BotNotificationOutcome {
+        guard let url = URL(string: webhook) else {
+            return BotNotificationOutcome(botName: bot.name, platform: .weCom, succeeded: false, message: "无效的企业微信 Webhook")
+        }
+
+        let (mdPayload, pingPayload) = buildWeComPayloads(bot: bot, context: context)
+        let (status, data) = try await postJSON(mdPayload, to: url)
         if (200...299).contains(status),
-           let resp = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let errcode = resp["errcode"] as? Int ?? -1
+           let resp = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let errcode = resp["errcode"] as? Int {
             if errcode == 0 {
+                if let pingPayload {
+                    _ = try? await postJSON(pingPayload, to: url)
+                }
                 return BotNotificationOutcome(botName: bot.name, platform: .weCom, succeeded: true, message: "企业微信消息发送成功")
             }
             let errmsg = resp["errmsg"] as? String ?? "errcode=\(errcode)"
-            return BotNotificationOutcome(botName: bot.name, platform: .weCom, succeeded: false, message: "企业微信返回错误：\(errmsg)")
+            if errcode == 93000 || errmsg.lowercased().contains("invalid webhook") {
+                return BotNotificationOutcome(botName: bot.name, platform: .weCom, succeeded: false, message: "企业微信 Webhook key 无效或机器人已被移除，请核对地址")
+            }
+            if errcode == 45009 {
+                return BotNotificationOutcome(botName: bot.name, platform: .weCom, succeeded: false, message: "企业微信触发频率限制（每分钟最多 20 条），请稍后重试")
+            }
+            return BotNotificationOutcome(botName: bot.name, platform: .weCom, succeeded: false, message: "企业微信返回错误：\(errmsg) (errcode=\(errcode))")
         }
-        return BotNotificationOutcome(botName: bot.name, platform: .weCom, succeeded: false, message: "HTTP \(status)")
+        return BotNotificationOutcome(botName: bot.name, platform: .weCom, succeeded: false, message: formatHTTPError(platform: "企业微信", status: status, data: data))
     }
 
     // MARK: - Slack Incoming Webhook
+
+    static func buildSlackPayload(bot: BotConfig, context: BotMessageContext) -> [String: Any] {
+        let title = context.render(bot.customTitleTemplate)
+        let renderedBody = context.render(bot.customBodyTemplate)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "**", with: "*")
+        var text = "*\(title)*\n\(renderedBody)"
+        if !context.succeeded, let err = context.errorSummary, !err.isEmpty {
+            text += "\n\n*失败原因*：\(err)"
+        }
+        if let link = context.downloadURL, !link.isEmpty {
+            text += "\n\n<\(link)|立即下载 / 查看安装包>"
+        }
+        if bot.mentionAll {
+            text = "<!channel>\n" + text
+        }
+        return ["text": text]
+    }
 
     private static func sendSlack(bot: BotConfig, webhook: String, context: BotMessageContext) async throws -> BotNotificationOutcome {
         guard let url = URL(string: webhook) else {
             return BotNotificationOutcome(botName: bot.name, platform: .slack, succeeded: false, message: "无效的 Slack Webhook")
         }
 
-        let title = context.render(bot.customTitleTemplate)
-        var text = "*\(title)*\n" + context.render(bot.customBodyTemplate).replacingOccurrences(of: "**", with: "*")
-        if let link = context.downloadURL, !link.isEmpty {
-            text += "\n<\(link)|Download / Open Build>"
-        }
-
-        let payload: [String: Any] = ["text": text]
-        let (status, _) = try await postJSON(payload, to: url)
+        let payload = buildSlackPayload(bot: bot, context: context)
+        let (status, data) = try await postJSON(payload, to: url)
         let ok = (200...299).contains(status)
         return BotNotificationOutcome(
             botName: bot.name,
             platform: .slack,
             succeeded: ok,
-            message: ok ? "Slack 消息发送成功" : "Slack 返回 HTTP \(status)"
+            message: ok ? "Slack 消息发送成功" : formatHTTPError(platform: "Slack", status: status, data: data)
         )
     }
 
     // MARK: - Generic JSON Webhook
 
-    private static func sendGenericWebhook(bot: BotConfig, webhook: String, context: BotMessageContext) async throws -> BotNotificationOutcome {
-        guard let url = URL(string: webhook) else {
-            return BotNotificationOutcome(botName: bot.name, platform: .customWebhook, succeeded: false, message: "无效的 Webhook URL")
-        }
-
-        let payload: [String: Any] = [
+    static func buildGenericWebhookPayload(bot: BotConfig, context: BotMessageContext) -> [String: Any] {
+        [
             "title": context.render(bot.customTitleTemplate),
-            "body": context.render(bot.customBodyTemplate),
+            "body": context.render(bot.customBodyTemplate).replacingOccurrences(of: "\r\n", with: "\n"),
             "appName": context.appName,
             "bundleId": context.bundleID,
             "version": context.version,
@@ -314,17 +421,52 @@ nonisolated enum BotNotifierService {
             "duration": context.duration,
             "changelog": context.changelog,
             "downloadUrl": context.downloadURL ?? "",
-            "succeeded": context.succeeded
+            "succeeded": context.succeeded,
+            "errorSummary": context.errorSummary ?? "",
+            "mentionAll": bot.mentionAll,
+            "timestamp": ISO8601DateFormatter().string(from: Date())
         ]
+    }
 
-        let (status, _) = try await postJSON(payload, to: url)
+    private static func sendGenericWebhook(bot: BotConfig, webhook: String, context: BotMessageContext) async throws -> BotNotificationOutcome {
+        guard let url = URL(string: webhook) else {
+            return BotNotificationOutcome(botName: bot.name, platform: .customWebhook, succeeded: false, message: "无效的 Webhook URL")
+        }
+
+        let payload = buildGenericWebhookPayload(bot: bot, context: context)
+        let (status, data) = try await postJSON(payload, to: url)
         let ok = (200...299).contains(status)
         return BotNotificationOutcome(
             botName: bot.name,
             platform: .customWebhook,
             succeeded: ok,
-            message: ok ? "Webhook 推送成功 (HTTP \(status))" : "Webhook 推送失败 (HTTP \(status))"
+            message: ok ? "Webhook 推送成功 (HTTP \(status))" : formatHTTPError(platform: "Webhook", status: status, data: data)
         )
+    }
+
+    static func truncateUTF8(_ string: String, maxBytes: Int) -> String {
+        guard string.utf8.count > maxBytes else { return string }
+        let ellipsis = "\n...(内容过长已截断)"
+        let limit = max(0, maxBytes - ellipsis.utf8.count)
+        var result = ""
+        var used = 0
+        for ch in string {
+            let bytes = String(ch).utf8.count
+            if used + bytes > limit { break }
+            result.append(ch)
+            used += bytes
+        }
+        return result + ellipsis
+    }
+
+    private static func formatHTTPError(platform: String, status: Int, data: Data) -> String {
+        let body = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !body.isEmpty {
+            let snippet = String(body.prefix(120))
+            return "\(platform)返回 HTTP \(status)：\(snippet)"
+        }
+        return "\(platform)返回 HTTP \(status)"
     }
 
     private static func postJSON(_ body: [String: Any], to url: URL) async throws -> (Int, Data) {

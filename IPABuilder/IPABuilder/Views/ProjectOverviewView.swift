@@ -56,6 +56,7 @@ struct ProjectOverviewView: View {
             }
             .padding(22)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(isPresented: $showVersionEditor) {
             versionEditorSheet
         }

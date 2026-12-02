@@ -67,6 +67,7 @@ struct IPAInspectorView: View {
             }
             .padding(22)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedIPA(providers)
         }
@@ -197,17 +198,27 @@ struct IPAInspectorView: View {
                 Spacer()
 
                 VStack(alignment: .trailing, spacing: 8) {
-                    Button {
-                        installTarget = DeviceInstallTarget(
-                            ipaPath: result.ipaPath,
-                            displayName: result.fileName,
-                            isAppStoreBuild: result.profileType == .appStore
-                        )
-                    } label: {
-                        Label("安装到已连接真机", systemImage: "iphone.and.arrow.forward")
-                            .font(AppFont.bodyMedium)
+                    if result.profileType == .appStore {
+                        Button {} label: {
+                            Label("App Store 包不可侧载", systemImage: "nosign")
+                                .font(AppFont.bodyMedium)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(true)
+                        .help("App Store / TestFlight 签名包受苹果系统限制无法直接安装到真机，请通过 TestFlight 分发")
+                    } else {
+                        Button {
+                            installTarget = DeviceInstallTarget(
+                                ipaPath: result.ipaPath,
+                                displayName: result.fileName,
+                                isAppStoreBuild: false
+                            )
+                        } label: {
+                            Label("安装到已连接真机", systemImage: "iphone.and.arrow.forward")
+                                .font(AppFont.bodyMedium)
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
 
                     HStack(spacing: 8) {
                         let comparableHistory = store.buildHistory.filter { rec in

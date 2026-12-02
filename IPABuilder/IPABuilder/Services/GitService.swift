@@ -324,6 +324,278 @@ nonisolated enum GitService {
         }
     }
 
+    struct SmartChangelogResult: Sendable, Equatable {
+        var text: String
+        var includedCount: Int
+        var filteredCount: Int
+        var scopeLabel: String
+    }
+
+    /// 智能增量生成更新说明（简洁高信噪比）：
+    /// 1) 优先仅提取「自上次成功打包 Commit」以来的增量变更；
+    /// 2) 其次提取「自最近 Tag」以来的变更（若超过 15 条说明 Tag 过旧，自动收敛到最近一次开发窗口）；
+    /// 3) 自动过滤 Merge / chore / docs / style / wip / 重复提交等噪音，去除 Commit 哈希与英文前缀，提炼最多 6 条最核心变更。
+    static func generateSmartChangelog(
+        at repoPath: String,
+        sinceCommitHash: String? = nil,
+        maxItems: Int = 6
+    ) async -> String {
+        let res = await generateSmartChangelogDetailed(
+            at: repoPath,
+            sinceCommitHash: sinceCommitHash,
+            maxItems: maxItems
+        )
+        return res.text
+    }
+
+    static func generateSmartChangelogDetailed(
+        at repoPath: String,
+        sinceCommitHash: String? = nil,
+        maxItems: Int = 6
+    ) async -> SmartChangelogResult {
+        let formatArg = "--pretty=format:%ct\u{1F}%h\u{1F}%s"
+        var rawLog = ""
+        var scopeLabel = "最近核心变更"
+
+        // 1. 优先：自上次成功打包以来的严格增量提交
+        if let hash = sinceCommitHash?.trimmingCharacters(in: .whitespacesAndNewlines), !hash.isEmpty {
+            let verify = await ShellRunner.run(
+                executable: "/usr/bin/git",
+                arguments: ["-C", repoPath, "cat-file", "-e", "\(hash)^{commit}"],
+                extraEnv: nonInteractiveEnv
+            )
+            if verify.succeeded {
+                let res = await ShellRunner.run(
+                    executable: "/usr/bin/git",
+                    arguments: ["-C", repoPath, "log", "--no-merges", "-n", "20", formatArg, "\(hash)..HEAD"],
+                    extraEnv: nonInteractiveEnv
+                )
+                let trimmed = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if res.succeeded && !trimmed.isEmpty {
+                    rawLog = trimmed
+                    scopeLabel = "自上次打包以来的增量变更"
+                } else {
+                    // 距上次打包无任何新提交：仅返回最新 1 条，绝不把陈年历史全量倒出
+                    let latest = await ShellRunner.run(
+                        executable: "/usr/bin/git",
+                        arguments: ["-C", repoPath, "log", "--no-merges", "-n", "1", formatArg],
+                        extraEnv: nonInteractiveEnv
+                    )
+                    return formatSmartChangelogDetailed(
+                        fromTimestampedLog: latest.stdout,
+                        maxItems: 1,
+                        restrictToRecentWindow: false,
+                        scopeLabel: "距上次打包暂无新提交（已附最新提交）"
+                    )
+                }
+            }
+        }
+
+        // 2. 其次：自最近 Tag 以来的增量提交（仅当数量合理 <= 15 时采用，避免半年前老 Tag 倒出几十条）
+        if rawLog.isEmpty {
+            let tagRes = await ShellRunner.run(
+                executable: "/usr/bin/git",
+                arguments: ["-C", repoPath, "describe", "--tags", "--abbrev=0"],
+                extraEnv: nonInteractiveEnv
+            )
+            let latestTag = tagRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if tagRes.succeeded && !latestTag.isEmpty {
+                let res = await ShellRunner.run(
+                    executable: "/usr/bin/git",
+                    arguments: ["-C", repoPath, "log", "--no-merges", "-n", "16", formatArg, "\(latestTag)..HEAD"],
+                    extraEnv: nonInteractiveEnv
+                )
+                let lines = res.stdout.split(separator: "\n")
+                if res.succeeded && !lines.isEmpty && lines.count <= 15 {
+                    rawLog = res.stdout
+                    scopeLabel = "自 \(latestTag) 以来的新增变更"
+                }
+            }
+        }
+
+        // 3. 回退：未打过包且无近期 Tag 时，仅取最近一次活跃开发窗口（最近 48 小时内，最多 6 条），绝不倾倒全量历史
+        let useWindow = rawLog.isEmpty
+        if rawLog.isEmpty {
+            let res = await ShellRunner.run(
+                executable: "/usr/bin/git",
+                arguments: ["-C", repoPath, "log", "--no-merges", "-n", "15", formatArg],
+                extraEnv: nonInteractiveEnv
+            )
+            rawLog = res.stdout
+            scopeLabel = "最近活跃开发变更"
+        }
+
+        return formatSmartChangelogDetailed(
+            fromTimestampedLog: rawLog,
+            maxItems: maxItems,
+            restrictToRecentWindow: useWindow,
+            scopeLabel: scopeLabel
+        )
+    }
+
+    /// 纯函数：将 `hash<US>subject` 格式提交日志智能去噪、去重、精简并分组
+    static func formatSmartChangelog(fromRawLog raw: String, maxItems: Int = 6) -> String {
+        let converted = raw.split(separator: "\n").map { "0\u{1F}\($0)" }.joined(separator: "\n")
+        return formatSmartChangelogDetailed(
+            fromTimestampedLog: converted,
+            maxItems: maxItems,
+            restrictToRecentWindow: false,
+            scopeLabel: "最近变更"
+        ).text
+    }
+
+    static func formatSmartChangelogDetailed(
+        fromTimestampedLog raw: String,
+        maxItems: Int = 6,
+        restrictToRecentWindow: Bool = false,
+        scopeLabel: String = "最近变更"
+    ) -> SmartChangelogResult {
+        struct RawCommit {
+            let timestamp: TimeInterval
+            let subject: String
+        }
+
+        var rawCommits: [RawCommit] = []
+        for line in raw.split(separator: "\n") {
+            let parts = String(line).split(separator: "\u{1F}", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+            guard parts.count == 3 else { continue }
+            let ts = TimeInterval(parts[0].trimmingCharacters(in: .whitespaces)) ?? 0
+            let subject = parts[2].trimmingCharacters(in: .whitespaces)
+            guard !subject.isEmpty else { continue }
+            rawCommits.append(RawCommit(timestamp: ts, subject: subject))
+        }
+
+        guard !rawCommits.isEmpty else {
+            return SmartChangelogResult(text: "", includedCount: 0, filteredCount: 0, scopeLabel: scopeLabel)
+        }
+
+        // 若无上次打包基线，按最近一次提交时间向前收敛 48 小时活跃开发窗口（至少保留最新 3 条兜底）
+        let scopedCommits: [RawCommit]
+        if restrictToRecentWindow, let newestTS = rawCommits.first?.timestamp, newestTS > 0 {
+            let cutoff = newestTS - 48 * 3600
+            let inWindow = rawCommits.filter { $0.timestamp >= cutoff }
+            scopedCommits = inWindow.count >= 2 ? inWindow : Array(rawCommits.prefix(4))
+        } else {
+            scopedCommits = rawCommits
+        }
+
+        let noisePrefixes = [
+            "merge branch ", "merge pull request ", "merge remote-tracking ", "merge tag ",
+            "revert ", "chore:", "chore(", "ci:", "ci(", "docs:", "docs(",
+            "style:", "style(", "test:", "test(", "build:", "build(",
+            "wip", "tmp", "temp", "format", "lint", "bump ", "update pod", "pod update",
+            "podfile.lock", "update readme", "更新版本", "测试提交", "提交代码", "代码提交", "合并代码", "解决冲突"
+        ]
+
+        let prefixStripRegex = try? NSRegularExpression(
+            pattern: #"^(?:(?:feat|fix|perf|refactor|improve|opt|update)(?:\([^)]+\))?\s*[:：]\s*|\[[^\]]+\]\s*|【[^】]+】\s*)"#,
+            options: [.caseInsensitive]
+        )
+
+        var feats: [String] = []
+        var fixes: [String] = []
+        var others: [String] = []
+        var seenNormalized: Set<String> = []
+        var filteredCount = 0
+
+        for commit in scopedCommits {
+            let subject = commit.subject
+            let lower = subject.lowercased()
+
+            let isJunkShort = subject.count <= 2 || subject.allSatisfy({ $0.isNumber || $0.isPunctuation || $0.isWhitespace })
+            let isNoise = isJunkShort || noisePrefixes.contains(where: { lower.hasPrefix($0) || lower == $0 })
+            if isNoise {
+                filteredCount += 1
+                continue
+            }
+
+            // 去除 Conventional Commit 英文前缀，让测试与产品经理可读
+            var cleaned = subject
+            if let regex = prefixStripRegex {
+                let range = NSRange(cleaned.startIndex..., in: cleaned)
+                let stripped = regex.stringByReplacingMatches(in: cleaned, options: [], range: range, withTemplate: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !stripped.isEmpty { cleaned = stripped }
+            }
+
+            // 归一化去重（忽略大小写、空格和末尾标点）
+            let normKey = cleaned
+                .lowercased()
+                .trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
+            if normKey.isEmpty || seenNormalized.contains(normKey) {
+                filteredCount += 1
+                continue
+            }
+            seenNormalized.insert(normKey)
+
+            if lower.hasPrefix("feat") || subject.contains("新增") || subject.contains("支持") || subject.contains("上线") {
+                feats.append(cleaned)
+            } else if lower.hasPrefix("fix") || subject.contains("修复") || subject.contains("解决") || subject.contains("兼容") {
+                fixes.append(cleaned)
+            } else {
+                others.append(cleaned)
+            }
+        }
+
+        // 兜底：若全部提交恰好都是 chore/杂项导致被滤空，保留最新 2 条精简展示
+        if feats.isEmpty && fixes.isEmpty && others.isEmpty {
+            let fallbackItems = scopedCommits.prefix(min(2, maxItems)).map(\.subject)
+            let body = fallbackItems.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+            return SmartChangelogResult(
+                text: body,
+                includedCount: fallbackItems.count,
+                filteredCount: max(0, scopedCommits.count - fallbackItems.count),
+                scopeLabel: scopeLabel
+            )
+        }
+
+        // 智能配额裁剪：优先保留「新增」与「修复」，总数严格控制在 maxItems 以内（默认 6 条），告别冗长流水账
+        var remaining = max(1, maxItems)
+        let keptFeats = Array(feats.prefix(remaining))
+        remaining -= keptFeats.count
+        let keptFixes = Array(fixes.prefix(remaining))
+        remaining -= keptFixes.count
+        let keptOthers = Array(others.prefix(remaining))
+        let totalIncluded = keptFeats.count + keptFixes.count + keptOthers.count
+        let droppedByCap = (feats.count - keptFeats.count) + (fixes.count - keptFixes.count) + (others.count - keptOthers.count)
+
+        let nonEmptyGroupCount = [keptFeats, keptFixes, keptOthers].filter { !$0.isEmpty }.count
+        var sections: [String] = []
+
+        func numbered(_ items: [String]) -> String {
+            items.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+        }
+
+        if nonEmptyGroupCount == 1 {
+            // 仅单一类别时省去多余分类标题，极致精炼
+            let single = !keptFeats.isEmpty ? keptFeats : (!keptFixes.isEmpty ? keptFixes : keptOthers)
+            sections.append(numbered(single))
+        } else {
+            if !keptFeats.isEmpty { sections.append("新增：\n" + numbered(keptFeats)) }
+            if !keptFixes.isEmpty { sections.append("修复：\n" + numbered(keptFixes)) }
+            if !keptOthers.isEmpty { sections.append("优化：\n" + numbered(keptOthers)) }
+        }
+
+        return SmartChangelogResult(
+            text: sections.joined(separator: "\n\n"),
+            includedCount: totalIncluded,
+            filteredCount: filteredCount + droppedByCap,
+            scopeLabel: scopeLabel
+        )
+    }
+
+    /// 获取仓库当前实时 HEAD 短哈希（用于打包成功后精准记录增量变更基线，无需依赖历史扫描缓存）
+    static func currentHeadShortHash(at repoPath: String) async -> String? {
+        let res = await ShellRunner.run(
+            executable: "/usr/bin/git",
+            arguments: ["-C", repoPath, "rev-parse", "--short", "HEAD"],
+            extraEnv: nonInteractiveEnv
+        )
+        guard res.succeeded else { return nil }
+        let hash = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return hash.isEmpty ? nil : hash
+    }
+
     private static func cleanGitError(_ raw: String) -> String {
         let lines = raw.split(separator: "\n")
             .map { String($0).trimmingCharacters(in: .whitespaces) }

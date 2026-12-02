@@ -23,70 +23,62 @@ struct MainWorkbenchView: View {
         return "IPA Builder"
     }
 
+    private var refreshHUDContent: (title: String, subtitle: String)? {
+        if let proj = store.selectedProject,
+           WorkspaceTab.projectTabs.contains(store.selectedTab),
+           store.scanningProjectIDs.contains(proj.id),
+           proj.lastScan != nil {
+            return ("正在刷新「\(proj.displayTitle)」工程扫描...", "实时同步 BuildSettings、证书、描述文件与 Git 状态")
+        }
+        if store.isRefreshingBuildContext && store.selectedTab == .build {
+            return ("正在同步编译参数...", "实时读取所选 Scheme / Configuration 对应的 Bundle ID 与版本号")
+        }
+        return nil
+    }
+
     var body: some View {
-        ZStack(alignment: .bottom) {
-            NavigationSplitView {
-                SidebarView(store: store)
-                    .navigationSplitViewColumnWidth(min: 244, ideal: 266, max: 320)
-            } detail: {
-                VStack(spacing: 0) {
-                    // 当从某个工程跳转至子页面/全局配置时，提供轻量级「返回上一页」上下文条，让回退无比顺手
-                    if store.canGoBack, let backTitle = store.backDestinationTitle {
-                        HStack(spacing: 8) {
-                            Button {
-                                store.goBack()
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "chevron.left")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                    Text("返回：\(backTitle)")
-                                        .font(AppFont.caption)
-                                }
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .hoverHighlight(cornerRadius: 7)
-                            }
-                            .buttonStyle(.plain)
-                            .help("返回上一页 (⌘[)")
-
-                            if store.canGoForward, let forwardTitle = store.forwardDestinationTitle {
-                                Button {
-                                    store.goForward()
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text("前进：\(forwardTitle)")
-                                            .font(AppFont.caption)
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 11.5, weight: .semibold))
-                                    }
+        NavigationSplitView {
+            SidebarView(store: store)
+                .navigationSplitViewColumnWidth(min: 244, ideal: 266, max: 320)
+        } detail: {
+            detailContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .overlay(alignment: .top) {
+                    if let hud = refreshHUDContent {
+                        HStack(spacing: 11) {
+                            ProgressView()
+                                .controlSize(.small)
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text(hud.title)
+                                    .font(AppFont.bodySemibold)
+                                    .lineLimit(1)
+                                Text(hud.subtitle)
+                                    .font(AppFont.captionRegular)
                                     .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .hoverHighlight(cornerRadius: 7)
-                                }
-                                .buttonStyle(.plain)
-                                .help("前进下一页 (⌘])")
+                                    .lineLimit(1)
                             }
-
-                            Spacer()
                         }
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                        .background(Color(nsColor: .windowBackgroundColor))
-
-                        Divider()
+                        .padding(.vertical, 10)
+                        .background(.ultraThickMaterial, in: Capsule(style: .continuous))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.14), radius: 14, x: 0, y: 5)
+                        .padding(.top, 14)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .allowsHitTesting(false)
                     }
-
-                    detailContent
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color(nsColor: .windowBackgroundColor))
                 }
+                .animation(.spring(response: 0.28, dampingFraction: 0.86), value: refreshHUDContent?.title)
                 .navigationTitle(windowNavigationTitle)
                 .navigationSubtitle(windowNavigationSubtitle)
-            }
-            .navigationSplitViewStyle(.balanced)
-            .toolbar {
+        }
+        .navigationSplitViewStyle(.balanced)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .toolbar {
                 // 原生 macOS 后退 / 前进工具栏按钮（与 Safari / Xcode / Finder 完全一致的交互）
                 ToolbarItemGroup(placement: .navigation) {
                     Button {
@@ -107,6 +99,13 @@ struct MainWorkbenchView: View {
                 }
 
                 ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        store.showCommandPalette = true
+                    } label: {
+                        Label("快捷命令", systemImage: "magnifyingglass")
+                    }
+                    .help("打开快捷命令面板 (⌘K)")
+
                     if let proj = store.selectedProject, WorkspaceTab.projectTabs.contains(store.selectedTab) {
                         Button {
                             store.openInXcode(project: proj)
@@ -115,13 +114,20 @@ struct MainWorkbenchView: View {
                         }
                         .help("在 Xcode 中打开当前工程")
 
+                        let scanning = store.scanningProjectIDs.contains(proj.id)
                         Button {
                             Task { await store.rescanProject(id: proj.id) }
                         } label: {
-                            Label("刷新扫描", systemImage: "arrow.clockwise")
+                            if scanning {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .frame(width: 16, height: 16)
+                            } else {
+                                Label("刷新扫描", systemImage: "arrow.clockwise")
+                            }
                         }
-                        .help("重新扫描当前工程 (⌘R)")
-                        .disabled(store.scanningProjectIDs.contains(proj.id))
+                        .help(scanning ? "正在刷新工程与签名环境..." : "重新扫描当前工程 (⌘R)")
+                        .disabled(scanning)
                     }
                 }
             }
@@ -152,8 +158,7 @@ struct MainWorkbenchView: View {
                     .ignoresSafeArea()
                 }
             }
-
-            // Floating Toast Banner
+        .overlay(alignment: .bottom) {
             if let toast = store.toastMessage {
                 HStack(spacing: 9) {
                     Image(systemName: store.toastIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -178,6 +183,14 @@ struct MainWorkbenchView: View {
         .preferredColorScheme(store.themeMode.preferredColorScheme)
         .sheet(item: $store.pendingPreBuildGitAlert) { context in
             PreBuildGitAlertSheet(store: store, context: context)
+        }
+        .sheet(isPresented: $store.showCommandPalette) {
+            CommandPaletteSheet(store: store)
+        }
+        .sheet(isPresented: $store.showUpdateSheet) {
+            if let release = store.latestAvailableRelease {
+                UpdateAvailableSheet(release: release)
+            }
         }
     }
 
@@ -234,7 +247,7 @@ struct MainWorkbenchView: View {
                     GridRow {
                         featureHighlight(icon: "doc.text.magnifyingglass", title: "原生 & 混编全扫描", desc: "支持原生 iOS、Flutter、React Native 工程动态体检与打包门禁")
                         featureHighlight(icon: "checkmark.seal.fill", title: "自动 & 手动签名", desc: "无 Apple 账号也能直接选用本地证书与 .mobileprovision 打包")
-                        featureHighlight(icon: "paperplane.circle.fill", title: "分发与群机器人", desc: "沙盒归档导出，联动蒲公英、TestFlight、飞书与钉钉群通知")
+                        featureHighlight(icon: "paperplane.circle.fill", title: "分发与消息通知", desc: "沙盒归档导出，联动蒲公英、TestFlight、飞书/钉钉群机器人与多邮箱通知")
                     }
                 }
                 .frame(maxWidth: 760)
@@ -254,7 +267,7 @@ struct MainWorkbenchView: View {
                     Button {
                         store.navigate(to: .distribute)
                     } label: {
-                        Label("先去配置分发与机器人", systemImage: "paperplane")
+                        Label("先去配置分发与通知", systemImage: "paperplane")
                             .font(.system(size: 13.5, weight: .medium))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
@@ -308,8 +321,25 @@ struct MainWorkbenchView: View {
             }
             if let path = url?.path {
                 Task { @MainActor in
-                    if path.lowercased().hasSuffix(".ipa") {
+                    let lower = path.lowercased()
+                    if lower.hasSuffix(".ipa") {
                         store.inspectIPA(at: path)
+                    } else if lower.hasSuffix(".mobileprovision") {
+                        if let pid = store.selectedProjectID {
+                            if let profile = await ProjectScanner.importProvisioningProfile(from: path) {
+                                store.updateProject(pid) { proj in
+                                    proj.signingMode = .manual
+                                    proj.manualProfileUUID = profile.uuid
+                                    if !profile.teamID.isEmpty { proj.manualTeamID = profile.teamID }
+                                }
+                                await store.rescanProject(id: pid)
+                                store.showToast("已导入描述文件「\(profile.name)」(\(profile.profileType.rawValue))")
+                            } else {
+                                store.showToast("无法解析拖入的描述文件，请确认格式有效", isError: true)
+                            }
+                        } else {
+                            store.showToast("请先导入一个 iOS 工程后再拖入 .mobileprovision", isError: true)
+                        }
                     } else {
                         await store.addProject(at: path)
                     }

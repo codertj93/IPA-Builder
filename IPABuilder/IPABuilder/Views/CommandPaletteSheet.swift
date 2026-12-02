@@ -1,0 +1,311 @@
+import SwiftUI
+import AppKit
+
+/// 全局快捷命令面板 (⌘K)：快速切换工程、工作台页面、触发打包/扫描/主题切换
+struct CommandPaletteSheet: View {
+    @Bindable var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var selectedIndex = 0
+    @FocusState private var searchFocused: Bool
+
+    private struct PaletteCommand: Identifiable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let icon: String
+        let tint: Color
+        let keywords: String
+        let action: () -> Void
+    }
+
+    private var allCommands: [PaletteCommand] {
+        var list: [PaletteCommand] = []
+
+        // 1. 快速切换已导入工程
+        for proj in store.sortedProjects {
+            let ver = proj.lastScan.map { "v\($0.marketingVersion) · \($0.bundleIdentifier)" } ?? proj.rootPath
+            list.append(PaletteCommand(
+                id: "proj-\(proj.id.uuidString)",
+                title: "切换工程：\(proj.displayTitle)",
+                subtitle: ver,
+                icon: proj.isPinned ? "pin.fill" : "folder.fill",
+                tint: .indigo,
+                keywords: "\(proj.displayTitle) \(proj.rootPath) \(proj.lastScan?.bundleIdentifier ?? "")",
+                action: {
+                    let targetTab: WorkspaceTab = WorkspaceTab.globalTabs.contains(store.selectedTab) ? .overview : store.selectedTab
+                    store.navigate(to: targetTab, projectID: proj.id)
+                }
+            ))
+        }
+
+        // 2. 当前工程高频动作
+        if let proj = store.selectedProject {
+            if store.isBuilding {
+                list.append(PaletteCommand(
+                    id: "act-cancel-build",
+                    title: "中止当前打包任务",
+                    subtitle: "正在编译构建中（\(Int(store.buildProgress * 100))%）",
+                    icon: "stop.circle.fill",
+                    tint: .red,
+                    keywords: "cancel stop abort build 中止 停止 取消 打包",
+                    action: {
+                        store.cancelActiveBuild()
+                    }
+                ))
+            } else {
+                list.append(PaletteCommand(
+                    id: "act-build",
+                    title: "开始一键打包（\(proj.displayTitle)）",
+                    subtitle: "\(proj.selectedScheme) · \(proj.selectedConfiguration) · \(proj.selectedPackagingType.title)",
+                    icon: "play.circle.fill",
+                    tint: .green,
+                    keywords: "build package 打包 编译 archive ipa",
+                    action: {
+                        store.navigate(to: .build, projectID: proj.id)
+                        store.requestStartBuild(for: proj.id)
+                    }
+                ))
+            }
+            list.append(PaletteCommand(
+                id: "act-rescan",
+                title: "重新扫描当前工程（\(proj.displayTitle)）",
+                subtitle: "刷新 Scheme、配置、证书、描述文件与 Git 状态",
+                icon: "arrow.clockwise",
+                tint: .accentColor,
+                keywords: "rescan refresh 扫描 刷新",
+                action: {
+                    Task { await store.rescanProject(id: proj.id) }
+                }
+            ))
+            list.append(PaletteCommand(
+                id: "act-xcode",
+                title: "在 Xcode 中打开（\(proj.displayTitle)）",
+                subtitle: proj.lastScan?.buildContainerDescription ?? proj.rootPath,
+                icon: "hammer.fill",
+                tint: .blue,
+                keywords: "xcode open 打开",
+                action: {
+                    store.openInXcode(project: proj)
+                }
+            ))
+        }
+
+        // 3. 工作台导航
+        for tab in WorkspaceTab.allCases {
+            list.append(PaletteCommand(
+                id: "tab-\(tab.rawValue)",
+                title: "前往：\(tab.title)",
+                subtitle: "切换至工作台「\(tab.title)」页面",
+                icon: tab.iconName,
+                tint: .accentColor,
+                keywords: "\(tab.title) \(tab.rawValue)",
+                action: {
+                    store.navigate(to: tab)
+                }
+            ))
+        }
+
+        // 4. 全局工具与外观
+        list.append(PaletteCommand(
+            id: "act-import-project",
+            title: "导入新的 iOS 工程...",
+            subtitle: "选择目录、.xcworkspace 或 .xcodeproj (⌘O)",
+            icon: "folder.badge.plus",
+            tint: .teal,
+            keywords: "import add 导入 工程",
+            action: { store.presentAddProjectPanel() }
+        ))
+        list.append(PaletteCommand(
+            id: "act-inspect-ipa",
+            title: "体检本地 IPA 安装包...",
+            subtitle: "解析签名、描述文件、UDID 与包体积分布 (⇧⌘I)",
+            icon: "magnifyingglass.circle.fill",
+            tint: .orange,
+            keywords: "ipa inspect 体检 解析",
+            action: { store.presentOpenIPAPanel() }
+        ))
+        list.append(PaletteCommand(
+            id: "act-check-update",
+            title: "检查软件更新",
+            subtitle: "查询 GitHub Releases 最新版本",
+            icon: "arrow.down.circle.fill",
+            tint: .blue,
+            keywords: "update version release 更新 版本",
+            action: { Task { await store.checkForUpdates(userInitiated: true) } }
+        ))
+        for mode in AppThemeMode.allCases {
+            list.append(PaletteCommand(
+                id: "theme-\(mode.rawValue)",
+                title: "切换外观：\(mode.title)",
+                subtitle: "立即应用 \(mode.title)",
+                icon: mode.iconName,
+                tint: .purple,
+                keywords: "theme dark light system 主题 深色 浅色 白天 夜间",
+                action: { store.themeMode = mode }
+            ))
+        }
+
+        return list
+    }
+
+    private var filteredCommands: [PaletteCommand] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return allCommands }
+        return allCommands.filter {
+            $0.title.localizedCaseInsensitiveContains(q)
+                || $0.subtitle.localizedCaseInsensitiveContains(q)
+                || $0.keywords.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(.secondary)
+                TextField("搜索工程、页面或快捷命令...（↑↓ 选择，回车执行）", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 15))
+                    .focused($searchFocused)
+                    .onSubmit {
+                        let items = filteredCommands
+                        guard !items.isEmpty else { return }
+                        let idx = min(max(0, selectedIndex), items.count - 1)
+                        run(items[idx])
+                    }
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Text("⌘K")
+                    .font(AppFont.monoSmall)
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+
+            Divider()
+
+            if filteredCommands.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.tertiary)
+                    Text("没有匹配的快捷命令")
+                        .font(AppFont.secondary)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 160)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 3) {
+                            ForEach(Array(filteredCommands.enumerated()), id: \.element.id) { index, cmd in
+                                let isSelected = index == min(max(0, selectedIndex), max(0, filteredCommands.count - 1))
+                                Button {
+                                    run(cmd)
+                                } label: {
+                                    HStack(spacing: 11) {
+                                        Image(systemName: cmd.icon)
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(cmd.tint)
+                                            .frame(width: 26, height: 26)
+                                            .background(cmd.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(cmd.title)
+                                                .font(AppFont.bodyMedium)
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Text(cmd.subtitle)
+                                                .font(AppFont.captionRegular)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
+                                        Spacer(minLength: 0)
+                                        if isSelected {
+                                            Text("↵")
+                                                .font(AppFont.monoSmall)
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+                                    )
+                                    .hoverHighlight(cornerRadius: 8)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .id(cmd.id)
+                            }
+                        }
+                        .padding(10)
+                    }
+                    .frame(maxHeight: 340)
+                    .onChange(of: selectedIndex) { _, newIdx in
+                        let items = filteredCommands
+                        if newIdx >= 0 && newIdx < items.count {
+                            proxy.scrollTo(items[newIdx].id, anchor: .center)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Text("↑↓ 选择命令 · 回车执行 · Esc 关闭")
+                    .font(AppFont.captionRegular)
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+        }
+        .frame(width: 520)
+        .onChange(of: query) { _, _ in
+            selectedIndex = 0
+        }
+        .onKeyPress(.downArrow) {
+            let count = filteredCommands.count
+            guard count > 0 else { return .ignored }
+            selectedIndex = (selectedIndex + 1) % count
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            let count = filteredCommands.count
+            guard count > 0 else { return .ignored }
+            selectedIndex = (selectedIndex - 1 + count) % count
+            return .handled
+        }
+        .onAppear {
+            selectedIndex = 0
+            searchFocused = true
+        }
+    }
+
+    private func run(_ cmd: PaletteCommand) {
+        dismiss()
+        // 延迟一帧执行，确保弹窗退场不被 NSOpenPanel 等模态面板阻塞
+        DispatchQueue.main.async {
+            cmd.action()
+        }
+    }
+}
