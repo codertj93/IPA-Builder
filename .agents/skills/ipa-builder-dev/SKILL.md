@@ -25,15 +25,21 @@ description: >-
    - 主工程代码（`IPABuilder/IPABuilder/**/*.swift`）严禁出现 `as!`、`try!`、`fatalError(`、旧式 `readDataToEndOfFile()`、未保护的 `NSApp.`（必须使用可选链 `NSApp?.`）。
    - 子进程 `Pipe` 必须清空 `readabilityHandler`、使用 `try? readToEnd()` 并显式 `close()` 读写文件描述符。
    - 涉及 Git 远端命令（`fetch`/`pull`）必须注入 `GIT_TERMINAL_PROMPT=0` 与超时取消保护，离线时绝不阻塞主线程或卡死界面。
-3. **版本迭代 100% 向后兼容**
-   - 新增持久化字段（`IOSProjectRecord`、`BuildRecord`、`GitRepositoryInfo`、`DistributionProfile`、`BotConfig`）**必须**提供默认值并在自定义 `init(from decoder:)` 中使用 `decodeIfPresent`，确保旧版 `state.json` 无损平滑升级。
-   - 敏感凭证通过 [KeychainService.swift](../../../IPABuilder/IPABuilder/Services/KeychainService.swift) 单条目聚合托管，且在单元测试模式（`AppStore(inMemoryOnly: true)`）下完全跳过 Keychain 与磁盘读写。
+3. **版本迭代 100% 向后兼容与加密持久化防竞态**
+   - 新增持久化字段（`IOSProjectRecord`、`BuildRecord`、`BuildPreset`、`GitRepositoryInfo`、`DistributionProfile`、`BotConfig`、`EmailNotificationConfig`、`TeamConfigBundle`）**必须**提供默认值并在自定义 `init(from decoder:)` 中使用 `decodeIfPresent`，确保旧版 `state.json` 无损平滑升级。
+   - 敏感凭证通过 [KeychainService.swift](../../../IPABuilder/IPABuilder/Services/KeychainService.swift) 写入本机硬件绑定密钥的 `AES-256-GCM` 独立加密文件（`.secrets.vault`，`chmod 0600`，彻底免除 macOS 钥匙串反复弹窗），且在单元测试模式（`AppStore(inMemoryOnly: true)`）下完全跳过磁盘读写。
+   - **`loadPersistedState()` 必须全程持有 `isLoadingPersistedState` 保护锁**，禁止任何属性 `didSet`（如 `themeMode`）在加载中途触发 `persist()` 反向清空未还原的配置或密钥库。
 4. **开源仓库零隐私泄露**
-   - 严禁在源码、测试、截图、文档或提交记录中出现个人本机路径、私有公司工程名、真实 API Key、Webhook Token 或 `.p8` 私钥。
+   - 严禁在源码、测试、截图、文档或提交记录中出现个人本机路径、私有公司工程名、真实 API Key、Webhook Token、SMTP 授权码或 `.p8` 私钥。
 5. **先验证通过，再提交发布；推送远端与发版必须经用户明确同意**
    - **严禁自主推送或擅自发版**：任何 `git push`（包含推送分支、推送标签）以及发布新版本（升级正式版本号、打发版 Tag、更新远端 `.dmg`）的操作，**都必须先向用户汇报变更摘要与测试验收结果，获得用户明确同意和确认后才能执行**，绝不可在未经确认的情况下自行 push 代码到远程仓库。
+   - **Git 提交信息必须极致精简（≤ 40 字）**：使用 `<type>: <简明摘要>` 格式（如 `release: v1.0.5 (Build 6)`、`docs: 修复 README 截图等宽排版`、`fix: 修复钉钉消息换行与重启丢配置`），严禁将冗长更新明细塞进 Commit 标题导致提交历史臃肿。
    - 任何版本在向用户申请发布确认前，必须先通过完整单元测试（0 警告、0 错误）、静态安全与隐私审计；涉及 UI 改动必须验证最小窗口（`1060×740`）与标准窗口（`1280×820`）无截断、无溢出、无错位。
    - 获得确认正式发版时，必须同步更新 `MARKETING_VERSION`、`CURRENT_PROJECT_VERSION`、`SettingsView` 回退版本号、Universal `.dmg`（清理旧 `.dmg` 仅保留最新版于 `releases/`，旧版留在对应 git tag）以及精简清晰的 `README.md` 更新日志。
+6. **README 截图排版与 macOS 26/27 实战约束**
+   - **`README.md` 多图并排必须等宽**：使用单个 HTML `<table>` + 显式 `<td width="50%" align="center">` 且保证每张截图像素尺寸完全一致（如 `1260×780`），严禁拆成多个 Markdown 表格，避免 GitHub `table-layout: auto` 按表头字数或加载时序把左右图拉成不同大小。
+   - **macOS 26/27 `NavigationSplitView` 布局防顶穿**：`NavigationSplitView` 必须作为根视图，Toast / Loading HUD 一律用 `.overlay` 挂载，各详情主视图必须补齐 `.frame(maxWidth: .infinity, maxHeight: .infinity)`，避免详情页撑爆窗口高度顶穿红绿灯。
+   - **真机安装与多渠道通知第一性原理**：`devicectl` 列表必须过滤 Xcode 27 模拟器并执行 6 维准入前置校验；群机器人与多邮箱 SMTP 均强依赖云端分发渠道（发送在线安装链接 + 内嵌二维码，不发大体积 `.ipa` 附件）；钉钉 Markdown 必须使用 `  \n`（两空格+换行）硬换行符。
 
 ---
 
@@ -85,5 +91,5 @@ description: >-
    - 若核心界面有显著变化，用 `touch /tmp/ipabuilder_render_docs` 配合 `testGenerateDocsScreenshotsWhenRequested` 刷新 `docs/assets/` 截图并目视确认后删除临时标记文件。
 5. **提交与推送（须已获用户明确确认）**：
    - 检查 `git status -s` 确认无临时文件、无隐私泄露。
-   - 仅在用户明确确认同意推送/发版后，使用简洁准确的中文提交信息提交，创建带注释标签 `git tag -a v<ver> -m "IPA Builder v<ver>"`，推送 `origin main` 与 `origin v<ver>`。
+   - 仅在用户明确确认同意推送/发版后，使用极简规范的提交信息（≤ 40 字，如 `release: v<ver> (Build <n>)`）提交，创建带注释标签 `git tag -a v<ver> -m "IPA Builder v<ver>"`，推送 `origin main` 与 `origin v<ver>`。
    - 推送 `v<ver>` Tag 后，`.github/workflows/release.yml` 将自动创建 GitHub Release 并挂载 `IPABuilder-v<ver>-macOS.dmg`、`IPABuilder-v<ver>-macOS.zip` 与 `SHA256SUMS.txt` 三件套 Assets。

@@ -29,13 +29,28 @@
 
 ## 界面预览
 
-| 工程概览（白天模式） | 多类型打包、内联二维码与实时日志（夜间模式） |
-| :---: | :---: |
-| <img src="docs/assets/screenshot_overview_light.png" alt="工程概览" width="100%" /> | <img src="docs/assets/screenshot_build_dark.png" alt="打包与日志" width="100%" /> |
-
-| IPA 静态体检仪（白天模式） | 分发与通知中心 · 多邮箱与群机器人（夜间模式） |
-| :---: | :---: |
-| <img src="docs/assets/screenshot_inspector_light.png" alt="IPA 静态体检仪" width="100%" /> | <img src="docs/assets/screenshot_notify_dark.png" alt="分发与通知中心" width="100%" /> |
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <b>工程概览（白天模式）</b><br/><br/>
+      <img src="docs/assets/screenshot_overview_light.png" alt="工程概览" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <b>打包、内联二维码与实时日志（夜间模式）</b><br/><br/>
+      <img src="docs/assets/screenshot_build_dark.png" alt="打包与日志" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <b>IPA 静态体检仪（白天模式）</b><br/><br/>
+      <img src="docs/assets/screenshot_inspector_light.png" alt="IPA 静态体检仪" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <b>分发与通知 · 多邮箱与机器人（夜间模式）</b><br/><br/>
+      <img src="docs/assets/screenshot_notify_dark.png" alt="分发与通知中心" width="100%" />
+    </td>
+  </tr>
+</table>
 
 ---
 
