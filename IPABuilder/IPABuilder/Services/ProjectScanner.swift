@@ -48,7 +48,8 @@ nonisolated enum ProjectScanner {
     static func scanProject(
         at inputPath: String,
         preferredScheme: String? = nil,
-        preferredConfiguration: String? = nil
+        preferredConfiguration: String? = nil,
+        preferredContainerPath: String? = nil
     ) async throws -> ProjectScanResult {
         let fm = FileManager.default
         var rootPath = normalizeProjectRoot(from: inputPath)
@@ -57,22 +58,22 @@ nonisolated enum ProjectScanner {
             throw ProjectScannerError.invalidPath(rootPath)
         }
 
-        // 若用户直接拖入了混编工程的 ios/ 子目录，自动向上识别仓库根目录
+        // 若用户直接拖入了真正混编工程（Flutter / RN / Capacitor / Cordova）的 ios/ 子目录，自动向上识别仓库根目录
+        // 纯原生 iOS 仓库若仅在根目录放了 commitlint/husky 的 package.json，绝不误判为混编工程
         let parentURL = URL(fileURLWithPath: rootPath).deletingLastPathComponent()
         if URL(fileURLWithPath: rootPath).lastPathComponent.lowercased() == "ios" {
-            let parentHasPubspec = fm.fileExists(atPath: parentURL.appendingPathComponent("pubspec.yaml").path)
-            let parentHasPackageJSON = fm.fileExists(atPath: parentURL.appendingPathComponent("package.json").path)
-            if parentHasPubspec || parentHasPackageJSON {
+            if isHybridManifestDirectory(parentURL) {
                 rootPath = parentURL.path
             }
         }
 
         let resolvedRootPath = rootPath
-        let container = discoverContainers(in: resolvedRootPath)
+        let container = discoverContainers(in: resolvedRootPath, preferredContainerPath: preferredContainerPath)
         guard container.workspace != nil || container.xcodeproj != nil else {
             throw ProjectScannerError.noXcodeProjectFound(resolvedRootPath)
         }
         let iosDir = container.iosDirectory
+        let generatorKind = detectProjectGenerator(repoRoot: resolvedRootPath, iosDir: iosDir)
 
         // 并行扫描工程结构、Git 记录、混编与 Pods 依赖、本地描述文件、钥匙串签名证书
         async let projListTask = fetchXcodeList(projectPath: container.xcodeproj, workspacePath: nil)
@@ -89,7 +90,22 @@ nonisolated enum ProjectScanner {
         let depStatus = await depTask
         let allProfiles = await profilesTask
         let identities = await identitiesTask
-        let hasXcodebuild = (await xcodeCheckTask).succeeded
+        let xcodeCheckResult = await xcodeCheckTask
+        let hasXcodebuild = xcodeCheckResult.succeeded
+        let xcodeIssueHint: String? = {
+            guard !hasXcodebuild else { return nil }
+            let out = xcodeCheckResult.combinedOutput.lowercased()
+            if out.contains("license") {
+                return "检测到尚未同意 Xcode 许可协议，请在终端执行：sudo xcodebuild -license accept"
+            }
+            if out.contains("commandlinetools") || out.contains("requires xcode") {
+                if fm.fileExists(atPath: "/Applications/Xcode.app") {
+                    return "当前 xcode-select 指向 CommandLineTools 而非 Xcode.app，请在终端执行：sudo xcode-select -s /Applications/Xcode.app/Contents/Developer"
+                }
+                return "当前仅安装了 CommandLineTools，请先从 App Store 安装完整版 Xcode"
+            }
+            return "未检测到可用的 xcodebuild，请确认已安装 Xcode 并完成 xcode-select 配置"
+        }()
         let xcodeTeams = loadXcodeDeveloperTeams()
 
         let projectName = projList.name
@@ -99,7 +115,12 @@ nonisolated enum ProjectScanner {
         let configurations = projList.configurations.isEmpty ? ["Debug", "Release"] : projList.configurations
         let targets = projList.targets
 
-        let allSchemes = wsList.schemes.isEmpty ? projList.schemes : wsList.schemes
+        // 兼容未勾选 Shared Scheme 的新建工程：若 xcodebuild -list 未返回任何 Scheme，自动从非测试 Target 推导候选 Scheme
+        var allSchemes = wsList.schemes.isEmpty ? projList.schemes : wsList.schemes
+        if allSchemes.isEmpty && !targets.isEmpty {
+            let nonTestTargets = targets.filter { !$0.hasSuffix("Tests") && !$0.hasSuffix("UITests") }
+            allSchemes = nonTestTargets.isEmpty ? targets : nonTestTargets
+        }
         var primarySchemes = projList.schemes
         if primarySchemes.isEmpty {
             primarySchemes = allSchemes.filter { scheme in
@@ -124,12 +145,14 @@ nonisolated enum ProjectScanner {
             return configurations.first(where: { $0.lowercased() == "release" }) ?? configurations.first ?? "Release"
         }()
 
-        let buildSettings = await fetchBuildSettings(
+        let parsedSettings = await fetchBuildSettings(
             workspacePath: container.workspace,
             xcodeprojPath: container.xcodeproj,
             scheme: activeScheme,
-            configuration: activeConfig
+            configuration: activeConfig,
+            preferredTargetName: activeScheme
         )
+        let buildSettings = parsedSettings.appSettings
 
         let bundleID = buildSettings["PRODUCT_BUNDLE_IDENTIFIER"] ?? ""
         var marketingVersion = buildSettings["MARKETING_VERSION"] ?? ""
@@ -144,11 +167,15 @@ nonisolated enum ProjectScanner {
         let appIconName = buildSettings["ASSETCATALOG_COMPILER_APPICON_NAME"] ?? "AppIcon"
         let infoPlistRelPath = buildSettings["INFOPLIST_FILE"] ?? ""
         let entitlementsRelPath = buildSettings["CODE_SIGN_ENTITLEMENTS"] ?? ""
+        let usesGeneratedInfoPlist = (buildSettings["GENERATE_INFOPLIST_FILE"]?.uppercased() == "YES")
+        let supportedPlatforms = buildSettings["SUPPORTED_PLATFORMS"] ?? ""
+        let sdkRoot = buildSettings["SDKROOT"] ?? buildSettings["SDK_NAME"] ?? ""
 
         let infoPlist = parseInfoPlist(
             iosDir: iosDir,
             relativePath: infoPlistRelPath,
-            fallbackProductName: productName
+            fallbackProductName: productName,
+            buildSettings: buildSettings
         )
 
         if marketingVersion.isEmpty {
@@ -158,20 +185,16 @@ nonisolated enum ProjectScanner {
             buildNumber = readInfoPlistRawString(iosDir: iosDir, relativePath: infoPlistRelPath, key: "CFBundleVersion") ?? "1"
         }
 
+        let versionStorageSource = detectVersionStorageSource(
+            xcodeprojPath: container.xcodeproj,
+            infoPlistFullPath: infoPlist.path,
+            techStack: depStatus.techStack
+        )
+
         let entitlements = parseEntitlements(iosDir: iosDir, relativePath: entitlementsRelPath)
         let appIconPath = findAppIconPath(in: iosDir, iconSetName: appIconName)
 
-        let matchedProfiles = allProfiles.filter { profile in
-            let bundleMatch = profile.matches(bundleIdentifier: bundleID)
-            if !developmentTeam.isEmpty {
-                return bundleMatch && (profile.teamID == developmentTeam || profile.teamID.isEmpty)
-            }
-            return bundleMatch
-        }.sorted { lhs, rhs in
-            if lhs.isExpired != rhs.isExpired { return !lhs.isExpired }
-            return (lhs.expirationDate ?? .distantPast) > (rhs.expirationDate ?? .distantPast)
-        }
-
+        let matchedProfiles = matchProfiles(allProfiles, bundleID: bundleID, developmentTeam: developmentTeam)
         let matchedXcodeTeam = xcodeTeams.first(where: { !$0.teamID.isEmpty && $0.teamID == developmentTeam })
         let discoveredP8 = discoverP8Keys(in: resolvedRootPath)
         let availableTypes = computePackagingAvailability(
@@ -217,7 +240,17 @@ nonisolated enum ProjectScanner {
             discoveredP8Paths: discoveredP8,
             availablePackagingTypes: availableTypes,
             readinessReport: BuildReadinessReport(),
-            diagnostics: []
+            diagnostics: [],
+            activeScheme: activeScheme,
+            activeConfiguration: activeConfig,
+            appTargetName: parsedSettings.appTargetName,
+            extensionTargets: parsedSettings.extensionTargets,
+            availableContainers: container.availableContainers,
+            usesGeneratedInfoPlist: usesGeneratedInfoPlist,
+            versionStorageSource: versionStorageSource,
+            projectGeneratorKind: generatorKind,
+            supportedPlatforms: supportedPlatforms,
+            sdkRoot: sdkRoot
         )
 
         let readiness = evaluateReadiness(
@@ -226,7 +259,8 @@ nonisolated enum ProjectScanner {
             signingMode: .projectDefault,
             manualIdentity: "",
             manualProfileUUID: "",
-            hasXcodebuild: hasXcodebuild
+            hasXcodebuild: hasXcodebuild,
+            xcodeIssueHint: xcodeIssueHint
         )
         scan.readinessReport = readiness
         scan.diagnostics = readiness.items
@@ -234,6 +268,106 @@ nonisolated enum ProjectScanner {
             .map { "\($0.title)：\($0.detail)" }
 
         return scan
+    }
+
+    /// 轻量热刷新：仅针对切换后的 Scheme 与 Configuration 重新拉取 BuildSettings、扩展 Target、Info.plist、Entitlements 与匹配描述文件
+    static func refreshBuildContext(
+        for existing: ProjectScanResult,
+        scheme: String,
+        configuration: String
+    ) async -> ProjectScanResult {
+        let parsedSettings = await fetchBuildSettings(
+            workspacePath: existing.workspacePath,
+            xcodeprojPath: existing.xcodeprojPath,
+            scheme: scheme,
+            configuration: configuration,
+            preferredTargetName: scheme
+        )
+        let buildSettings = parsedSettings.appSettings
+        guard !buildSettings.isEmpty else {
+            var updated = existing
+            updated.activeScheme = scheme
+            updated.activeConfiguration = configuration
+            return updated
+        }
+
+        let iosDir = existing.iosProjectDirectory
+        let bundleID = buildSettings["PRODUCT_BUNDLE_IDENTIFIER"] ?? existing.bundleIdentifier
+        var marketingVersion = buildSettings["MARKETING_VERSION"] ?? ""
+        var buildNumber = buildSettings["CURRENT_PROJECT_VERSION"] ?? ""
+        let deploymentTarget = buildSettings["IPHONEOS_DEPLOYMENT_TARGET"] ?? existing.deploymentTarget
+        let swiftVersion = buildSettings["SWIFT_VERSION"] ?? existing.swiftVersion
+        let developmentTeam = buildSettings["DEVELOPMENT_TEAM"] ?? existing.developmentTeam
+        let codeSignStyle = buildSettings["CODE_SIGN_STYLE"] ?? existing.codeSignStyle
+        let codeSignIdentity = buildSettings["CODE_SIGN_IDENTITY"] ?? existing.codeSignIdentity
+        let provisioningProfileSpecifier = buildSettings["PROVISIONING_PROFILE_SPECIFIER"] ?? existing.provisioningProfileSpecifier
+        let productName = buildSettings["PRODUCT_NAME"] ?? existing.projectName
+        let appIconName = buildSettings["ASSETCATALOG_COMPILER_APPICON_NAME"] ?? "AppIcon"
+        let infoPlistRelPath = buildSettings["INFOPLIST_FILE"] ?? ""
+        let entitlementsRelPath = buildSettings["CODE_SIGN_ENTITLEMENTS"] ?? ""
+        let usesGeneratedInfoPlist = (buildSettings["GENERATE_INFOPLIST_FILE"]?.uppercased() == "YES")
+        let supportedPlatforms = buildSettings["SUPPORTED_PLATFORMS"] ?? ""
+        let sdkRoot = buildSettings["SDKROOT"] ?? buildSettings["SDK_NAME"] ?? ""
+
+        let infoPlist = parseInfoPlist(
+            iosDir: iosDir,
+            relativePath: infoPlistRelPath,
+            fallbackProductName: productName,
+            buildSettings: buildSettings
+        )
+
+        if marketingVersion.isEmpty {
+            marketingVersion = readInfoPlistRawString(iosDir: iosDir, relativePath: infoPlistRelPath, key: "CFBundleShortVersionString") ?? existing.marketingVersion
+        }
+        if buildNumber.isEmpty {
+            buildNumber = readInfoPlistRawString(iosDir: iosDir, relativePath: infoPlistRelPath, key: "CFBundleVersion") ?? existing.buildNumber
+        }
+
+        let versionStorageSource = detectVersionStorageSource(
+            xcodeprojPath: existing.xcodeprojPath,
+            infoPlistFullPath: infoPlist.path,
+            techStack: existing.dependencyStatus.techStack
+        )
+        let entitlements = parseEntitlements(iosDir: iosDir, relativePath: entitlementsRelPath)
+        let appIconPath = findAppIconPath(in: iosDir, iconSetName: appIconName) ?? existing.appIconPath
+        let matchedProfiles = matchProfiles(existing.allLocalProfiles, bundleID: bundleID, developmentTeam: developmentTeam)
+        let matchedXcodeTeam = existing.xcodeDeveloperTeams.first(where: { !$0.teamID.isEmpty && $0.teamID == developmentTeam })
+        let availableTypes = computePackagingAvailability(
+            configurations: existing.configurations,
+            codeSignStyle: codeSignStyle,
+            developmentTeam: developmentTeam,
+            matchedProfiles: matchedProfiles,
+            identities: existing.signingIdentities,
+            matchedXcodeTeam: matchedXcodeTeam
+        )
+
+        var updated = existing
+        updated.scannedAt = Date()
+        updated.activeScheme = scheme
+        updated.activeConfiguration = configuration
+        updated.appTargetName = parsedSettings.appTargetName
+        updated.extensionTargets = parsedSettings.extensionTargets
+        updated.displayName = infoPlist.displayName.isEmpty ? productName : infoPlist.displayName
+        updated.bundleIdentifier = bundleID
+        updated.marketingVersion = marketingVersion
+        updated.buildNumber = buildNumber
+        updated.deploymentTarget = deploymentTarget
+        updated.swiftVersion = swiftVersion
+        updated.developmentTeam = developmentTeam
+        updated.codeSignStyle = codeSignStyle
+        updated.codeSignIdentity = codeSignIdentity
+        updated.provisioningProfileSpecifier = provisioningProfileSpecifier
+        updated.infoPlist = infoPlist
+        updated.entitlements = entitlements
+        updated.appIconPath = appIconPath
+        updated.matchedProfiles = matchedProfiles
+        updated.matchedXcodeTeam = matchedXcodeTeam
+        updated.availablePackagingTypes = availableTypes
+        updated.usesGeneratedInfoPlist = usesGeneratedInfoPlist
+        updated.versionStorageSource = versionStorageSource
+        updated.supportedPlatforms = supportedPlatforms.isEmpty ? existing.supportedPlatforms : supportedPlatforms
+        updated.sdkRoot = sdkRoot.isEmpty ? existing.sdkRoot : sdkRoot
+        return updated
     }
 
     /// 结合工程配置、当前签名模式、本机证书与描述文件，动态评估 4 种打包类型各自是否真正可执行
@@ -548,11 +682,13 @@ nonisolated enum ProjectScanner {
         signingMode: SigningMode,
         manualIdentity: String,
         manualProfileUUID: String,
-        hasXcodebuild: Bool = true
+        extensionManualProfileUUIDs: [String: String] = [:],
+        hasXcodebuild: Bool = true,
+        xcodeIssueHint: String? = nil
     ) -> BuildReadinessReport {
         var items: [BuildReadinessItem] = []
 
-        // 1. Xcode 工具链检查
+        // 1. Xcode 工具链检查（精准区分未安装 Xcode、xcode-select 指向 CommandLineTools 或未同意协议）
         if hasXcodebuild {
             items.append(BuildReadinessItem(
                 id: "xcode",
@@ -563,14 +699,14 @@ nonisolated enum ProjectScanner {
         } else {
             items.append(BuildReadinessItem(
                 id: "xcode",
-                title: "缺少 Xcode 工具链",
-                detail: "未检测到可用的 xcodebuild，无法执行 iOS 编译归档",
+                title: "Xcode 命令行环境未就绪",
+                detail: xcodeIssueHint ?? "未检测到可用的 xcodebuild，无法执行 iOS 编译归档",
                 severity: .blocker,
-                suggestion: "请安装 Xcode 并在终端执行 xcode-select --switch 指向 Xcode.app"
+                suggestion: xcodeIssueHint ?? "请安装 Xcode 并在终端执行 sudo xcode-select -s /Applications/Xcode.app/Contents/Developer"
             ))
         }
 
-        // 2. 工程容器 & Scheme
+        // 2. 工程容器 & Scheme & iOS 平台校验
         if (scan.workspacePath != nil || scan.xcodeprojPath != nil) && !scan.primarySchemes.isEmpty {
             items.append(BuildReadinessItem(
                 id: "container",
@@ -584,7 +720,29 @@ nonisolated enum ProjectScanner {
                 title: "工程结构不完整",
                 detail: "未检测到有效的 .xcworkspace / .xcodeproj 或可编译 Scheme",
                 severity: .blocker,
-                suggestion: "请确认导入的是包含有效 iOS 工程的目录"
+                suggestion: "请确认导入的是包含有效 iOS 工程的目录，或先在 Xcode 中打开一次生成 Scheme",
+                quickAction: (scan.workspacePath != nil || scan.xcodeprojPath != nil) ? .openInXcode : nil
+            ))
+        }
+
+        if scan.isNonIOSTarget {
+            let platformName = scan.sdkRoot.isEmpty ? scan.supportedPlatforms : scan.sdkRoot
+            items.append(BuildReadinessItem(
+                id: "platform",
+                title: "当前 Scheme 目标平台非 iOS",
+                detail: "检测到当前选中 Scheme 的编译目标为 \(platformName)，不支持导出 iOS .ipa 安装包",
+                severity: .blocker,
+                suggestion: "请在打包页切换为 iOS App Scheme，或在 Xcode 中检查该 Target 的 Supported Platforms",
+                quickAction: .openInXcode
+            ))
+        } else if scan.bundleIdentifier.isEmpty && hasXcodebuild {
+            items.append(BuildReadinessItem(
+                id: "bundle-id",
+                title: "未读取到主 App 的 Bundle Identifier",
+                detail: "当前 Scheme 可能指向静态库/测试 Target，或首次拉取 SPM 依赖尚未完成",
+                severity: .warning,
+                suggestion: "请核对当前 Scheme 是否指向主 App Target，或先在 Xcode 打开同步依赖后点击重新扫描",
+                quickAction: .openInXcode
             ))
         }
 
@@ -633,7 +791,16 @@ nonisolated enum ProjectScanner {
 
         // 4. CocoaPods 完整性检查
         if dep.usesCocoaPods {
-            if dep.cocoaPodsHealth == .healthy {
+            if scan.workspacePath == nil {
+                items.append(BuildReadinessItem(
+                    id: "pods-workspace",
+                    title: "检测到 Podfile 但尚未生成 .xcworkspace",
+                    detail: "CocoaPods 工程必须通过 .xcworkspace 编译，直接编译 .xcodeproj 会导致第三方 Pod 头文件缺失",
+                    severity: .blocker,
+                    suggestion: "点击一键执行 pod install 生成 .xcworkspace 并重新扫描工程",
+                    quickAction: .podInstall
+                ))
+            } else if dep.cocoaPodsHealth == .healthy {
                 items.append(BuildReadinessItem(
                     id: "pods",
                     title: "CocoaPods 依赖",
@@ -691,28 +858,60 @@ nonisolated enum ProjectScanner {
                     severity: bundleMatch ? .passed : .warning
                 ))
             }
+
+            if !scan.extensionTargets.isEmpty {
+                let unconfiguredExts = scan.extensionTargets.filter { ext in
+                    guard let uuid = extensionManualProfileUUIDs[ext.bundleIdentifier], !uuid.isEmpty,
+                          let p = scan.allLocalProfiles.first(where: { $0.uuid == uuid }) else {
+                        return true
+                    }
+                    return p.isExpired
+                }
+                if !unconfiguredExts.isEmpty {
+                    let names = unconfiguredExts.map(\.name).joined(separator: "、")
+                    items.append(BuildReadinessItem(
+                        id: "signing-extensions",
+                        title: "App Extension 尚未配置手动描述文件",
+                        detail: "检测到 \(unconfiguredExts.count) 个扩展 Target（\(names)）未匹配有效的手动 .mobileprovision，导出 IPA 时可能签名失败",
+                        severity: .warning,
+                        suggestion: "请在下方「手动签名 -> 扩展 Target 描述文件」为每个扩展选择对应描述文件，或切换为 Automatic 自动签名",
+                        quickAction: .importProvisioningProfile
+                    ))
+                }
+            }
         } else {
             // 工程默认或 Automatic 模式
             let isManualInProject = scan.codeSignStyle.lowercased() == "manual"
+            let isAutomaticEffective = (signingMode == .automatic) || (!isManualInProject)
             let validMatchedProfiles = scan.matchedProfiles.filter { !$0.isExpired }
+            let hasXcodeCloudAccount = isAutomaticEffective && !scan.developmentTeam.isEmpty && (scan.matchedXcodeTeam != nil)
 
-            if !hasValidCert {
+            if !hasValidCert && !hasXcodeCloudAccount {
                 items.append(BuildReadinessItem(
                     id: "signing",
                     title: "本机缺少有效代码签名证书",
-                    detail: "钥匙串中未发现任何有效的 iOS 签名证书，无法生成真机可安装的 IPA",
+                    detail: "钥匙串中未发现任何有效的 iOS 签名证书，且未检测到与该 Team 匹配的 Xcode 开发者账号",
                     severity: .blocker,
-                    suggestion: "请在 Xcode 登录开发者账号下载证书，或双击导入团队提供的 .p12 证书后切换「手动签名」",
+                    suggestion: "请在 Xcode -> Settings -> Accounts 登录开发者账号，或双击导入 .p12 证书后切换「手动签名」",
                     quickAction: .switchToManualSigning
+                ))
+            } else if !hasValidCert && hasXcodeCloudAccount {
+                let teamName = scan.matchedXcodeTeam?.teamName ?? scan.developmentTeam
+                items.append(BuildReadinessItem(
+                    id: "signing",
+                    title: "Xcode 自动云端托管签名",
+                    detail: "已匹配 Xcode 开发者团队「\(teamName)」，打包时将由 Xcode 自动拉取签名证书与描述文件",
+                    severity: .warning,
+                    suggestion: "请确保本机网络可访问 Apple 开发者服务，并已勾选自动更新描述文件"
                 ))
             } else if scan.developmentTeam.isEmpty && validMatchedProfiles.isEmpty {
                 items.append(BuildReadinessItem(
                     id: "signing",
-                    title: "未配置签名团队或描述文件",
-                    detail: "工程未设置 DEVELOPMENT_TEAM 且未匹配到本地描述文件",
+                    title: "未配置签名团队 (DEVELOPMENT_TEAM)",
+                    detail: "工程未在 Signing & Capabilities 设置开发团队，且本机未匹配到描述文件",
                     severity: .blocker,
-                    suggestion: "若未登录 Apple 开发者账号，建议切换为「手动签名」并选择本地证书与 .mobileprovision",
-                    quickAction: .switchToManualSigning
+                    suggestion: "可在 Xcode 中为工程选择 Team，或直接切换下方「手动签名」选择本地证书与 .mobileprovision",
+                    quickAction: .openInXcode
                 ))
             } else if isManualInProject && validMatchedProfiles.isEmpty {
                 items.append(BuildReadinessItem(
@@ -884,106 +1083,362 @@ nonisolated enum ProjectScanner {
         return total
     }
 
+    struct VersionUpdateOutcome: Sendable {
+        var succeeded: Bool
+        var message: String
+        var storageSource: String
+    }
+
+    struct ParsedBuildSettingsResult: Sendable {
+        var appTargetName: String = ""
+        var appSettings: [String: String] = [:]
+        var extensionTargets: [AppExtensionTargetInfo] = []
+    }
+
     static func updateVersionAndBuild(
         projectRoot: String,
         xcodeprojPath: String?,
         newVersion: String?,
         newBuild: String?
     ) async -> Bool {
-        guard let xcodeprojPath else { return false }
-        let pbxPath = URL(fileURLWithPath: xcodeprojPath).appendingPathComponent("project.pbxproj").path
-        guard FileManager.default.fileExists(atPath: pbxPath),
-              var content = try? String(contentsOfFile: pbxPath, encoding: .utf8) else {
-            return false
-        }
-
-        var modified = false
-        if let ver = newVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !ver.isEmpty {
-            let regex = try? NSRegularExpression(pattern: #"(MARKETING_VERSION\s*=\s*)([^;]+)(;)"#)
-            let range = NSRange(content.startIndex..., in: content)
-            let updated = regex?.stringByReplacingMatches(in: content, options: [], range: range, withTemplate: "$1\(ver)$3")
-            if let updated, updated != content {
-                content = updated
-                modified = true
-            }
-        }
-        if let bld = newBuild?.trimmingCharacters(in: .whitespacesAndNewlines), !bld.isEmpty {
-            let regex = try? NSRegularExpression(pattern: #"(CURRENT_PROJECT_VERSION\s*=\s*)([^;]+)(;)"#)
-            let range = NSRange(content.startIndex..., in: content)
-            let updated = regex?.stringByReplacingMatches(in: content, options: [], range: range, withTemplate: "$1\(bld)$3")
-            if let updated, updated != content {
-                content = updated
-                modified = true
-            }
-        }
-
-        if modified {
-            do {
-                try content.write(toFile: pbxPath, atomically: true, encoding: .utf8)
-                return true
-            } catch {
-                return false
-            }
-        }
-        return false
+        let outcome = await updateVersionAndBuildDetailed(
+            projectRoot: projectRoot,
+            xcodeprojPath: xcodeprojPath,
+            infoPlistPath: nil,
+            newVersion: newVersion,
+            newBuild: newBuild
+        )
+        return outcome.succeeded
     }
 
-    // MARK: - Private Discovery & Parsers
+    /// 通用版本号/Build 写回：依次兼容经典 project.pbxproj、Xcode 新格式 project.xcproj、以及物理 Info.plist 字面量；若受 .xcconfig / pubspec.yaml 托管则给出明确提示而非静默失败
+    static func updateVersionAndBuildDetailed(
+        projectRoot: String,
+        xcodeprojPath: String?,
+        infoPlistPath: String? = nil,
+        newVersion: String?,
+        newBuild: String?
+    ) async -> VersionUpdateOutcome {
+        let cleanVer = newVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanBld = newBuild?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !cleanVer.isEmpty || !cleanBld.isEmpty else {
+            return VersionUpdateOutcome(succeeded: false, message: "版本号和 Build 号不能同时为空。", storageSource: "")
+        }
 
-    private struct ContainerDiscovery {
-        var iosDirectory: String
-        var workspace: String?
-        var xcodeproj: String?
-    }
-
-    private static func discoverContainers(in rootPath: String) -> ContainerDiscovery {
         let fm = FileManager.default
-        let rootURL = URL(fileURLWithPath: rootPath)
 
-        // 优先检查常见 iOS 工程位置：根目录、ios/、iOS/、platforms/ios/
-        let candidateDirs = [
-            rootPath,
-            rootURL.appendingPathComponent("ios").path,
-            rootURL.appendingPathComponent("iOS").path,
-            rootURL.appendingPathComponent("platforms/ios").path
-        ]
-
-        for dir in candidateDirs {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue,
-                  let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
-            let workspaces = entries.filter { $0.hasSuffix(".xcworkspace") && $0 != "project.xcworkspace" }.sorted()
-            let projects = entries.filter { $0.hasSuffix(".xcodeproj") && $0 != "Pods.xcodeproj" }.sorted()
-            if !workspaces.isEmpty || !projects.isEmpty {
-                return ContainerDiscovery(
-                    iosDirectory: dir,
-                    workspace: workspaces.first.map { URL(fileURLWithPath: dir).appendingPathComponent($0).path },
-                    xcodeproj: projects.first.map { URL(fileURLWithPath: dir).appendingPathComponent($0).path }
-                )
-            }
-        }
-
-        // 回退扫描一级子目录
-        if let entries = try? fm.contentsOfDirectory(atPath: rootPath) {
-            for entry in entries where !entry.hasPrefix(".") && entry != "Pods" && entry != "build" && entry != "node_modules" {
-                let subPath = rootURL.appendingPathComponent(entry).path
-                var isDir: ObjCBool = false
-                if fm.fileExists(atPath: subPath, isDirectory: &isDir), isDir.boolValue,
-                   let subEntries = try? fm.contentsOfDirectory(atPath: subPath) {
-                    let subWs = subEntries.first(where: { $0.hasSuffix(".xcworkspace") && $0 != "project.xcworkspace" })
-                    let subProj = subEntries.first(where: { $0.hasSuffix(".xcodeproj") && $0 != "Pods.xcodeproj" })
-                    if subWs != nil || subProj != nil {
-                        return ContainerDiscovery(
-                            iosDirectory: subPath,
-                            workspace: subWs.map { URL(fileURLWithPath: subPath).appendingPathComponent($0).path },
-                            xcodeproj: subProj.map { URL(fileURLWithPath: subPath).appendingPathComponent($0).path }
+        // 1. 尝试经典 Xcode project.pbxproj
+        if let xcodeprojPath {
+            let pbxPath = URL(fileURLWithPath: xcodeprojPath).appendingPathComponent("project.pbxproj").path
+            if fm.fileExists(atPath: pbxPath),
+               var content = try? String(contentsOfFile: pbxPath, encoding: .utf8) {
+                var modified = false
+                if !cleanVer.isEmpty {
+                    let regex = try? NSRegularExpression(pattern: #"(MARKETING_VERSION\s*=\s*)([^;]+)(;)"#)
+                    let range = NSRange(content.startIndex..., in: content)
+                    let updated = regex?.stringByReplacingMatches(in: content, options: [], range: range, withTemplate: "$1\(cleanVer)$3")
+                    if let updated, updated != content {
+                        content = updated
+                        modified = true
+                    }
+                }
+                if !cleanBld.isEmpty {
+                    let regex = try? NSRegularExpression(pattern: #"(CURRENT_PROJECT_VERSION\s*=\s*)([^;]+)(;)"#)
+                    let range = NSRange(content.startIndex..., in: content)
+                    let updated = regex?.stringByReplacingMatches(in: content, options: [], range: range, withTemplate: "$1\(cleanBld)$3")
+                    if let updated, updated != content {
+                        content = updated
+                        modified = true
+                    }
+                }
+                if modified {
+                    do {
+                        try content.write(toFile: pbxPath, atomically: true, encoding: .utf8)
+                        return VersionUpdateOutcome(
+                            succeeded: true,
+                            message: "已写回 project.pbxproj（v\(cleanVer.isEmpty ? "保持原值" : cleanVer) / Build \(cleanBld.isEmpty ? "保持原值" : cleanBld)）",
+                            storageSource: "project.pbxproj"
                         )
+                    } catch {
+                        return VersionUpdateOutcome(succeeded: false, message: "写入 project.pbxproj 失败：\(error.localizedDescription)", storageSource: "project.pbxproj")
+                    }
+                }
+            }
+
+            // 2. 尝试 Xcode 27 新格式 project.xcproj (JSON)
+            let xcprojPath = URL(fileURLWithPath: xcodeprojPath).appendingPathComponent("project.xcproj").path
+            if fm.fileExists(atPath: xcprojPath),
+               var content = try? String(contentsOfFile: xcprojPath, encoding: .utf8) {
+                var modified = false
+                if !cleanVer.isEmpty {
+                    let regex = try? NSRegularExpression(pattern: #"("MARKETING_VERSION"\s*:\s*")([^"]*)(")"#)
+                    let range = NSRange(content.startIndex..., in: content)
+                    let updated = regex?.stringByReplacingMatches(in: content, options: [], range: range, withTemplate: "$1\(cleanVer)$3")
+                    if let updated, updated != content {
+                        content = updated
+                        modified = true
+                    }
+                }
+                if !cleanBld.isEmpty {
+                    let regex = try? NSRegularExpression(pattern: #"("CURRENT_PROJECT_VERSION"\s*:\s*")([^"]*)(")"#)
+                    let range = NSRange(content.startIndex..., in: content)
+                    let updated = regex?.stringByReplacingMatches(in: content, options: [], range: range, withTemplate: "$1\(cleanBld)$3")
+                    if let updated, updated != content {
+                        content = updated
+                        modified = true
+                    }
+                }
+                if modified {
+                    do {
+                        try content.write(toFile: xcprojPath, atomically: true, encoding: .utf8)
+                        return VersionUpdateOutcome(
+                            succeeded: true,
+                            message: "已写回 project.xcproj（v\(cleanVer.isEmpty ? "保持原值" : cleanVer) / Build \(cleanBld.isEmpty ? "保持原值" : cleanBld)）",
+                            storageSource: "project.xcproj"
+                        )
+                    } catch {
+                        return VersionUpdateOutcome(succeeded: false, message: "写入 project.xcproj 失败：\(error.localizedDescription)", storageSource: "project.xcproj")
                     }
                 }
             }
         }
 
-        return ContainerDiscovery(iosDirectory: rootPath, workspace: nil, xcodeproj: nil)
+        // 3. 回退尝试物理 Info.plist（仅当值为字面量而非 $(MARKETING_VERSION) 变量引用时修改，杜绝破坏宏引用）
+        if let plistPath = infoPlistPath, !plistPath.isEmpty, fm.fileExists(atPath: plistPath),
+           let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+           var plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+            var modified = false
+            var blockedByVariable = false
+
+            if !cleanVer.isEmpty {
+                if let current = plist["CFBundleShortVersionString"] as? String {
+                    if current.contains("$(") || current.contains("${") {
+                        blockedByVariable = true
+                    } else if current != cleanVer {
+                        plist["CFBundleShortVersionString"] = cleanVer
+                        modified = true
+                    }
+                }
+            }
+            if !cleanBld.isEmpty {
+                if let current = plist["CFBundleVersion"] as? String {
+                    if current.contains("$(") || current.contains("${") {
+                        blockedByVariable = true
+                    } else if current != cleanBld {
+                        plist["CFBundleVersion"] = cleanBld
+                        modified = true
+                    }
+                }
+            }
+
+            if modified {
+                do {
+                    let outData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                    try outData.write(to: URL(fileURLWithPath: plistPath), options: .atomic)
+                    return VersionUpdateOutcome(
+                        succeeded: true,
+                        message: "已写回 Info.plist（v\(cleanVer.isEmpty ? "保持原值" : cleanVer) / Build \(cleanBld.isEmpty ? "保持原值" : cleanBld)）",
+                        storageSource: "Info.plist"
+                    )
+                } catch {
+                    return VersionUpdateOutcome(succeeded: false, message: "写入 Info.plist 失败：\(error.localizedDescription)", storageSource: "Info.plist")
+                }
+            } else if blockedByVariable {
+                return VersionUpdateOutcome(
+                    succeeded: false,
+                    message: "当前 Info.plist 使用构建变量引用（如 $(MARKETING_VERSION)），且未在工程主文件中找到直接定义，版本号可能由 .xcconfig 或 pubspec.yaml 托管，请在对应配置文件中修改。",
+                    storageSource: "xcconfig / 外部配置"
+                )
+            }
+        }
+
+        return VersionUpdateOutcome(
+            succeeded: false,
+            message: "未在工程文件或 Info.plist 中发现可直接写回的版本号字段（可能与当前值一致，或由 .xcconfig / pubspec.yaml 外部托管）。",
+            storageSource: "外部配置"
+        )
+    }
+
+    // MARK: - Discovery & Pure Parsers
+
+    private struct ContainerDiscovery {
+        var iosDirectory: String
+        var workspace: String?
+        var xcodeproj: String?
+        var availableContainers: [ProjectContainerCandidate] = []
+    }
+
+    /// 严格判断指定目录是否为真实跨端混编仓库根目录（纯原生工程放 commitlint/husky 的 package.json 不算混编）
+    static func isHybridManifestDirectory(_ dirURL: URL) -> Bool {
+        let fm = FileManager.default
+        let pubspecPath = dirURL.appendingPathComponent("pubspec.yaml").path
+        if fm.fileExists(atPath: pubspecPath),
+           let pubspec = try? String(contentsOfFile: pubspecPath, encoding: .utf8),
+           pubspec.contains("flutter:") {
+            return true
+        }
+        let packageJSONPath = dirURL.appendingPathComponent("package.json").path
+        if fm.fileExists(atPath: packageJSONPath),
+           let data = try? Data(contentsOf: URL(fileURLWithPath: packageJSONPath)),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let deps = (json["dependencies"] as? [String: Any]) ?? [:]
+            let devDeps = (json["devDependencies"] as? [String: Any]) ?? [:]
+            let allKeys = Set(deps.keys).union(devDeps.keys)
+            if allKeys.contains("react-native") || allKeys.contains("expo") || allKeys.contains("@capacitor/core") {
+                return true
+            }
+        }
+        if fm.fileExists(atPath: dirURL.appendingPathComponent("config.xml").path) {
+            return true
+        }
+        return false
+    }
+
+    private static func detectProjectGenerator(repoRoot: String, iosDir: String) -> String? {
+        let fm = FileManager.default
+        let dirs = Array(Set([repoRoot, iosDir]))
+        for dir in dirs {
+            let url = URL(fileURLWithPath: dir)
+            if fm.fileExists(atPath: url.appendingPathComponent("Project.swift").path) ||
+                fm.fileExists(atPath: url.appendingPathComponent("Workspace.swift").path) {
+                return "Tuist"
+            }
+            if fm.fileExists(atPath: url.appendingPathComponent("project.yml").path) ||
+                fm.fileExists(atPath: url.appendingPathComponent("project.yaml").path) {
+                return "XcodeGen"
+            }
+        }
+        return nil
+    }
+
+    private static func detectVersionStorageSource(
+        xcodeprojPath: String?,
+        infoPlistFullPath: String,
+        techStack: ProjectTechStack
+    ) -> String {
+        let fm = FileManager.default
+        if let xcodeprojPath {
+            let pbxPath = URL(fileURLWithPath: xcodeprojPath).appendingPathComponent("project.pbxproj").path
+            if fm.fileExists(atPath: pbxPath),
+               let content = try? String(contentsOfFile: pbxPath, encoding: .utf8),
+               content.contains("MARKETING_VERSION") || content.contains("CURRENT_PROJECT_VERSION") {
+                return "project.pbxproj"
+            }
+            let xcprojPath = URL(fileURLWithPath: xcodeprojPath).appendingPathComponent("project.xcproj").path
+            if fm.fileExists(atPath: xcprojPath),
+               let content = try? String(contentsOfFile: xcprojPath, encoding: .utf8),
+               content.contains("MARKETING_VERSION") || content.contains("CURRENT_PROJECT_VERSION") {
+                return "project.xcproj"
+            }
+        }
+        if !infoPlistFullPath.isEmpty,
+           let data = try? Data(contentsOf: URL(fileURLWithPath: infoPlistFullPath)),
+           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let ver = plist["CFBundleShortVersionString"] as? String,
+           !ver.contains("$(") && !ver.contains("${") {
+            return "Info.plist"
+        }
+        if techStack == .flutter {
+            return "pubspec.yaml"
+        }
+        return "xcconfig / 外部配置"
+    }
+
+    private static func matchProfiles(
+        _ allProfiles: [ProvisioningProfileInfo],
+        bundleID: String,
+        developmentTeam: String
+    ) -> [ProvisioningProfileInfo] {
+        allProfiles.filter { profile in
+            let bundleMatch = profile.matches(bundleIdentifier: bundleID)
+            if !developmentTeam.isEmpty {
+                return bundleMatch && (profile.teamID == developmentTeam || profile.teamID.isEmpty)
+            }
+            return bundleMatch
+        }.sorted { lhs, rhs in
+            if lhs.isExpired != rhs.isExpired { return !lhs.isExpired }
+            return (lhs.expirationDate ?? .distantPast) > (rhs.expirationDate ?? .distantPast)
+        }
+    }
+
+    private static func discoverContainers(in rootPath: String, preferredContainerPath: String? = nil) -> ContainerDiscovery {
+        let fm = FileManager.default
+        let rootURL = URL(fileURLWithPath: rootPath)
+
+        // 收集所有候选工程容器（根目录、ios/、iOS/、platforms/ios/ 及一级子目录）
+        var searchDirs: [String] = [
+            rootPath,
+            rootURL.appendingPathComponent("ios").path,
+            rootURL.appendingPathComponent("iOS").path,
+            rootURL.appendingPathComponent("platforms/ios").path
+        ]
+        if let topEntries = try? fm.contentsOfDirectory(atPath: rootPath) {
+            for entry in topEntries.sorted() where !entry.hasPrefix(".") && entry != "Pods" && entry != "build" && entry != "node_modules" && entry != ".git" {
+                let subPath = rootURL.appendingPathComponent(entry).path
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: subPath, isDirectory: &isDir), isDir.boolValue, !searchDirs.contains(subPath) {
+                    searchDirs.append(subPath)
+                }
+            }
+        }
+
+        var allCandidates: [ProjectContainerCandidate] = []
+        var firstFoundDir: String?
+        var firstWorkspace: String?
+        var firstProject: String?
+
+        for dir in searchDirs {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue,
+                  let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            let workspaces = entries.filter { $0.hasSuffix(".xcworkspace") && $0 != "project.xcworkspace" }.sorted()
+            let projects = entries.filter { $0.hasSuffix(".xcodeproj") && $0 != "Pods.xcodeproj" }.sorted()
+            guard !workspaces.isEmpty || !projects.isEmpty else { continue }
+
+            for ws in workspaces {
+                let full = URL(fileURLWithPath: dir).appendingPathComponent(ws).path
+                allCandidates.append(ProjectContainerCandidate(path: full, name: ws, isWorkspace: true))
+            }
+            for proj in projects {
+                let full = URL(fileURLWithPath: dir).appendingPathComponent(proj).path
+                allCandidates.append(ProjectContainerCandidate(path: full, name: proj, isWorkspace: false))
+            }
+
+            if firstFoundDir == nil {
+                firstFoundDir = dir
+                firstWorkspace = workspaces.first.map { URL(fileURLWithPath: dir).appendingPathComponent($0).path }
+                firstProject = projects.first.map { URL(fileURLWithPath: dir).appendingPathComponent($0).path }
+            }
+        }
+
+        // 若用户显式指定了首选容器且文件存在，优先锁定该容器
+        if let pref = preferredContainerPath, !pref.isEmpty, fm.fileExists(atPath: pref) {
+            let prefURL = URL(fileURLWithPath: pref)
+            let prefDir = prefURL.deletingLastPathComponent().path
+            if pref.hasSuffix(".xcworkspace") {
+                let siblingProj = allCandidates.first(where: { !$0.isWorkspace && URL(fileURLWithPath: $0.path).deletingLastPathComponent().path == prefDir })?.path
+                return ContainerDiscovery(
+                    iosDirectory: prefDir,
+                    workspace: pref,
+                    xcodeproj: siblingProj ?? firstProject,
+                    availableContainers: allCandidates
+                )
+            } else if pref.hasSuffix(".xcodeproj") {
+                return ContainerDiscovery(
+                    iosDirectory: prefDir,
+                    workspace: nil,
+                    xcodeproj: pref,
+                    availableContainers: allCandidates
+                )
+            }
+        }
+
+        return ContainerDiscovery(
+            iosDirectory: firstFoundDir ?? rootPath,
+            workspace: firstWorkspace,
+            xcodeproj: firstProject,
+            availableContainers: allCandidates
+        )
     }
 
     private struct XcodeListOutput: Sendable {
@@ -1026,32 +1481,157 @@ nonisolated enum ProjectScanner {
         return XcodeListOutput()
     }
 
+    /// 纯函数：按 Target 分块解析 `xcodebuild -showBuildSettings` 输出，精准锁定主 Application Target 并分离所有 App Extension / Watch / AppClip Target
+    static func parseBuildSettingsOutput(
+        _ stdout: String,
+        preferredTargetName: String? = nil
+    ) -> ParsedBuildSettingsResult {
+        struct TargetBlock {
+            var targetName: String
+            var settings: [String: String]
+        }
+
+        var blocks: [TargetBlock] = []
+        var currentName = ""
+        var currentSettings: [String: String] = [:]
+        var hasSeenHeader = false
+
+        let headerRegex = try? NSRegularExpression(pattern: #"^Build settings for action .+ and target (.+):$"#)
+
+        for rawLine in stdout.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+
+            let range = NSRange(trimmed.startIndex..., in: trimmed)
+            if let match = headerRegex?.firstMatch(in: trimmed, options: [], range: range),
+               let nameRange = Range(match.range(at: 1), in: trimmed) {
+                if hasSeenHeader || !currentSettings.isEmpty {
+                    blocks.append(TargetBlock(targetName: currentName, settings: currentSettings))
+                }
+                hasSeenHeader = true
+                currentName = String(trimmed[nameRange])
+                currentSettings = [:]
+                continue
+            }
+
+            guard let eqRange = trimmed.range(of: " = ") else { continue }
+            let key = String(trimmed[..<eqRange.lowerBound])
+            let val = String(trimmed[eqRange.upperBound...])
+            if currentSettings[key] == nil {
+                currentSettings[key] = val
+            }
+        }
+        if hasSeenHeader || !currentSettings.isEmpty {
+            blocks.append(TargetBlock(targetName: currentName, settings: currentSettings))
+        }
+
+        guard !blocks.isEmpty else {
+            return ParsedBuildSettingsResult()
+        }
+
+        func isMainApplicationBlock(_ block: TargetBlock) -> Bool {
+            let pt = block.settings["PRODUCT_TYPE"] ?? ""
+            let ext = block.settings["WRAPPER_EXTENSION"] ?? ""
+            if pt == "com.apple.product-type.application" {
+                return true
+            }
+            if ext == "app" && !pt.contains("watchapp") && !pt.contains("on-demand-install-capable") {
+                return true
+            }
+            return false
+        }
+
+        func isExtensionOrCompanionBlock(_ block: TargetBlock) -> Bool {
+            let pt = block.settings["PRODUCT_TYPE"] ?? ""
+            let ext = block.settings["WRAPPER_EXTENSION"] ?? ""
+            return pt.contains("app-extension")
+                || ext == "appex"
+                || pt == "com.apple.product-type.application.on-demand-install-capable"
+                || pt == "com.apple.product-type.application.watchapp2"
+                || pt == "com.apple.product-type.application.watchapp"
+                || pt == "com.apple.product-type.watchkit2-extension"
+        }
+
+        let chosenIndex: Int = {
+            if let pref = preferredTargetName, !pref.isEmpty,
+               let idx = blocks.firstIndex(where: { isMainApplicationBlock($0) && $0.targetName == pref }) {
+                return idx
+            }
+            if let idx = blocks.firstIndex(where: { isMainApplicationBlock($0) }) {
+                return idx
+            }
+            if let pref = preferredTargetName, !pref.isEmpty,
+               let idx = blocks.firstIndex(where: { $0.targetName == pref }) {
+                return idx
+            }
+            if let idx = blocks.firstIndex(where: { !($0.settings["PRODUCT_BUNDLE_IDENTIFIER"] ?? "").isEmpty }) {
+                return idx
+            }
+            return 0
+        }()
+
+        let mainBlock = blocks[chosenIndex]
+        let mainBundleID = mainBlock.settings["PRODUCT_BUNDLE_IDENTIFIER"] ?? ""
+
+        var extensions: [AppExtensionTargetInfo] = []
+        var seenExtBundleIDs: Set<String> = []
+        for (idx, block) in blocks.enumerated() where idx != chosenIndex {
+            guard isExtensionOrCompanionBlock(block) else { continue }
+            let extBundleID = block.settings["PRODUCT_BUNDLE_IDENTIFIER"] ?? ""
+            guard !extBundleID.isEmpty, extBundleID != mainBundleID, !seenExtBundleIDs.contains(extBundleID) else {
+                continue
+            }
+            seenExtBundleIDs.insert(extBundleID)
+            extensions.append(AppExtensionTargetInfo(
+                name: block.targetName.isEmpty ? (block.settings["PRODUCT_NAME"] ?? extBundleID) : block.targetName,
+                bundleIdentifier: extBundleID,
+                productType: block.settings["PRODUCT_TYPE"] ?? "com.apple.product-type.app-extension",
+                developmentTeam: block.settings["DEVELOPMENT_TEAM"] ?? "",
+                codeSignStyle: block.settings["CODE_SIGN_STYLE"] ?? "Automatic"
+            ))
+        }
+
+        return ParsedBuildSettingsResult(
+            appTargetName: mainBlock.targetName,
+            appSettings: mainBlock.settings,
+            extensionTargets: extensions
+        )
+    }
+
     private static func fetchBuildSettings(
         workspacePath: String?,
         xcodeprojPath: String?,
         scheme: String,
-        configuration: String
-    ) async -> [String: String] {
-        var args = ["-showBuildSettings"]
-        if let ws = workspacePath {
-            args += ["-workspace", ws]
-        } else if let proj = xcodeprojPath {
-            args += ["-project", proj]
-        }
-        args += ["-scheme", scheme, "-configuration", configuration]
-
-        let res = await ShellRunner.run(executable: "/usr/bin/xcodebuild", arguments: args)
-        var dict: [String: String] = [:]
-        for line in res.stdout.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard let eqRange = trimmed.range(of: " = ") else { continue }
-            let key = String(trimmed[..<eqRange.lowerBound])
-            let val = String(trimmed[eqRange.upperBound...])
-            if dict[key] == nil {
-                dict[key] = val
+        configuration: String,
+        preferredTargetName: String? = nil
+    ) async -> ParsedBuildSettingsResult {
+        func runQuery(useWorkspace: Bool) async -> ParsedBuildSettingsResult {
+            var args = ["-showBuildSettings"]
+            if useWorkspace, let ws = workspacePath {
+                args += ["-workspace", ws]
+            } else if let proj = xcodeprojPath {
+                args += ["-project", proj]
+            } else {
+                return ParsedBuildSettingsResult()
             }
+            args += ["-scheme", scheme, "-configuration", configuration]
+            let res = await ShellRunner.run(executable: "/usr/bin/xcodebuild", arguments: args)
+            return parseBuildSettingsOutput(res.stdout, preferredTargetName: preferredTargetName)
         }
-        return dict
+
+        if workspacePath != nil {
+            let wsResult = await runQuery(useWorkspace: true)
+            if !wsResult.appSettings.isEmpty {
+                return wsResult
+            }
+            // 容错回退：若 .xcworkspace 因 Pods/Scheme 尚未同步导致读取为空，自动回退用 .xcodeproj 读取基础配置
+            if xcodeprojPath != nil {
+                return await runQuery(useWorkspace: false)
+            }
+            return wsResult
+        }
+        return await runQuery(useWorkspace: false)
     }
 
     private static func inspectGitRepository(at rootPath: String) async -> GitRepositoryInfo {
@@ -1108,13 +1688,13 @@ nonisolated enum ProjectScanner {
         )
     }
 
-    private static func inspectDependencies(repoRoot: String, iosDir: String) async -> DependencyStatus {
+    static func inspectDependencies(repoRoot: String, iosDir: String) async -> DependencyStatus {
         let fm = FileManager.default
         let repoURL = URL(fileURLWithPath: repoRoot)
         let iosURL = URL(fileURLWithPath: iosDir)
         var status = DependencyStatus()
 
-        // 1. 混编技术栈识别：Flutter / React Native / Capacitor / Cordova
+        // 1. 混编技术栈识别：Flutter / React Native (含 Expo) / Capacitor / Cordova
         let pubspecPath = repoURL.appendingPathComponent("pubspec.yaml").path
         let packageJSONPath = repoURL.appendingPathComponent("package.json").path
 
@@ -1138,7 +1718,7 @@ nonisolated enum ProjectScanner {
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let deps = (json["dependencies"] as? [String: Any]) ?? [:]
             let devDeps = (json["devDependencies"] as? [String: Any]) ?? [:]
-            if let rnVer = (deps["react-native"] as? String) ?? (devDeps["react-native"] as? String) {
+            if let rnVer = (deps["react-native"] as? String) ?? (devDeps["react-native"] as? String) ?? (deps["expo"] as? String) {
                 status.techStack = .reactNative
                 status.reactNativeVersion = rnVer
                 if fm.fileExists(atPath: repoURL.appendingPathComponent("yarn.lock").path) {
@@ -1149,13 +1729,16 @@ nonisolated enum ProjectScanner {
                     status.reactNativePackageManager = "npm"
                 }
                 let nodeModulesPath = repoURL.appendingPathComponent("node_modules/react-native").path
-                status.nodeModulesReady = fm.fileExists(atPath: nodeModulesPath)
+                let expoNodeModulesPath = repoURL.appendingPathComponent("node_modules/expo").path
+                status.nodeModulesReady = fm.fileExists(atPath: nodeModulesPath) || fm.fileExists(atPath: expoNodeModulesPath)
                 if !status.nodeModulesReady {
                     status.hybridIssueSummary = "未检测到 node_modules/react-native，请先安装 JS 依赖"
                 }
-            } else if deps["@capacitor/core"] != nil || fm.fileExists(atPath: repoURL.appendingPathComponent("config.xml").path) {
+            } else if deps["@capacitor/core"] != nil || devDeps["@capacitor/core"] != nil || fm.fileExists(atPath: repoURL.appendingPathComponent("config.xml").path) {
                 status.techStack = .hybridOther
             }
+        } else if fm.fileExists(atPath: repoURL.appendingPathComponent("config.xml").path) {
+            status.techStack = .hybridOther
         }
 
         // 2. CocoaPods 检测（在 iosDir 下查找 Podfile 与 Pods）
@@ -1274,22 +1857,31 @@ nonisolated enum ProjectScanner {
         return discovered.sorted()
     }
 
-    private static func parseInfoPlist(iosDir: String, relativePath: String, fallbackProductName: String) -> InfoPlistSummary {
+    static func parseInfoPlist(
+        iosDir: String,
+        relativePath: String,
+        fallbackProductName: String,
+        buildSettings: [String: String] = [:]
+    ) -> InfoPlistSummary {
         var summary = InfoPlistSummary()
-        guard !relativePath.isEmpty else { return summary }
-        let fullPath = relativePath.hasPrefix("/")
-            ? relativePath
-            : URL(fileURLWithPath: iosDir).appendingPathComponent(relativePath).path
-        summary.path = fullPath
+        var plist: [String: Any] = [:]
 
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: fullPath)),
-              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-            return summary
+        if !relativePath.isEmpty {
+            let fullPath = relativePath.hasPrefix("/")
+                ? relativePath
+                : URL(fileURLWithPath: iosDir).appendingPathComponent(relativePath).path
+            summary.path = fullPath
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: fullPath)),
+               let parsed = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                plist = parsed
+            }
         }
 
-        if let disp = plist["CFBundleDisplayName"] as? String, !disp.contains("$(") {
+        if let disp = plist["CFBundleDisplayName"] as? String, !disp.isEmpty, !disp.contains("$(") {
             summary.displayName = disp
-        } else if let name = plist["CFBundleName"] as? String, !name.contains("$(") {
+        } else if let keyDisp = buildSettings["INFOPLIST_KEY_CFBundleDisplayName"], !keyDisp.isEmpty, !keyDisp.contains("$(") {
+            summary.displayName = keyDisp
+        } else if let name = plist["CFBundleName"] as? String, !name.isEmpty, !name.contains("$(") {
             summary.displayName = name
         } else {
             summary.displayName = fallbackProductName
@@ -1297,6 +1889,8 @@ nonisolated enum ProjectScanner {
 
         if let region = plist["CFBundleDevelopmentRegion"] as? String, !region.isEmpty, !region.contains("$(") {
             summary.developmentRegion = region
+        } else if let bsRegion = buildSettings["DEVELOPMENT_LANGUAGE"], !bsRegion.isEmpty, !bsRegion.contains("$(") {
+            summary.developmentRegion = bsRegion
         }
 
         if let urlTypes = plist["CFBundleURLTypes"] as? [[String: Any]] {
@@ -1314,7 +1908,7 @@ nonisolated enum ProjectScanner {
             summary.applicationQueriesSchemes = unique
         }
 
-        // 动态发现 Info.plist 中配置的所有隐私权限声明 (NS*UsageDescription)
+        // 动态发现 Info.plist 与现代 Xcode INFOPLIST_KEY_* 中配置的所有隐私权限声明 (NS*UsageDescription)
         let knownPermissionLabels: [String: String] = [
             "NSCameraUsageDescription": "相机",
             "NSMicrophoneUsageDescription": "麦克风",
@@ -1340,8 +1934,13 @@ nonisolated enum ProjectScanner {
             "NSSiriUsageDescription": "Siri",
             "NSHomeKitUsageDescription": "HomeKit"
         ]
+        var detectedPermKeys: Set<String> = Set(plist.keys.filter { $0.hasSuffix("UsageDescription") })
+        for (bsKey, bsVal) in buildSettings where bsKey.hasPrefix("INFOPLIST_KEY_") && bsKey.hasSuffix("UsageDescription") && !bsVal.isEmpty {
+            let stripped = String(bsKey.dropFirst("INFOPLIST_KEY_".count))
+            detectedPermKeys.insert(stripped)
+        }
         var detectedPerms: [String] = []
-        for key in plist.keys.sorted() where key.hasSuffix("UsageDescription") {
+        for key in detectedPermKeys.sorted() {
             if let label = knownPermissionLabels[key] {
                 detectedPerms.append(label)
             } else {
@@ -1378,15 +1977,18 @@ nonisolated enum ProjectScanner {
             }
         }
 
-        // 屏幕方向
+        // 屏幕方向（兼容物理 Info.plist 与现代 INFOPLIST_KEY_UISupportedInterfaceOrientations）
+        let orientationMap: [String: String] = [
+            "UIInterfaceOrientationPortrait": "竖屏",
+            "UIInterfaceOrientationPortraitUpsideDown": "倒置竖屏",
+            "UIInterfaceOrientationLandscapeLeft": "左横屏",
+            "UIInterfaceOrientationLandscapeRight": "右横屏"
+        ]
         if let orientations = plist["UISupportedInterfaceOrientations"] as? [String], !orientations.isEmpty {
-            let map: [String: String] = [
-                "UIInterfaceOrientationPortrait": "竖屏",
-                "UIInterfaceOrientationPortraitUpsideDown": "倒置竖屏",
-                "UIInterfaceOrientationLandscapeLeft": "左横屏",
-                "UIInterfaceOrientationLandscapeRight": "右横屏"
-            ]
-            summary.supportedOrientations = orientations.map { map[$0] ?? $0.replacingOccurrences(of: "UIInterfaceOrientation", with: "") }
+            summary.supportedOrientations = orientations.map { orientationMap[$0] ?? $0.replacingOccurrences(of: "UIInterfaceOrientation", with: "") }
+        } else if let bsOrient = buildSettings["INFOPLIST_KEY_UISupportedInterfaceOrientations"] ?? buildSettings["INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone"], !bsOrient.isEmpty {
+            let tokens = bsOrient.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            summary.supportedOrientations = tokens.map { orientationMap[$0] ?? $0.replacingOccurrences(of: "UIInterfaceOrientation", with: "") }
         }
 
         // 设备能力要求
@@ -1397,15 +1999,24 @@ nonisolated enum ProjectScanner {
         // 强制外观模式
         if let style = plist["UIUserInterfaceStyle"] as? String, !style.isEmpty {
             summary.userInterfaceStyle = style
+        } else if let bsStyle = buildSettings["INFOPLIST_KEY_UIUserInterfaceStyle"], !bsStyle.isEmpty {
+            summary.userInterfaceStyle = bsStyle
         }
 
         // 出口合规声明
         if let enc = plist["ITSAppUsesNonExemptEncryption"] as? Bool {
             summary.usesNonExemptEncryption = enc
+        } else if let bsEnc = buildSettings["INFOPLIST_KEY_ITSAppUsesNonExemptEncryption"]?.lowercased(), !bsEnc.isEmpty {
+            if bsEnc == "yes" || bsEnc == "true" || bsEnc == "1" {
+                summary.usesNonExemptEncryption = true
+            } else if bsEnc == "no" || bsEnc == "false" || bsEnc == "0" {
+                summary.usesNonExemptEncryption = false
+            }
         }
 
         // Scene 多窗口支持
-        summary.supportsSceneManifest = plist["UIApplicationSceneManifest"] != nil
+        summary.supportsSceneManifest = (plist["UIApplicationSceneManifest"] != nil)
+            || (buildSettings["INFOPLIST_KEY_UIApplicationSceneManifest_Generation"]?.uppercased() == "YES")
 
         return summary
     }

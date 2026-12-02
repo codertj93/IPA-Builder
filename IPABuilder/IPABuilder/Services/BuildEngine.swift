@@ -113,9 +113,10 @@ nonisolated enum BuildEngine {
             if !fm.fileExists(atPath: podsPbx) || lockMismatch {
                 callbacks.onStageChange(.prepare, "检测到 CocoaPods 不完整，正在执行 pod install...")
                 emit(.warning, "⚠️ 检测到 CocoaPods 依赖不完整或锁文件不一致，正在自动执行 pod install...")
+                let podCmd = "if command -v pod >/dev/null 2>&1; then env -u BUNDLE_GEMFILE -u RUBYOPT pod install; elif [ -f Gemfile ] || [ -f ../Gemfile ]; then bundle exec pod install; else pod install; fi"
                 let podRes = await ShellRunner.stream(
                     executable: "/bin/zsh",
-                    arguments: ["-c", "env -u BUNDLE_GEMFILE -u RUBYOPT pod install"],
+                    arguments: ["-c", podCmd],
                     workingDirectory: request.iosProjectDirectory,
                     cancellationBox: cancellationBox
                 ) { line, isErr in
@@ -141,15 +142,18 @@ nonisolated enum BuildEngine {
         // 可选：自动自增 Build 号
         if request.autoIncrementBuild {
             let nextStr = String((Int(effectiveBuildNumber) ?? 0) + 1)
-            let updated = await ProjectScanner.updateVersionAndBuild(
+            let outcome = await ProjectScanner.updateVersionAndBuildDetailed(
                 projectRoot: request.projectRootPath,
                 xcodeprojPath: request.xcodeprojPath,
+                infoPlistPath: request.infoPlistPath,
                 newVersion: nil,
                 newBuild: nextStr
             )
-            if updated {
+            if outcome.succeeded {
                 effectiveBuildNumber = nextStr
-                emit(.success, "🔢 Build 号已自动自增为：\(effectiveBuildNumber)")
+                emit(.success, "🔢 Build 号已自动自增为：\(effectiveBuildNumber)（\(outcome.storageSource)）")
+            } else {
+                emit(.warning, "⚠️ 自动自增 Build 号跳过：\(outcome.message)")
             }
         }
 
@@ -224,19 +228,29 @@ nonisolated enum BuildEngine {
             "-archivePath", archivePath
         ]
 
-        // 签名模式参数注入：支持无 Apple 账号登录的手动证书与描述文件签名！
+        // 签名模式参数注入：支持无 Apple 账号登录的手动证书与描述文件签名（并安全兼容含 App Extensions 的多 Target 工程）
         let isManualSigning = request.signingMode == .manual
         if isManualSigning {
-            archiveArgs.append("CODE_SIGN_STYLE=Manual")
-            if !request.manualSigningIdentityName.isEmpty {
-                archiveArgs.append("CODE_SIGN_IDENTITY=\(request.manualSigningIdentityName)")
-            }
-            if let profile = request.manualProfile {
-                archiveArgs.append("PROVISIONING_PROFILE_SPECIFIER=\(profile.name)")
-                if !profile.teamID.isEmpty {
+            if !request.hasExtensionTargets {
+                archiveArgs.append("CODE_SIGN_STYLE=Manual")
+                if !request.manualSigningIdentityName.isEmpty {
+                    archiveArgs.append("CODE_SIGN_IDENTITY=\(request.manualSigningIdentityName)")
+                }
+                if let profile = request.manualProfile {
+                    archiveArgs.append("PROVISIONING_PROFILE_SPECIFIER=\(profile.name)")
+                    if !profile.teamID.isEmpty {
+                        archiveArgs.append("DEVELOPMENT_TEAM=\(profile.teamID)")
+                    }
+                    emit(.info, "🔐 使用手动签名：证书「\(request.manualSigningIdentityName)」+ 描述文件「\(profile.name)」")
+                }
+            } else {
+                if !request.manualSigningIdentityName.isEmpty {
+                    archiveArgs.append("CODE_SIGN_IDENTITY=\(request.manualSigningIdentityName)")
+                }
+                if let profile = request.manualProfile, !profile.teamID.isEmpty {
                     archiveArgs.append("DEVELOPMENT_TEAM=\(profile.teamID)")
                 }
-                emit(.info, "🔐 使用手动签名：证书「\(request.manualSigningIdentityName)」+ 描述文件「\(profile.name)」")
+                emit(.info, "🔐 多 Target 工程手动签名：Archive 保留各 Target 自身配置，Export 阶段按 Bundle ID 精准映射主 App 与 \(request.extensionManualProfiles.count) 个扩展描述文件")
             }
         } else {
             if request.signingMode == .automatic {
@@ -264,7 +278,7 @@ nonisolated enum BuildEngine {
         })
 
         emit(.command, "$ xcodebuild \(archiveArgs.joined(separator: " "))")
-        let archiveRes = await ShellRunner.stream(
+        var archiveRes = await ShellRunner.stream(
             executable: "/usr/bin/xcodebuild",
             arguments: archiveArgs,
             workingDirectory: request.iosProjectDirectory,
@@ -272,6 +286,35 @@ nonisolated enum BuildEngine {
         ) { line, isErr in
             progressTracker.observe(line: line)
             emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
+        }
+
+        // 自愈容错：若与正在打开的 Xcode IDE 发生 DerivedData 锁冲突，自动使用隔离 DerivedData 目录重试一次
+        if !cancellationBox.isCancelled && !archiveRes.succeeded {
+            let lowerOut = archiveRes.combinedOutput.lowercased()
+            let isDerivedDataConflict = lowerOut.contains("database is locked")
+                || lowerOut.contains("invalid reuse after initialization failure")
+                || lowerOut.contains("build.db")
+            if isDerivedDataConflict && !archiveArgs.contains("-derivedDataPath") {
+                let isolatedDD = workTempDir.appendingPathComponent("IsolatedDerivedData").path
+                var retryArgs = archiveArgs
+                if let archiveIdx = retryArgs.lastIndex(of: "archive") {
+                    retryArgs.insert(contentsOf: ["-derivedDataPath", isolatedDD], at: archiveIdx)
+                } else {
+                    retryArgs += ["-derivedDataPath", isolatedDD]
+                }
+                callbacks.onStageChange(.archive, "检测到 DerivedData 占用，已自动切换隔离目录重试编译...")
+                emit(.warning, "⚠️ 检测到 Xcode IDE 正在占用共享 DerivedData，自动切换至隔离目录重试编译...")
+                emit(.command, "$ xcodebuild \(retryArgs.joined(separator: " "))")
+                archiveRes = await ShellRunner.stream(
+                    executable: "/usr/bin/xcodebuild",
+                    arguments: retryArgs,
+                    workingDirectory: request.iosProjectDirectory,
+                    cancellationBox: cancellationBox
+                ) { line, isErr in
+                    progressTracker.observe(line: line)
+                    emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
+                }
+            }
         }
 
         if cancellationBox.isCancelled {
@@ -363,13 +406,31 @@ nonisolated enum BuildEngine {
 
             callbacks.onStageChange(.exportIPA, "正在执行 xcodebuild -exportArchive...")
             emit(.command, "$ xcodebuild \(exportArgs.joined(separator: " "))")
-            let exportRes = await ShellRunner.stream(
+            var exportRes = await ShellRunner.stream(
                 executable: "/usr/bin/xcodebuild",
                 arguments: exportArgs,
                 workingDirectory: request.iosProjectDirectory,
                 cancellationBox: cancellationBox
             ) { line, isErr in
                 emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
+            }
+
+            // 兼容旧版 Xcode (14 / 15.0-15.3)：若不识别 app-store-connect，自动回退为 app-store 重试导出
+            if !cancellationBox.isCancelled && !exportRes.succeeded && request.packagingType == .testFlight {
+                let lowerExport = exportRes.combinedOutput.lowercased()
+                if lowerExport.contains("app-store-connect") || lowerExport.contains("invalid value") {
+                    emit(.warning, "⚠️ 当前 Xcode 版本需使用旧版导出标识，自动切换 method=app-store 重试导出...")
+                    if (try? writeExportOptionsPlist(to: exportOptionsURL, request: request, exportMethodOverride: "app-store")) != nil {
+                        exportRes = await ShellRunner.stream(
+                            executable: "/usr/bin/xcodebuild",
+                            arguments: exportArgs,
+                            workingDirectory: request.iosProjectDirectory,
+                            cancellationBox: cancellationBox
+                        ) { line, isErr in
+                            emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
+                        }
+                    }
+                }
             }
 
             if cancellationBox.isCancelled {
@@ -558,10 +619,13 @@ nonisolated enum BuildEngine {
         return candidate.path
     }
 
-    private static func writeExportOptionsPlist(to url: URL, request: BuildRequest) throws {
+    static func buildExportOptionsDictionary(
+        for request: BuildRequest,
+        exportMethodOverride: String? = nil
+    ) -> [String: Any] {
         let isManual = request.signingMode == .manual || (request.signingMode == .projectDefault && request.projectDefaultSignStyle.lowercased() == "manual")
         var dict: [String: Any] = [
-            "method": request.packagingType.exportMethod,
+            "method": exportMethodOverride ?? request.packagingType.exportMethod,
             "signingStyle": isManual ? "manual" : "automatic",
             "compileBitcode": false,
             "stripSwiftSymbols": true,
@@ -583,10 +647,26 @@ nonisolated enum BuildEngine {
             if !request.manualSigningIdentityName.isEmpty {
                 dict["signingCertificate"] = request.manualSigningIdentityName
             }
+            var profilesMap: [String: String] = [:]
             if let prof = request.manualProfile, !request.bundleIdentifier.isEmpty {
-                dict["provisioningProfiles"] = [request.bundleIdentifier: prof.name]
+                profilesMap[request.bundleIdentifier] = prof.name
+            }
+            for (extBundleID, extProf) in request.extensionManualProfiles where !extBundleID.isEmpty {
+                profilesMap[extBundleID] = extProf.name
+            }
+            if !profilesMap.isEmpty {
+                dict["provisioningProfiles"] = profilesMap
             }
         }
+        return dict
+    }
+
+    private static func writeExportOptionsPlist(
+        to url: URL,
+        request: BuildRequest,
+        exportMethodOverride: String? = nil
+    ) throws {
+        let dict = buildExportOptionsDictionary(for: request, exportMethodOverride: exportMethodOverride)
         let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
         try data.write(to: url)
     }

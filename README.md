@@ -6,7 +6,7 @@
 
 **轻量、原生、开箱即用的 macOS iOS 工程体检、多类型 IPA 打包与自动分发软件**
 
-[![Download macOS](https://img.shields.io/badge/Download-macOS%20DMG%20v1.0.3-0071E3?style=flat-square&logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/raw/main/releases/IPABuilder-v1.0.3-macOS.dmg)
+[![Download macOS](https://img.shields.io/badge/Download-macOS%20DMG%20v1.0.4-0071E3?style=flat-square&logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/raw/main/releases/IPABuilder-v1.0.4-macOS.dmg)
 [![macOS 14.0+](https://img.shields.io/badge/macOS-14.0%2B%20(Universal)-10B981?style=flat-square)](https://github.com/codertj93/IPA-Builder/releases)
 [![SwiftUI](https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white)](https://developer.apple.com/xcode/swiftui/)
 [![License](https://img.shields.io/badge/License-MIT-6366F1?style=flat-square)](LICENSE)
@@ -44,7 +44,7 @@
 
 ### 直接下载安装包（推荐）
 - **macOS 通用版（Apple Silicon & Intel，macOS 14.0+）**：
-  👉 [点击下载 IPABuilder-v1.0.3-macOS.dmg](https://github.com/codertj93/IPA-Builder/raw/main/releases/IPABuilder-v1.0.3-macOS.dmg)（或前往 [releases 目录](releases/IPABuilder-v1.0.3-macOS.dmg) / [GitHub Releases](https://github.com/codertj93/IPA-Builder/releases)）
+  👉 [点击下载 IPABuilder-v1.0.4-macOS.dmg](https://github.com/codertj93/IPA-Builder/raw/main/releases/IPABuilder-v1.0.4-macOS.dmg)（或前往 [releases 目录](releases/IPABuilder-v1.0.4-macOS.dmg) / [GitHub Releases](https://github.com/codertj93/IPA-Builder/releases)）
 - 下载后双击 `.dmg`，将 **IPA Builder** 拖入 `Applications` 即可使用。
   > 首次打开若 macOS 提示「无法验证开发者」（开源未公证应用正常提示），可在「系统设置 → 隐私与安全性」点击 **仍要打开**，或在终端执行：`xattr -cr "/Applications/IPA Builder.app"`。
 
@@ -59,6 +59,7 @@ open IPABuilder/IPABuilder.xcodeproj
 
 ## 更新日志
 
+- **v1.0.4 (Build 5)**：全面提升异构 iOS 工程兼容性与打包自愈容错能力——重构按 Target 分块的 BuildSettings 精准解析与 App Extensions（Widget/推送/分享/App Clip/Watch）多 Target 手动签名闭环；新增多环境 Scheme/Configuration 切换即时热刷新、多容器（`.xcworkspace`/`.xcodeproj`）切换、生成式 `INFOPLIST_KEY_*` 解析与通用版本号写回（兼容 `pbxproj` / `xcproj` / `Info.plist`）；新增 Finder 启动全版本工具链 PATH 自动发现（nvm/volta/fvm/rbenv/asdf/mise）、Xcode IDE DerivedData 锁冲突自动隔离重试、旧版 Xcode `app-store` 导出标识自动回退与 Bundler-aware `pod install`；优化新 Mac 云端自动托管防误拦、非 iOS 平台与 `xcode-select` 精准引导及 16 类常见编译报错中文诊断。
 - **v1.0.3 (Build 4)**：新增 Git 分支安全切换（未提交代码强阻断、支持显式 Stash 暂存切换及切分支全量重扫）、打包前实时「未拉取远端提交 / 未提交修改」代码卫士与安全快进拉取；重构打包类型→分发模式→群机器人因果逻辑（严格过滤不兼容平台、默认安全仅本地打包、群机器人强依赖云端分发链接、手动签名自动匹配证书与描述文件）；全面排查并修复窄屏下日志溢出裁切、卡片文字截断、多列基线错位等 UI 控件尺寸与间距问题。
 - **v1.0.2 (Build 3)**：新增双版本 IPA 体积与权限 Diff 对比、已连接真机 UDID 一键白名单核验、Pre/Post-Build 自定义脚本钩子、沙盒产物库按策略智能清理、历史记录多维筛选与清空二次确认、日志导出与自动滚底开关、构建失败诊断一键复制。
 - **v1.0.1 (Build 2)**：新增 dSYM 符号表自动归档与导出、历史 IPA 无需重编一键补传分发、基于 `xcrun devicectl` 的已连接 iPhone/iPad 真机直装、macOS Keychain 凭证加密托管与团队配置脱敏导入/导出。

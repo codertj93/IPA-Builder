@@ -108,6 +108,12 @@ struct ProjectOverviewView: View {
                             if !scan.swiftVersion.isEmpty {
                                 StatusPill(text: "Swift \(scan.swiftVersion)", icon: "swift", tint: .orange)
                             }
+                            if let gen = scan.projectGeneratorKind, !gen.isEmpty {
+                                StatusPill(text: gen, icon: "wand.and.stars", tint: .purple)
+                            }
+                            if !scan.extensionTargets.isEmpty {
+                                StatusPill(text: "\(scan.extensionTargets.count) 个扩展", icon: "puzzlepiece.extension.fill", tint: .blue)
+                            }
                         }
 
                         HStack(spacing: 10) {
@@ -186,6 +192,28 @@ struct ProjectOverviewView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
+                    if scan.availableContainers.count > 1 {
+                        Menu {
+                            ForEach(scan.availableContainers) { candidate in
+                                let isActive = (candidate.path == scan.workspacePath) || (scan.workspacePath == nil && candidate.path == scan.xcodeprojPath)
+                                Button {
+                                    Task { await store.selectContainer(for: project.id, containerPath: candidate.path) }
+                                } label: {
+                                    Label(
+                                        candidate.name,
+                                        systemImage: isActive ? "checkmark" : (candidate.isWorkspace ? "square.stack.3d.up" : "hammer")
+                                    )
+                                }
+                            }
+                        } label: {
+                            Label("切换容器", systemImage: "square.stack.3d.up")
+                                .font(AppFont.caption)
+                        }
+                        .menuStyle(.borderedButton)
+                        .controlSize(.small)
+                        .help("该仓库包含 \(scan.availableContainers.count) 个工程容器，点击可切换扫描与编译目标")
+                    }
+
                     if scan.gitInfo.isGitRepo {
                         Button {
                             showBranchSwitcher = true
@@ -198,7 +226,7 @@ struct ProjectOverviewView: View {
                         .help("当前分支：\(scan.gitInfo.currentBranch) · 点击切换 Git 分支")
                     }
 
-                    if scan.xcodeprojPath != nil {
+                    if scan.xcodeprojPath != nil || !scan.infoPlist.path.isEmpty {
                         Button {
                             editVersion = scan.marketingVersion
                             editBuild = scan.buildNumber
@@ -510,6 +538,42 @@ struct ProjectOverviewView: View {
                         }
                     }
                 }
+
+                if !scan.extensionTargets.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("已识别 App Extensions / 伴生 Target (\(scan.extensionTargets.count))")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+
+                        VStack(spacing: 6) {
+                            ForEach(scan.extensionTargets) { ext in
+                                HStack(spacing: 8) {
+                                    Image(systemName: "puzzlepiece.extension.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.blue)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        HStack(spacing: 6) {
+                                            Text(ext.name)
+                                                .font(AppFont.bodyMedium)
+                                                .lineLimit(1)
+                                            StatusPill(text: ext.kindLabel, tint: .blue)
+                                        }
+                                        Text(ext.bundleIdentifier)
+                                            .font(AppFont.monoSmall)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
@@ -525,9 +589,15 @@ struct ProjectOverviewView: View {
             VStack(alignment: .leading, spacing: 14) {
                 SectionHeaderRow(
                     title: "已配置系统能力与 Info.plist 明细",
-                    subtitle: "动态呈现该工程实际声明的权限、能力、路由与运行策略",
+                    subtitle: scan.usesGeneratedInfoPlist
+                        ? "已自动兼容现代 Xcode 生成式 Info.plist（INFOPLIST_KEY_*）"
+                        : "动态呈现该工程实际声明的权限、能力、路由与运行策略",
                     icon: "lock.shield.fill"
-                )
+                ) {
+                    if scan.usesGeneratedInfoPlist {
+                        StatusPill(text: "生成式 Info.plist", tint: .teal)
+                    }
+                }
 
                 Divider()
 
@@ -893,12 +963,17 @@ struct ProjectOverviewView: View {
     // MARK: - Version Editor Sheet
 
     private var versionEditorSheet: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let storageHint = project.lastScan?.versionStorageSource ?? ""
+        return VStack(alignment: .leading, spacing: 16) {
             Text("修改应用版本号")
                 .font(AppFont.pageTitle)
-            Text("将直接安全更新 project.pbxproj 中的 MARKETING_VERSION 与 CURRENT_PROJECT_VERSION。")
-                .font(AppFont.secondary)
-                .foregroundStyle(.secondary)
+            Text(
+                storageHint.isEmpty
+                    ? "将自动兼容 project.pbxproj、project.xcproj 或物理 Info.plist 安全写回版本号。"
+                    : "检测到当前版本号存储来源：\(storageHint)，保存后将自动安全写回并重新扫描工程。"
+            )
+            .font(AppFont.secondary)
+            .foregroundStyle(.secondary)
 
             Form {
                 TextField("Version (如 1.2.0)", text: $editVersion)
@@ -950,6 +1025,7 @@ struct ProjectOverviewView: View {
         case .switchToManualSigning: return "切换手动签名"
         case .switchToSupportedPackagingType: return "切回可用类型"
         case .importProvisioningProfile: return "导入描述文件"
+        case .openInXcode: return "打开 Xcode"
         case .rescan: return "重新扫描"
         }
     }

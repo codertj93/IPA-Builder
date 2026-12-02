@@ -158,6 +158,9 @@ nonisolated struct BuildRequest: Sendable {
     var developmentTeam: String
     var manualSigningIdentityName: String
     var manualProfile: ProvisioningProfileInfo?
+    var extensionManualProfiles: [String: ProvisioningProfileInfo] = [:]
+    var hasExtensionTargets: Bool = false
+    var infoPlistPath: String = ""
 
     var fastPackForDev: Bool
     var cleanBeforeBuild: Bool

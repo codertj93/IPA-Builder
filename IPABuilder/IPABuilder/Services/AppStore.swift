@@ -97,6 +97,7 @@ final class AppStore {
     // 实时任务状态
     var scanningProjectIDs: Set<UUID> = []
     var repairingProjectIDs: Set<UUID> = []
+    var isRefreshingBuildContext: Bool = false
     var toolchainInfo = ToolchainEnvironmentInfo()
     var isRefreshingToolchain = false
 
@@ -359,6 +360,41 @@ final class AppStore {
                 }
             }
         }
+
+        // 3. 同步为所有 App Extension Target 自动匹配对应的有效描述文件
+        autoMatchExtensionProfiles(for: &project)
+    }
+
+    /// 为工程中发现的每个 App Extension / Watch / AppClip Target 自动匹配本地最合适的有效描述文件
+    func autoMatchExtensionProfiles(for project: inout IOSProjectRecord) {
+        guard let scan = project.lastScan else { return }
+        let extBundleIDs = Set(scan.extensionTargets.map(\.bundleIdentifier))
+        project.extensionManualProfileUUIDs = project.extensionManualProfileUUIDs.filter { extBundleIDs.contains($0.key) }
+
+        let targetProfileType = project.selectedPackagingType.matchingProfileType
+        for ext in scan.extensionTargets {
+            let existingUUID = project.extensionManualProfileUUIDs[ext.bundleIdentifier] ?? ""
+            let existingValid: Bool = {
+                guard !existingUUID.isEmpty,
+                      let prof = scan.allLocalProfiles.first(where: { $0.uuid == existingUUID }) else { return false }
+                return !prof.isExpired
+                    && prof.profileType == targetProfileType
+                    && prof.matches(bundleIdentifier: ext.bundleIdentifier)
+            }()
+            if existingValid { continue }
+
+            let preferredTeam = ext.developmentTeam.isEmpty ? scan.developmentTeam : ext.developmentTeam
+            let candidates = scan.allLocalProfiles.filter {
+                !$0.isExpired
+                    && $0.profileType == targetProfileType
+                    && $0.matches(bundleIdentifier: ext.bundleIdentifier)
+            }
+            if let best = candidates.first(where: { !preferredTeam.isEmpty && $0.teamID == preferredTeam }) ?? candidates.first {
+                project.extensionManualProfileUUIDs[ext.bundleIdentifier] = best.uuid
+            } else if !existingUUID.isEmpty {
+                project.extensionManualProfileUUIDs.removeValue(forKey: ext.bundleIdentifier)
+            }
+        }
     }
 
     /// 清理单个工程中已失效或不兼容的分发渠道引用
@@ -395,6 +431,7 @@ final class AppStore {
             signingMode: project.signingMode,
             manualIdentity: project.manualSigningIdentityName,
             manualProfileUUID: project.manualProfileUUID,
+            extensionManualProfileUUIDs: project.extensionManualProfileUUIDs,
             hasXcodebuild: toolchainInfo.hasXcodebuild || scan.readinessReport.items.first(where: { $0.id == "xcode" })?.severity == .passed
         )
         // 若勾选了 TestFlight 云端上传，提前校验本机 altool 是否就绪（避免编译 5 分钟后上传阶段报错）
@@ -488,7 +525,8 @@ final class AppStore {
             let result = try await ProjectScanner.scanProject(
                 at: proj.rootPath,
                 preferredScheme: afterBranchChange || proj.selectedScheme.isEmpty ? nil : proj.selectedScheme,
-                preferredConfiguration: afterBranchChange || proj.selectedConfiguration.isEmpty ? nil : proj.selectedConfiguration
+                preferredConfiguration: afterBranchChange || proj.selectedConfiguration.isEmpty ? nil : proj.selectedConfiguration,
+                preferredContainerPath: proj.preferredContainerPath.isEmpty ? nil : proj.preferredContainerPath
             )
 
             guard let freshIdx = projects.firstIndex(where: { $0.id == id }) else { return }
@@ -531,6 +569,7 @@ final class AppStore {
                         projects[freshIdx].manualProfileUUID = matched.uuid
                     }
                 }
+                autoMatchExtensionProfiles(for: &projects[freshIdx])
             }
 
             // 5. 重校验分发渠道合法性（防止旧配置与新分支打包类型不兼容）
@@ -579,15 +618,72 @@ final class AppStore {
         }
     }
 
+    /// 切换 Scheme 时自动触发轻量 BuildSettings 热刷新（多环境/多 Flavor 工程实时同步 Bundle ID、版本号、Team、描述文件与扩展 Target）
+    func updateScheme(for projectID: UUID, to newScheme: String) {
+        guard let proj = projects.first(where: { $0.id == projectID }), proj.selectedScheme != newScheme else { return }
+        updateProject(projectID) { $0.selectedScheme = newScheme }
+        if !inMemoryOnly {
+            Task { await refreshBuildContext(for: projectID) }
+        }
+    }
+
+    /// 切换 Build Configuration（Debug/Staging/Release 等）时自动触发轻量热刷新
+    func updateConfiguration(for projectID: UUID, to newConfig: String) {
+        guard let proj = projects.first(where: { $0.id == projectID }), proj.selectedConfiguration != newConfig else { return }
+        updateProject(projectID) { $0.selectedConfiguration = newConfig }
+        if !inMemoryOnly {
+            Task { await refreshBuildContext(for: projectID) }
+        }
+    }
+
+    /// 轻量热刷新：仅针对当前选中的 Scheme 与 Configuration 拉取 BuildSettings 并同步扩展与签名匹配
+    func refreshBuildContext(for projectID: UUID) async {
+        guard let proj = projects.first(where: { $0.id == projectID }),
+              let scan = proj.lastScan else { return }
+        let scheme = proj.selectedScheme.isEmpty ? scan.activeScheme : proj.selectedScheme
+        let config = proj.selectedConfiguration.isEmpty ? scan.activeConfiguration : proj.selectedConfiguration
+        guard !scheme.isEmpty, !config.isEmpty else { return }
+
+        isRefreshingBuildContext = true
+        defer { isRefreshingBuildContext = false }
+
+        let refreshed = await ProjectScanner.refreshBuildContext(for: scan, scheme: scheme, configuration: config)
+        guard let freshIdx = projects.firstIndex(where: { $0.id == projectID }) else { return }
+        // 避免并发切换时旧结果覆盖新选择
+        guard projects[freshIdx].selectedScheme == scheme || projects[freshIdx].selectedScheme.isEmpty,
+              projects[freshIdx].selectedConfiguration == config || projects[freshIdx].selectedConfiguration.isEmpty else {
+            return
+        }
+        projects[freshIdx].lastScan = refreshed
+        if projects[freshIdx].signingMode == .manual {
+            autoMatchManualSigning(for: &projects[freshIdx])
+        } else {
+            autoMatchExtensionProfiles(for: &projects[freshIdx])
+        }
+        sanitizeDistributionSelection(for: &projects[freshIdx])
+        persist()
+    }
+
+    /// 切换同一仓库下的工程容器（多 .xcworkspace / .xcodeproj Monorepo 支持）
+    func selectContainer(for projectID: UUID, containerPath: String) async {
+        updateProject(projectID) { project in
+            project.preferredContainerPath = containerPath
+        }
+        await rescanProject(id: projectID, afterBranchChange: true)
+    }
+
     func updatePackagingType(for projectID: UUID, to newType: PackagingType) {
         var toastNote: String? = nil
+        var configChanged = false
         updateProject(projectID) { project in
+            let prevConfig = project.selectedConfiguration
             project.selectedPackagingType = newType
             if let scan = project.lastScan,
                let avail = scan.availablePackagingTypes.first(where: { $0.type == newType }),
                scan.configurations.contains(avail.recommendedConfiguration) {
                 project.selectedConfiguration = avail.recommendedConfiguration
             }
+            configChanged = (project.selectedConfiguration != prevConfig)
 
             // 手动签名模式下，切换打包类型后自动匹配对应类型的证书与描述文件
             if project.signingMode == .manual {
@@ -614,6 +710,9 @@ final class AppStore {
                 // 若此前原本就是「仅本地打包」，切换打包类型后继续尊重用户选择，保持「仅本地打包」
                 project.selectedDistributionID = nil
             }
+        }
+        if configChanged && !inMemoryOnly {
+            Task { await refreshBuildContext(for: projectID) }
         }
         if let toastNote {
             showToast(toastNote)
@@ -668,10 +767,14 @@ final class AppStore {
     }
 
     func applyPreset(_ preset: BuildPreset, for projectID: UUID) {
+        var contextChanged = false
         updateProject(projectID) { p in
+            let prevScheme = p.selectedScheme
+            let prevConfig = p.selectedConfiguration
             p.selectedPackagingType = preset.packagingType
             if !preset.scheme.isEmpty { p.selectedScheme = preset.scheme }
             if !preset.configuration.isEmpty { p.selectedConfiguration = preset.configuration }
+            contextChanged = (p.selectedScheme != prevScheme || p.selectedConfiguration != prevConfig)
             p.signingMode = preset.signingMode
             if p.signingMode == .manual {
                 autoMatchManualSigning(for: &p)
@@ -692,6 +795,9 @@ final class AppStore {
             p.selectedBotIDs = preset.selectedBotIDs.filter { id in
                 botConfigs.contains(where: { $0.id == id })
             }
+        }
+        if contextChanged && !inMemoryOnly {
+            Task { await refreshBuildContext(for: projectID) }
         }
         showToast("已应用打包方案「\(preset.name)」")
     }
@@ -799,6 +905,11 @@ final class AppStore {
         case .importProvisioningProfile:
             importProvisioningProfile(for: projectID)
             showReadinessBlockerSheet = false
+        case .openInXcode:
+            if let proj = projects.first(where: { $0.id == projectID }) {
+                openInXcode(project: proj)
+            }
+            showReadinessBlockerSheet = false
         case .rescan:
             Task { await rescanProject(id: projectID) }
         }
@@ -837,7 +948,8 @@ final class AppStore {
         defer { repairingProjectIDs.remove(projectID) }
 
         showToast("正在执行 pod install...")
-        let res = await ShellRunner.runShell("env -u BUNDLE_GEMFILE -u RUBYOPT pod install", workingDirectory: iosDir)
+        let podCmd = "if command -v pod >/dev/null 2>&1; then env -u BUNDLE_GEMFILE -u RUBYOPT pod install; elif [ -f Gemfile ] || [ -f ../Gemfile ]; then bundle exec pod install; else pod install; fi"
+        let res = await ShellRunner.runShell(podCmd, workingDirectory: iosDir)
         if res.succeeded {
             showToast("pod install 完成，正在重新体检")
             await rescanProject(id: projectID)
@@ -879,21 +991,22 @@ final class AppStore {
 
     func saveVersionAndBuild(for projectID: UUID, version: String, build: String) async {
         guard let proj = projects.first(where: { $0.id == projectID }),
-              let xcodeproj = proj.lastScan?.xcodeprojPath else {
-            showToast("未找到可修改的 .xcodeproj 文件", isError: true)
+              let scan = proj.lastScan else {
+            showToast("请先完成工程扫描", isError: true)
             return
         }
-        let ok = await ProjectScanner.updateVersionAndBuild(
+        let outcome = await ProjectScanner.updateVersionAndBuildDetailed(
             projectRoot: proj.rootPath,
-            xcodeprojPath: xcodeproj,
+            xcodeprojPath: scan.xcodeprojPath,
+            infoPlistPath: scan.infoPlist.path,
             newVersion: version,
             newBuild: build
         )
-        if ok {
-            showToast("已更新版本号为 v\(version) (Build \(build))")
+        if outcome.succeeded {
+            showToast(outcome.message)
             await rescanProject(id: projectID)
         } else {
-            showToast("更新版本号失败", isError: true)
+            showToast(outcome.message, isError: true)
         }
     }
 
@@ -1056,6 +1169,23 @@ final class AppStore {
             }
         }()
 
+        // 收集多 Target 工程的 App Extension 描述文件映射
+        var resolvedExtensionProfiles: [String: ProvisioningProfileInfo] = [:]
+        for ext in scan.extensionTargets {
+            if let uuid = proj.extensionManualProfileUUIDs[ext.bundleIdentifier],
+               let prof = scan.allLocalProfiles.first(where: { $0.uuid == uuid && !$0.isExpired }) {
+                resolvedExtensionProfiles[ext.bundleIdentifier] = prof
+            } else if proj.signingMode != .manual {
+                if let autoProf = scan.allLocalProfiles.first(where: {
+                    !$0.isExpired
+                        && $0.profileType == proj.selectedPackagingType.matchingProfileType
+                        && $0.matches(bundleIdentifier: ext.bundleIdentifier)
+                }) {
+                    resolvedExtensionProfiles[ext.bundleIdentifier] = autoProf
+                }
+            }
+        }
+
         // 单选分发渠道：仅携带唯一选中的、已配置且与当前打包类型兼容的分发通道
         let selectedDists: [DistributionProfile] = effectiveSelectedDistribution(for: proj).map { [$0] } ?? []
         // 群机器人推送强依赖云端分发通道（推送的是在线安装链接而非原始 .ipa 文件）；仅本地打包时不触发群推送
@@ -1081,6 +1211,9 @@ final class AppStore {
             developmentTeam: proj.manualTeamID.isEmpty ? scan.developmentTeam : proj.manualTeamID,
             manualSigningIdentityName: proj.manualSigningIdentityName,
             manualProfile: manualProfile,
+            extensionManualProfiles: resolvedExtensionProfiles,
+            hasExtensionTargets: !scan.extensionTargets.isEmpty,
+            infoPlistPath: scan.infoPlist.path,
             fastPackForDev: proj.fastPackForDev,
             cleanBeforeBuild: proj.cleanBeforeBuild,
             autoIncrementBuild: proj.autoIncrementBuild,

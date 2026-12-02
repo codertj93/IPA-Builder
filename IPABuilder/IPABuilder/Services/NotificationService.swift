@@ -58,10 +58,34 @@ nonisolated enum BuildErrorAdvisor {
     static func diagnose(errorText: String) -> Diagnosis? {
         let lower = errorText.lowercased()
 
+        if lower.contains("requires xcode") && lower.contains("commandlinetools") {
+            return Diagnosis(
+                title: "xcode-select 指向了 CommandLineTools 而非完整版 Xcode",
+                suggestion: "请在终端执行：sudo xcode-select -s /Applications/Xcode.app/Contents/Developer，然后重新扫描并打包。"
+            )
+        }
+        if lower.contains("agreeing to the xcode") || (lower.contains("xcode") && lower.contains("license")) {
+            return Diagnosis(
+                title: "尚未同意 Xcode 许可协议",
+                suggestion: "请在终端执行：sudo xcodebuild -license accept，或先打开一次 Xcode 点击同意协议后再试。"
+            )
+        }
+        if lower.contains("requires a development team") {
+            return Diagnosis(
+                title: "工程未配置签名开发团队 (Development Team)",
+                suggestion: "请点击「打开 Xcode」在 Signing & Capabilities 中选择 Team，或在左侧切换为「手动签名」并指定本地证书与描述文件。"
+            )
+        }
         if lower.contains("no accounts") || lower.contains("add a new account in accounts settings") {
             return Diagnosis(
                 title: "未在 Xcode 登录 Apple 开发者账号",
                 suggestion: "可在「编译与签名配置」中直接切换为「手动签名」，选择本机证书并导入 .mobileprovision 即可绕过 Apple 账号登录打包。"
+            )
+        }
+        if lower.contains("user interaction is not allowed") {
+            return Diagnosis(
+                title: "macOS 登录钥匙串已锁定，无法访问签名私钥",
+                suggestion: "请打开「钥匙串访问」解锁登录钥匙串（或执行 security unlock-keychain），并确保证书允许 codesign 访问。"
             )
         }
         if lower.contains("doesn't include signing certificate") || lower.contains("no signing certificate") || lower.contains("errsecinternalcomponent") {
@@ -70,10 +94,34 @@ nonisolated enum BuildErrorAdvisor {
                 suggestion: "请检查钥匙串中是否已安装对应的 .p12 开发/发布证书，并确认证书「访问控制」允许 codesign 始终访问。"
             )
         }
-        if lower.contains("provisioning profile") && (lower.contains("doesn't match") || lower.contains("expired") || lower.contains("no profiles for")) {
+        if lower.contains("embedded binary") || (lower.contains("provisioning profile") && lower.contains(".appex")) {
+            return Diagnosis(
+                title: "App Extension 扩展 Target 签名或描述文件不匹配",
+                suggestion: "请在「手动签名 -> 扩展 Target 描述文件」中为每个 Widget / 推送扩展选择对应的 .mobileprovision，或切换为 Automatic 自动签名。"
+            )
+        }
+        if lower.contains("provisioning profile") && (lower.contains("doesn't match") || lower.contains("expired") || lower.contains("no profiles for") || lower.contains("requires a provisioning profile")) {
             return Diagnosis(
                 title: "描述文件缺失、已过期或与 Bundle ID 不匹配",
-                suggestion: "请点击「导入 .mobileprovision」导入与当前 Bundle ID 和打包类型一致的最新描述文件。"
+                suggestion: "请点击「导入 .mobileprovision」导入与当前 Bundle ID 和打包类型一致的最新描述文件，或切换自动签名。"
+            )
+        }
+        if lower.contains("unable to find a destination matching") || (lower.contains("ios") && lower.contains("is not installed")) {
+            return Diagnosis(
+                title: "未安装 iOS 平台编译 SDK 或当前 Scheme 非 iOS 目标",
+                suggestion: "请确认在 Xcode -> Settings -> Components 已下载 iOS Platform SDK，并检查当前选中的 Scheme 是否为 iOS App。"
+            )
+        }
+        if lower.contains("could not resolve package dependencies") || lower.contains("package resolution failed") {
+            return Diagnosis(
+                title: "Swift Package Manager (SPM) 依赖拉取失败",
+                suggestion: "请检查 GitHub/私有仓库网络与 SSH 权限，或先在 Xcode 中打开工程完成 File -> Packages -> Resolve Package Versions。"
+            )
+        }
+        if lower.contains("database is locked") || lower.contains("invalid reuse after initialization failure") {
+            return Diagnosis(
+                title: "Xcode 缓存目录 (DerivedData) 被占用冲突",
+                suggestion: "建议先暂停 Xcode 中正在进行的编译任务，或勾选「高级打包选项 -> 编译前 Clean」后重试。"
             )
         }
         if lower.contains("sandbox:") && lower.contains("deny") {
@@ -88,10 +136,16 @@ nonisolated enum BuildErrorAdvisor {
                 suggestion: "可能由于切换分支导致 Pods 未同步，建议点击「一键 pod install」并开启「编译前 Clean」重新打包。"
             )
         }
-        if lower.contains("generated.xcconfig") || lower.contains("flutter_root") {
+        if lower.contains("generated.xcconfig") || lower.contains("flutter_root") || lower.contains("flutter: command not found") {
             return Diagnosis(
-                title: "Flutter 混编配置文件缺失",
-                suggestion: "请先在工程根目录执行 flutter pub get，确保 ios/Flutter/Generated.xcconfig 已生成。"
+                title: "Flutter 混编环境或配置文件缺失",
+                suggestion: "请确认本机已安装 Flutter SDK 并在工程根目录执行 flutter pub get，确保 ios/Flutter/Generated.xcconfig 已生成。"
+            )
+        }
+        if lower.contains("node: command not found") {
+            return Diagnosis(
+                title: "编译脚本未找到 Node.js 可执行文件",
+                suggestion: "请确认已安装 Node.js（支持 Homebrew / nvm / volta / fnm），或在工程的 ios/.xcode.env.local 中显式指定 NODE_BINARY 路径。"
             )
         }
         if lower.contains("command phasescriptexecution failed") {

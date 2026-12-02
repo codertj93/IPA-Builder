@@ -820,17 +820,55 @@ final class IPABuilderTests: XCTestCase {
             store.buildHistory = [rec]
         }
 
-        let size = NSSize(width: 1180, height: 760)
-        func renderCheck<V: View>(_ view: V) {
+        if !store.projects.isEmpty {
+            store.projects[0].lastScan?.extensionTargets = [
+                AppExtensionTargetInfo(name: "CloudNotesWidget", bundleIdentifier: "com.cloudnotes.ios.widget", productType: "com.apple.product-type.app-extension", developmentTeam: "TEAM8899AA", codeSignStyle: "Automatic"),
+                AppExtensionTargetInfo(name: "PushServiceExt", bundleIdentifier: "com.cloudnotes.ios.notification-service", productType: "com.apple.product-type.app-extension", developmentTeam: "TEAM8899AA", codeSignStyle: "Automatic")
+            ]
+            store.projects[0].lastScan?.availableContainers = [
+                ProjectContainerCandidate(path: "/Users/dev/Workspace/CloudNotes-iOS/CloudNotes.xcworkspace", name: "CloudNotes.xcworkspace", isWorkspace: true),
+                ProjectContainerCandidate(path: "/Users/dev/Workspace/CloudNotes-iOS/CloudNotes.xcodeproj", name: "CloudNotes.xcodeproj", isWorkspace: false)
+            ]
+            store.projects[0].lastScan?.usesGeneratedInfoPlist = true
+            store.projects[0].lastScan?.versionStorageSource = "project.pbxproj"
+        }
+
+        let auditDir = "/tmp/ipabuilder_ui_audit"
+        let shouldDumpAudit = FileManager.default.fileExists(atPath: auditDir)
+
+        func renderCheck<V: View>(_ view: V, size: NSSize = NSSize(width: 1180, height: 760), auditName: String? = nil) {
             let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
             host.frame = NSRect(origin: .zero, size: size)
             host.layoutSubtreeIfNeeded()
             XCTAssertGreaterThan(host.fittingSize.width, 0)
+
+            if shouldDumpAudit, let auditName {
+                let win = NSWindow(
+                    contentRect: NSRect(origin: .zero, size: size),
+                    styleMask: [.borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                win.isReleasedWhenClosed = false
+                win.contentView = host
+                host.layoutSubtreeIfNeeded()
+                if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                    host.cacheDisplay(in: host.bounds, to: rep)
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        try? png.write(to: URL(fileURLWithPath: auditDir).appendingPathComponent("\(auditName).png"))
+                    }
+                }
+                win.contentView = nil
+                win.orderOut(nil)
+            }
         }
 
-        renderCheck(MainWorkbenchView(store: store))
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "overview_1060")
         store.selectedTab = .build
-        renderCheck(MainWorkbenchView(store: store))
+        if !store.projects.isEmpty {
+            store.projects[0].signingMode = .manual
+        }
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "build_manual_1060")
         store.selectedTab = .history
         renderCheck(MainWorkbenchView(store: store))
         store.selectedTab = .ipaInspector
@@ -838,7 +876,7 @@ final class IPABuilderTests: XCTestCase {
         store.selectedTab = .distribute
         renderCheck(MainWorkbenchView(store: store))
         store.selectedTab = .settings
-        renderCheck(MainWorkbenchView(store: store))
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "settings_1060")
         renderCheck(VaultPruneSheet(store: store))
         renderCheck(DeviceInstallSheet(
             store: store,
@@ -1289,6 +1327,591 @@ final class IPABuilderTests: XCTestCase {
         )
 
         return store
+    }
+
+    func testTargetBlockBuildSettingsParserSeparatesAppAndExtensions() {
+        let sampleOutput = """
+        Command line invocation:
+            /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -showBuildSettings
+
+        Build settings for action build and target AFNetworking:
+            PRODUCT_TYPE = com.apple.product-type.framework
+            WRAPPER_EXTENSION = framework
+            PRODUCT_BUNDLE_IDENTIFIER = org.cocoapods.AFNetworking
+            MARKETING_VERSION = 4.0.1
+            CURRENT_PROJECT_VERSION = 1
+
+        Build settings for action build and target CloudNotes:
+            PRODUCT_TYPE = com.apple.product-type.application
+            WRAPPER_EXTENSION = app
+            PRODUCT_NAME = CloudNotes
+            PRODUCT_BUNDLE_IDENTIFIER = com.cloudnotes.ios
+            MARKETING_VERSION = 3.1.0
+            CURRENT_PROJECT_VERSION = 88
+            DEVELOPMENT_TEAM = TEAM888888
+            CODE_SIGN_STYLE = Automatic
+
+        Build settings for action build and target CloudNotesWidget:
+            PRODUCT_TYPE = com.apple.product-type.app-extension
+            WRAPPER_EXTENSION = appex
+            PRODUCT_NAME = CloudNotesWidget
+            PRODUCT_BUNDLE_IDENTIFIER = com.cloudnotes.ios.widget
+            DEVELOPMENT_TEAM = TEAM888888
+            CODE_SIGN_STYLE = Automatic
+
+        Build settings for action build and target PushServiceExt:
+            PRODUCT_TYPE = com.apple.product-type.app-extension
+            WRAPPER_EXTENSION = appex
+            PRODUCT_NAME = PushServiceExt
+            PRODUCT_BUNDLE_IDENTIFIER = com.cloudnotes.ios.notification-service
+            DEVELOPMENT_TEAM = TEAM888888
+            CODE_SIGN_STYLE = Manual
+        """
+
+        let parsed = ProjectScanner.parseBuildSettingsOutput(sampleOutput, preferredTargetName: "CloudNotes")
+        XCTAssertEqual(parsed.appTargetName, "CloudNotes")
+        XCTAssertEqual(parsed.appSettings["PRODUCT_BUNDLE_IDENTIFIER"], "com.cloudnotes.ios")
+        XCTAssertEqual(parsed.appSettings["MARKETING_VERSION"], "3.1.0")
+        XCTAssertEqual(parsed.appSettings["CURRENT_PROJECT_VERSION"], "88")
+        XCTAssertEqual(parsed.extensionTargets.count, 2)
+        XCTAssertEqual(parsed.extensionTargets[0].bundleIdentifier, "com.cloudnotes.ios.widget")
+        XCTAssertEqual(parsed.extensionTargets[0].kindLabel, "Widget")
+        XCTAssertEqual(parsed.extensionTargets[1].bundleIdentifier, "com.cloudnotes.ios.notification-service")
+        XCTAssertEqual(parsed.extensionTargets[1].kindLabel, "推送扩展")
+    }
+
+    func testModernGeneratedInfoPlistParsing() {
+        let settings: [String: String] = [
+            "GENERATE_INFOPLIST_FILE": "YES",
+            "INFOPLIST_KEY_CFBundleDisplayName": "Modern SwiftUI App",
+            "INFOPLIST_KEY_NSCameraUsageDescription": "用于扫码登录",
+            "INFOPLIST_KEY_NSLocationWhenInUseUsageDescription": "用于附近门店定位",
+            "INFOPLIST_KEY_UISupportedInterfaceOrientations": "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft",
+            "INFOPLIST_KEY_ITSAppUsesNonExemptEncryption": "NO",
+            "INFOPLIST_KEY_UIApplicationSceneManifest_Generation": "YES",
+            "INFOPLIST_KEY_UIUserInterfaceStyle": "Automatic"
+        ]
+
+        let summary = ProjectScanner.parseInfoPlist(
+            iosDir: "/tmp/nonexistent-modern-app",
+            relativePath: "",
+            fallbackProductName: "FallbackApp",
+            buildSettings: settings
+        )
+
+        XCTAssertEqual(summary.displayName, "Modern SwiftUI App")
+        XCTAssertTrue(summary.privacyPermissions.contains("相机"))
+        XCTAssertTrue(summary.privacyPermissions.contains("使用期间定位"))
+        XCTAssertEqual(summary.supportedOrientations, ["竖屏", "左横屏"])
+        XCTAssertEqual(summary.usesNonExemptEncryption, false)
+        XCTAssertTrue(summary.supportsSceneManifest)
+        XCTAssertEqual(summary.userInterfaceStyle, "Automatic")
+        XCTAssertTrue(summary.hasAnyDiscoverableConfig)
+    }
+
+    func testUniversalVersionAndBuildUpdating() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("IPABuilderVerTest-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // 1. 经典 project.pbxproj
+        let classicProj = root.appendingPathComponent("Classic.xcodeproj")
+        try fm.createDirectory(at: classicProj, withIntermediateDirectories: true)
+        let pbxPath = classicProj.appendingPathComponent("project.pbxproj")
+        try "MARKETING_VERSION = 1.0.0;\nCURRENT_PROJECT_VERSION = 1;\n".write(to: pbxPath, atomically: true, encoding: .utf8)
+        let res1 = await ProjectScanner.updateVersionAndBuildDetailed(
+            projectRoot: root.path,
+            xcodeprojPath: classicProj.path,
+            infoPlistPath: nil,
+            newVersion: "2.3.0",
+            newBuild: "45"
+        )
+        XCTAssertTrue(res1.succeeded, res1.message)
+        XCTAssertEqual(res1.storageSource, "project.pbxproj")
+        let pbxAfter = try String(contentsOf: pbxPath, encoding: .utf8)
+        XCTAssertTrue(pbxAfter.contains("MARKETING_VERSION = 2.3.0;"))
+        XCTAssertTrue(pbxAfter.contains("CURRENT_PROJECT_VERSION = 45;"))
+
+        // 2. Xcode 27 project.xcproj (JSON)
+        let modernProj = root.appendingPathComponent("Modern.xcodeproj")
+        try fm.createDirectory(at: modernProj, withIntermediateDirectories: true)
+        let xcprojPath = modernProj.appendingPathComponent("project.xcproj")
+        try "{\n  \"MARKETING_VERSION\" : \"1.0.0\",\n  \"CURRENT_PROJECT_VERSION\" : \"2\"\n}\n".write(to: xcprojPath, atomically: true, encoding: .utf8)
+        let res2 = await ProjectScanner.updateVersionAndBuildDetailed(
+            projectRoot: root.path,
+            xcodeprojPath: modernProj.path,
+            infoPlistPath: nil,
+            newVersion: "3.0.1",
+            newBuild: "99"
+        )
+        XCTAssertTrue(res2.succeeded, res2.message)
+        XCTAssertEqual(res2.storageSource, "project.xcproj")
+        let xcprojAfter = try String(contentsOf: xcprojPath, encoding: .utf8)
+        XCTAssertTrue(xcprojAfter.contains("\"MARKETING_VERSION\" : \"3.0.1\""))
+        XCTAssertTrue(xcprojAfter.contains("\"CURRENT_PROJECT_VERSION\" : \"99\""))
+
+        // 3. 物理 Info.plist 字面量回退
+        let literalPlistPath = root.appendingPathComponent("LegacyInfo.plist")
+        let literalDict: [String: Any] = [
+            "CFBundleShortVersionString": "1.2.0",
+            "CFBundleVersion": "10"
+        ]
+        try PropertyListSerialization.data(fromPropertyList: literalDict, format: .xml, options: 0).write(to: literalPlistPath)
+        let res3 = await ProjectScanner.updateVersionAndBuildDetailed(
+            projectRoot: root.path,
+            xcodeprojPath: nil,
+            infoPlistPath: literalPlistPath.path,
+            newVersion: "1.5.0",
+            newBuild: "22"
+        )
+        XCTAssertTrue(res3.succeeded, res3.message)
+        XCTAssertEqual(res3.storageSource, "Info.plist")
+        let plistDataAfter = try Data(contentsOf: literalPlistPath)
+        let plistAfter = try XCTUnwrap(PropertyListSerialization.propertyList(from: plistDataAfter, format: nil) as? [String: Any])
+        XCTAssertEqual(plistAfter["CFBundleShortVersionString"] as? String, "1.5.0")
+        XCTAssertEqual(plistAfter["CFBundleVersion"] as? String, "22")
+
+        // 4. Info.plist 使用 $(MARKETING_VERSION) 变量引用时禁止破坏原宏引用
+        let macroPlistPath = root.appendingPathComponent("MacroInfo.plist")
+        let macroDict: [String: Any] = [
+            "CFBundleShortVersionString": "$(MARKETING_VERSION)",
+            "CFBundleVersion": "$(CURRENT_PROJECT_VERSION)"
+        ]
+        try PropertyListSerialization.data(fromPropertyList: macroDict, format: .xml, options: 0).write(to: macroPlistPath)
+        let res4 = await ProjectScanner.updateVersionAndBuildDetailed(
+            projectRoot: root.path,
+            xcodeprojPath: nil,
+            infoPlistPath: macroPlistPath.path,
+            newVersion: "9.9.9",
+            newBuild: "999"
+        )
+        XCTAssertFalse(res4.succeeded)
+        let macroDataAfter = try Data(contentsOf: macroPlistPath)
+        let macroAfter = try XCTUnwrap(PropertyListSerialization.propertyList(from: macroDataAfter, format: nil) as? [String: Any])
+        XCTAssertEqual(macroAfter["CFBundleShortVersionString"] as? String, "$(MARKETING_VERSION)")
+    }
+
+    func testPureNativeRepoWithToolingPackageJsonNotMisclassifiedAsHybrid() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("IPABuilderHybridTest-\(UUID().uuidString)")
+        let nativeRepo = root.appendingPathComponent("NativeWithHusky")
+        let nativeIOS = nativeRepo.appendingPathComponent("ios")
+        let rnRepo = root.appendingPathComponent("RealRNApp")
+        let rnIOS = rnRepo.appendingPathComponent("ios")
+        try fm.createDirectory(at: nativeIOS, withIntermediateDirectories: true)
+        try fm.createDirectory(at: rnIOS, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // 纯原生仓库根目录放了 commitlint / husky 的 package.json
+        let toolingPkg = """
+        {
+          "name": "native-ios-repo-tooling",
+          "devDependencies": {
+            "husky": "^9.0.0",
+            "@commitlint/cli": "^19.0.0"
+          }
+        }
+        """
+        try toolingPkg.write(to: nativeRepo.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+        XCTAssertFalse(ProjectScanner.isHybridManifestDirectory(nativeRepo))
+        let nativeDep = await ProjectScanner.inspectDependencies(repoRoot: nativeRepo.path, iosDir: nativeIOS.path)
+        XCTAssertEqual(nativeDep.techStack, .nativeIOS)
+
+        // 真实 React Native 混编仓库
+        let rnPkg = """
+        {
+          "name": "real-rn-app",
+          "dependencies": {
+            "react": "18.2.0",
+            "react-native": "0.74.3"
+          }
+        }
+        """
+        try rnPkg.write(to: rnRepo.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+        XCTAssertTrue(ProjectScanner.isHybridManifestDirectory(rnRepo))
+        let rnDep = await ProjectScanner.inspectDependencies(repoRoot: rnRepo.path, iosDir: rnIOS.path)
+        XCTAssertEqual(rnDep.techStack, .reactNative)
+        XCTAssertEqual(rnDep.reactNativeVersion, "0.74.3")
+    }
+
+    func testMultiTargetExtensionProfileAutoMatchAndExportOptions() {
+        let store = AppStore(inMemoryOnly: true)
+        let future = Date().addingTimeInterval(86400 * 120)
+
+        let mainProf = ProvisioningProfileInfo(
+            uuid: "uuid-main-adhoc",
+            name: "CloudNotes AdHoc",
+            teamID: "TEAM888888",
+            teamName: "CloudNotes Inc",
+            appIDPattern: "TEAM888888.com.cloudnotes.ios",
+            creationDate: Date(),
+            expirationDate: future,
+            profileType: .adHoc,
+            provisionedDeviceCount: 12,
+            filePath: "/tmp/main.mobileprovision"
+        )
+        let widgetProf = ProvisioningProfileInfo(
+            uuid: "uuid-widget-adhoc",
+            name: "CloudNotesWidget AdHoc",
+            teamID: "TEAM888888",
+            teamName: "CloudNotes Inc",
+            appIDPattern: "TEAM888888.com.cloudnotes.ios.widget",
+            creationDate: Date(),
+            expirationDate: future,
+            profileType: .adHoc,
+            provisionedDeviceCount: 12,
+            filePath: "/tmp/widget.mobileprovision"
+        )
+        let pushProf = ProvisioningProfileInfo(
+            uuid: "uuid-push-adhoc",
+            name: "PushService AdHoc",
+            teamID: "TEAM888888",
+            teamName: "CloudNotes Inc",
+            appIDPattern: "TEAM888888.com.cloudnotes.ios.push",
+            creationDate: Date(),
+            expirationDate: future,
+            profileType: .adHoc,
+            provisionedDeviceCount: 12,
+            filePath: "/tmp/push.mobileprovision"
+        )
+
+        let extensions = [
+            AppExtensionTargetInfo(name: "CloudNotesWidget", bundleIdentifier: "com.cloudnotes.ios.widget", productType: "com.apple.product-type.app-extension", developmentTeam: "TEAM888888", codeSignStyle: "Manual"),
+            AppExtensionTargetInfo(name: "PushService", bundleIdentifier: "com.cloudnotes.ios.push", productType: "com.apple.product-type.app-extension", developmentTeam: "TEAM888888", codeSignStyle: "Manual")
+        ]
+
+        let scan = ProjectScanResult(
+            projectRootPath: "/tmp/CloudNotes",
+            iosProjectDirectory: "/tmp/CloudNotes",
+            xcodeprojPath: "/tmp/CloudNotes/CloudNotes.xcodeproj",
+            projectName: "CloudNotes",
+            displayName: "CloudNotes",
+            bundleIdentifier: "com.cloudnotes.ios",
+            marketingVersion: "3.1.0",
+            buildNumber: "88",
+            developmentTeam: "TEAM888888",
+            codeSignStyle: "Manual",
+            primarySchemes: ["CloudNotes"],
+            allSchemes: ["CloudNotes"],
+            configurations: ["Debug", "Release"],
+            matchedProfiles: [mainProf],
+            allLocalProfiles: [mainProf, widgetProf, pushProf],
+            signingIdentities: [SigningIdentityInfo(sha1: "AAA", name: "Apple Distribution: CloudNotes Inc (TEAM888888)")],
+            extensionTargets: extensions
+        )
+
+        var record = IOSProjectRecord(rootPath: "/tmp/CloudNotes")
+        record.lastScan = scan
+        record.selectedPackagingType = .adHoc
+        record.signingMode = .manual
+        store.autoMatchExtensionProfiles(for: &record)
+
+        XCTAssertEqual(record.extensionManualProfileUUIDs["com.cloudnotes.ios.widget"], "uuid-widget-adhoc")
+        XCTAssertEqual(record.extensionManualProfileUUIDs["com.cloudnotes.ios.push"], "uuid-push-adhoc")
+
+        let request = BuildRequest(
+            projectID: record.id,
+            projectRootPath: "/tmp/CloudNotes",
+            iosProjectDirectory: "/tmp/CloudNotes",
+            techStack: .nativeIOS,
+            workspacePath: nil,
+            xcodeprojPath: "/tmp/CloudNotes/CloudNotes.xcodeproj",
+            appDisplayName: "CloudNotes",
+            projectName: "CloudNotes",
+            bundleIdentifier: "com.cloudnotes.ios",
+            scheme: "CloudNotes",
+            configuration: "Release",
+            packagingType: .adHoc,
+            signingMode: .manual,
+            projectDefaultSignStyle: "Manual",
+            developmentTeam: "TEAM888888",
+            manualSigningIdentityName: "Apple Distribution: CloudNotes Inc (TEAM888888)",
+            manualProfile: mainProf,
+            extensionManualProfiles: [
+                "com.cloudnotes.ios.widget": widgetProf,
+                "com.cloudnotes.ios.push": pushProf
+            ],
+            hasExtensionTargets: true,
+            fastPackForDev: false,
+            cleanBeforeBuild: false,
+            autoIncrementBuild: false,
+            allowProvisioningUpdates: false,
+            includeSymbols: true,
+            extraXcodebuildArgs: "",
+            preBuildScript: "",
+            postBuildScript: "",
+            managedVaultDirectory: "/tmp/vault",
+            namingRule: .appVersionChannel,
+            marketingVersion: "3.1.0",
+            buildNumber: "88",
+            gitBranch: "main",
+            changelog: "",
+            distributions: [],
+            bots: []
+        )
+
+        let exportDict = BuildEngine.buildExportOptionsDictionary(for: request)
+        let profilesMap = exportDict["provisioningProfiles"] as? [String: String]
+        XCTAssertEqual(profilesMap?["com.cloudnotes.ios"], "CloudNotes AdHoc")
+        XCTAssertEqual(profilesMap?["com.cloudnotes.ios.widget"], "CloudNotesWidget AdHoc")
+        XCTAssertEqual(profilesMap?["com.cloudnotes.ios.push"], "PushService AdHoc")
+    }
+
+    func testBackwardCompatibleV103ProjectScanAndRecordDecoding() throws {
+        // 模拟 v1.0.3 持久化 JSON（完全不包含 v1.0.4 新增字段）
+        let legacyRecordJSON = """
+        {
+          "id": "11111111-1111-1111-1111-111111111111",
+          "rootPath": "/tmp/LegacyIOSApp",
+          "addedAt": 0,
+          "selectedScheme": "LegacyApp",
+          "selectedConfiguration": "Release",
+          "selectedPackagingType": "adHoc",
+          "signingMode": "projectDefault",
+          "manualSigningIdentityName": "",
+          "manualProfileUUID": "",
+          "manualTeamID": "",
+          "fastPackForDev": true,
+          "cleanBeforeBuild": false,
+          "autoIncrementBuild": false,
+          "allowProvisioningUpdates": true,
+          "exportIncludeSymbols": true,
+          "extraXcodebuildArgs": "",
+          "namingRule": "appVersionChannel",
+          "selectedBotIDs": [],
+          "presets": [],
+          "lastScan": {
+            "scannedAt": 0,
+            "projectRootPath": "/tmp/LegacyIOSApp",
+            "iosProjectDirectory": "/tmp/LegacyIOSApp",
+            "projectName": "LegacyApp",
+            "displayName": "LegacyApp",
+            "bundleIdentifier": "com.example.legacy",
+            "marketingVersion": "1.0.0",
+            "buildNumber": "1",
+            "deploymentTarget": "15.0",
+            "swiftVersion": "5.0",
+            "developmentTeam": "TEAM123",
+            "codeSignStyle": "Automatic",
+            "codeSignIdentity": "",
+            "provisioningProfileSpecifier": "",
+            "primarySchemes": ["LegacyApp"],
+            "allSchemes": ["LegacyApp"],
+            "configurations": ["Debug", "Release"],
+            "targets": ["LegacyApp"],
+            "dependencyStatus": {
+              "techStack": "nativeIOS",
+              "flutterGeneratedReady": true,
+              "nodeModulesReady": true,
+              "usesCocoaPods": false,
+              "cocoaPodsHealth": "未使用",
+              "podCount": 0,
+              "usesSPM": false,
+              "spmPackageNames": [],
+              "usesCarthage": false,
+              "usesFastlane": false,
+              "fastlaneLanes": [],
+              "localFrameworks": []
+            },
+            "gitInfo": {
+              "isGitRepo": false,
+              "currentBranch": "",
+              "shortCommitHash": "",
+              "latestCommitMessage": "",
+              "latestCommitAuthor": "",
+              "latestCommitDate": "",
+              "hasUncommittedChanges": false,
+              "modifiedFileCount": 0,
+              "remoteURL": "",
+              "latestTag": "",
+              "recentCommits": [],
+              "commitHistory": []
+            },
+            "infoPlist": {
+              "path": "",
+              "displayName": "LegacyApp",
+              "developmentRegion": "",
+              "urlSchemes": [],
+              "applicationQueriesSchemes": [],
+              "privacyPermissions": [],
+              "backgroundModes": [],
+              "supportedOrientations": [],
+              "requiredDeviceCapabilities": [],
+              "supportsSceneManifest": false,
+              "minimumOSVersion": ""
+            },
+            "entitlements": {
+              "path": "",
+              "associatedDomains": [],
+              "appGroups": [],
+              "keychainAccessGroups": [],
+              "capabilities": []
+            },
+            "matchedProfiles": [],
+            "allLocalProfiles": [],
+            "signingIdentities": [],
+            "xcodeDeveloperTeams": [],
+            "discoveredP8Paths": [],
+            "availablePackagingTypes": [],
+            "readinessReport": { "status": "ready", "items": [] },
+            "diagnostics": []
+          }
+        }
+        """
+
+        let decoded = try JSONDecoder().decode(IOSProjectRecord.self, from: Data(legacyRecordJSON.utf8))
+        XCTAssertEqual(decoded.rootPath, "/tmp/LegacyIOSApp")
+        XCTAssertEqual(decoded.preferredContainerPath, "")
+        XCTAssertTrue(decoded.extensionManualProfileUUIDs.isEmpty)
+        XCTAssertEqual(decoded.lastScan?.bundleIdentifier, "com.example.legacy")
+        XCTAssertTrue(decoded.lastScan?.extensionTargets.isEmpty == true)
+        XCTAssertTrue(decoded.lastScan?.availableContainers.isEmpty == true)
+        XCTAssertEqual(decoded.lastScan?.usesGeneratedInfoPlist, false)
+        XCTAssertNil(decoded.lastScan?.projectGeneratorKind)
+    }
+
+    func testCloudManagedAutomaticSigningDoesNotFalselyBlockFreshMac() {
+        let paidTeam = XcodeDeveloperTeamInfo(
+            teamID: "PAIDTEAM99",
+            teamName: "Acme Corp",
+            teamType: "Company/Organization",
+            isFreeProvisioningTeam: false
+        )
+        let freshMacScan = ProjectScanResult(
+            projectRootPath: "/tmp/FreshMacApp",
+            iosProjectDirectory: "/tmp/FreshMacApp",
+            xcodeprojPath: "/tmp/FreshMacApp/FreshMacApp.xcodeproj",
+            projectName: "FreshMacApp",
+            displayName: "FreshMacApp",
+            bundleIdentifier: "com.acme.freshapp",
+            marketingVersion: "1.0.0",
+            buildNumber: "1",
+            developmentTeam: "PAIDTEAM99",
+            codeSignStyle: "Automatic",
+            primarySchemes: ["FreshMacApp"],
+            allSchemes: ["FreshMacApp"],
+            configurations: ["Debug", "Release"],
+            matchedProfiles: [],
+            allLocalProfiles: [],
+            signingIdentities: [], // 全新 Mac 钥匙串尚未缓存任何本地证书
+            matchedXcodeTeam: paidTeam,
+            xcodeDeveloperTeams: [paidTeam],
+            supportedPlatforms: "iphoneos iphonesimulator",
+            sdkRoot: "iphoneos"
+        )
+
+        let report = ProjectScanner.evaluateReadiness(
+            scan: freshMacScan,
+            packagingType: .adHoc,
+            signingMode: .projectDefault,
+            manualIdentity: "",
+            manualProfileUUID: "",
+            hasXcodebuild: true
+        )
+        XCTAssertTrue(report.canBuild, "已登录 Xcode 付费团队的 Automatic 工程不应被误拦截：\(report.blockers)")
+        XCTAssertTrue(report.warnings.contains(where: { $0.id == "signing" }))
+    }
+
+    func testNonIOSPlatformAndRealWorldErrorAdvisorGuidance() {
+        let macScan = ProjectScanResult(
+            projectRootPath: "/tmp/MacOnlyApp",
+            iosProjectDirectory: "/tmp/MacOnlyApp",
+            xcodeprojPath: "/tmp/MacOnlyApp/MacOnlyApp.xcodeproj",
+            projectName: "MacOnlyApp",
+            displayName: "MacOnlyApp",
+            bundleIdentifier: "com.acme.macapp",
+            marketingVersion: "1.0.0",
+            buildNumber: "1",
+            developmentTeam: "TEAM123",
+            codeSignStyle: "Automatic",
+            primarySchemes: ["MacOnlyApp"],
+            allSchemes: ["MacOnlyApp"],
+            configurations: ["Debug", "Release"],
+            signingIdentities: [SigningIdentityInfo(sha1: "111", name: "Apple Development: Dev")],
+            supportedPlatforms: "macosx",
+            sdkRoot: "macosx"
+        )
+        XCTAssertTrue(macScan.isNonIOSTarget)
+        let report = ProjectScanner.evaluateReadiness(
+            scan: macScan,
+            packagingType: .development,
+            signingMode: .projectDefault,
+            manualIdentity: "",
+            manualProfileUUID: "",
+            hasXcodebuild: true
+        )
+        XCTAssertFalse(report.canBuild)
+        let platformBlocker = report.blockers.first(where: { $0.id == "platform" })
+        XCTAssertNotNil(platformBlocker)
+        XCTAssertEqual(platformBlocker?.quickAction, .openInXcode)
+
+        // 覆盖各类真实开发机高频报错的中文引导诊断
+        XCTAssertNotNil(BuildErrorAdvisor.diagnose(errorText: "xcode-select: error: tool 'xcodebuild' requires Xcode, but active developer directory '/Library/Developer/CommandLineTools'"))
+        XCTAssertNotNil(BuildErrorAdvisor.diagnose(errorText: "Agreeing to the Xcode/iOS license requires admin privileges"))
+        XCTAssertNotNil(BuildErrorAdvisor.diagnose(errorText: "error: Signing for \"MyApp\" requires a development team."))
+        XCTAssertNotNil(BuildErrorAdvisor.diagnose(errorText: "errSecInteractionNotAllowed: User interaction is not allowed."))
+        XCTAssertNotNil(BuildErrorAdvisor.diagnose(errorText: "error: Could not resolve package dependencies: repository not found"))
+        XCTAssertNotNil(BuildErrorAdvisor.diagnose(errorText: "error: database is locked (build.db)"))
+        XCTAssertNotNil(BuildErrorAdvisor.diagnose(errorText: "line 5: node: command not found"))
+        XCTAssertNotNil(BuildErrorAdvisor.diagnose(errorText: "Embedded binary's bundle identifier is not prefixed with the parent app's bundle identifier"))
+    }
+
+    func testLegacyXcodeExportMethodFallbackOverride() {
+        let req = BuildRequest(
+            projectID: UUID(),
+            projectRootPath: "/tmp/App",
+            iosProjectDirectory: "/tmp/App",
+            techStack: .nativeIOS,
+            workspacePath: nil,
+            xcodeprojPath: "/tmp/App/App.xcodeproj",
+            appDisplayName: "App",
+            projectName: "App",
+            bundleIdentifier: "com.demo.app",
+            scheme: "App",
+            configuration: "Release",
+            packagingType: .testFlight,
+            signingMode: .automatic,
+            projectDefaultSignStyle: "Automatic",
+            developmentTeam: "TEAM123",
+            manualSigningIdentityName: "",
+            manualProfile: nil,
+            fastPackForDev: false,
+            cleanBeforeBuild: false,
+            autoIncrementBuild: false,
+            allowProvisioningUpdates: true,
+            includeSymbols: true,
+            extraXcodebuildArgs: "",
+            preBuildScript: "",
+            postBuildScript: "",
+            managedVaultDirectory: "/tmp/vault",
+            namingRule: .appVersionChannel,
+            marketingVersion: "1.0.0",
+            buildNumber: "1",
+            gitBranch: "main",
+            changelog: "",
+            distributions: [],
+            bots: []
+        )
+
+        let modern = BuildEngine.buildExportOptionsDictionary(for: req)
+        XCTAssertEqual(modern["method"] as? String, "app-store-connect")
+
+        let legacy = BuildEngine.buildExportOptionsDictionary(for: req, exportMethodOverride: "app-store")
+        XCTAssertEqual(legacy["method"] as? String, "app-store")
+    }
+
+    func testRealScanDetectsSelfMacOSProjectAsNonIOSWithGeneratedInfoPlist() async throws {
+        // 真实端到端扫描验证：调用真实 xcodebuild -list 与 -showBuildSettings 扫描当前仓库工程
+        let repoPath = Self.repoRootPath()
+        let scan = try await ProjectScanner.scanProject(at: repoPath)
+        XCTAssertEqual(scan.projectName, "IPABuilder")
+        XCTAssertEqual(scan.bundleIdentifier, "com.ipabuilder.mac.IPABuilder")
+        XCTAssertEqual(scan.displayName, "IPA Builder")
+        XCTAssertTrue(scan.usesGeneratedInfoPlist)
+        XCTAssertEqual(scan.versionStorageSource, "project.xcproj")
+        XCTAssertTrue(scan.isNonIOSTarget, "应精准识别非 iOS 平台目标并给出阻断引导")
+        XCTAssertTrue(scan.readinessReport.blockers.contains(where: { $0.id == "platform" && $0.quickAction == .openInXcode }))
     }
 
     func testRealIOSProjectScanIfAvailable() async throws {

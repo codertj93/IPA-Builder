@@ -125,15 +125,37 @@ struct SettingsView: View {
                             .controlSize(.small)
                         }
                         Divider()
+                        let needsPods = store.projects.contains { $0.lastScan?.dependencyStatus.usesCocoaPods == true }
+                        let needsFlutter = store.projects.contains { $0.lastScan?.dependencyStatus.techStack == .flutter }
+                        let needsRN = store.projects.contains { $0.lastScan?.dependencyStatus.techStack == .reactNative }
+
                         Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 10) {
-                            envRow("Xcode 版本", value: store.toolchainInfo.xcodeVersion, ok: store.toolchainInfo.hasXcodebuild)
-                            envRow("TestFlight altool", value: store.toolchainInfo.hasAltool ? "已就绪" : "未找到", ok: store.toolchainInfo.hasAltool)
-                            envRow("Git 版本控制", value: store.toolchainInfo.hasGit ? "已安装" : "未安装", ok: store.toolchainInfo.hasGit)
-                            envRow("CocoaPods", value: store.toolchainInfo.hasCocoaPods ? (store.toolchainInfo.cocoaPodsVersion.isEmpty ? "已安装" : "v\(store.toolchainInfo.cocoaPodsVersion)") : "未安装（原生非必需）", ok: store.toolchainInfo.hasCocoaPods)
-                            envRow("Flutter SDK", value: store.toolchainInfo.hasFlutter ? store.toolchainInfo.flutterVersion : "未安装（Flutter 混编需要）", ok: store.toolchainInfo.hasFlutter)
-                            envRow("Node.js (RN)", value: store.toolchainInfo.hasNode ? store.toolchainInfo.nodeVersion : "未安装（RN 混编需要）", ok: store.toolchainInfo.hasNode)
-                            envRow("本机签名证书", value: "\(store.toolchainInfo.signingIdentityCount) 个有效签名证书", ok: store.toolchainInfo.signingIdentityCount > 0)
-                            envRow("本地描述文件", value: "\(store.toolchainInfo.provisioningProfileCount) 个 .mobileprovision", ok: store.toolchainInfo.provisioningProfileCount > 0)
+                            envRow("Xcode 版本", value: store.toolchainInfo.xcodeVersion, state: store.toolchainInfo.hasXcodebuild ? .ok : .missingRequired)
+                            envRow("TestFlight altool", value: store.toolchainInfo.hasAltool ? "已就绪" : "未找到（仅上传 TestFlight 需要）", state: store.toolchainInfo.hasAltool ? .ok : .optionalNotNeeded)
+                            envRow("Git 版本控制", value: store.toolchainInfo.hasGit ? "已安装" : "未安装", state: store.toolchainInfo.hasGit ? .ok : .missingRequired)
+                            envRow(
+                                "CocoaPods",
+                                value: store.toolchainInfo.hasCocoaPods
+                                    ? (store.toolchainInfo.cocoaPodsVersion.isEmpty ? "已安装" : "v\(store.toolchainInfo.cocoaPodsVersion)")
+                                    : (needsPods ? "未安装（当前有工程使用 Podfile）" : "未安装（当前工程无需）"),
+                                state: store.toolchainInfo.hasCocoaPods ? .ok : (needsPods ? .missingRequired : .optionalNotNeeded)
+                            )
+                            envRow(
+                                "Flutter SDK",
+                                value: store.toolchainInfo.hasFlutter
+                                    ? store.toolchainInfo.flutterVersion
+                                    : (needsFlutter ? "未安装（当前有 Flutter 混编工程）" : "未安装（纯原生工程无需）"),
+                                state: store.toolchainInfo.hasFlutter ? .ok : (needsFlutter ? .missingRequired : .optionalNotNeeded)
+                            )
+                            envRow(
+                                "Node.js (RN)",
+                                value: store.toolchainInfo.hasNode
+                                    ? store.toolchainInfo.nodeVersion
+                                    : (needsRN ? "未安装（当前有 RN 混编工程）" : "未安装（纯原生工程无需）"),
+                                state: store.toolchainInfo.hasNode ? .ok : (needsRN ? .missingRequired : .optionalNotNeeded)
+                            )
+                            envRow("本机签名证书", value: "\(store.toolchainInfo.signingIdentityCount) 个有效签名证书", state: store.toolchainInfo.signingIdentityCount > 0 ? .ok : .missingRequired)
+                            envRow("本地描述文件", value: "\(store.toolchainInfo.provisioningProfileCount) 个 .mobileprovision", state: store.toolchainInfo.provisioningProfileCount > 0 ? .ok : .optionalNotNeeded)
                         }
                         .font(AppFont.body)
                     }
@@ -235,21 +257,41 @@ struct SettingsView: View {
     }
 
     private var appVersionLabel: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.3"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "4"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.4"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "5"
         return "v\(short) (\(build))"
     }
 
-    private func envRow(_ label: String, value: String, ok: Bool) -> some View {
-        GridRow {
+    private enum EnvCheckState {
+        case ok
+        case optionalNotNeeded
+        case missingRequired
+    }
+
+    private func envRow(_ label: String, value: String, state: EnvCheckState) -> some View {
+        let iconName: String
+        let tint: Color
+        switch state {
+        case .ok:
+            iconName = "checkmark.circle.fill"
+            tint = .green
+        case .optionalNotNeeded:
+            iconName = "minus.circle.fill"
+            tint = .secondary
+        case .missingRequired:
+            iconName = "exclamationmark.circle.fill"
+            tint = .orange
+        }
+        return GridRow {
             Text(label)
                 .foregroundStyle(.secondary)
                 .frame(width: 128, alignment: .leading)
             HStack(spacing: 7) {
-                Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                    .foregroundStyle(ok ? .green : .orange)
+                Image(systemName: iconName)
+                    .foregroundStyle(tint)
                 Text(value)
                     .font(AppFont.monoSmall)
+                    .foregroundStyle(state == .optionalNotNeeded ? .secondary : .primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }

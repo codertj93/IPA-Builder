@@ -65,6 +65,7 @@ nonisolated enum ReadinessQuickAction: String, Codable, Sendable, Hashable {
     case switchToManualSigning
     case switchToSupportedPackagingType
     case importProvisioningProfile
+    case openInXcode
     case rescan
 }
 
@@ -452,6 +453,35 @@ nonisolated struct PackagingTypeAvailability: Identifiable, Codable, Sendable, H
     var blockingReason: String? = nil
 }
 
+nonisolated struct AppExtensionTargetInfo: Identifiable, Codable, Sendable, Hashable {
+    var id: String { "\(name)::\(bundleIdentifier)" }
+    var name: String
+    var bundleIdentifier: String
+    var productType: String
+    var developmentTeam: String = ""
+    var codeSignStyle: String = ""
+
+    var kindLabel: String {
+        let lowerName = name.lowercased()
+        let lowerType = productType.lowercased()
+        let lowerBundle = bundleIdentifier.lowercased()
+        if lowerName.contains("widget") || lowerType.contains("widget") || lowerBundle.contains("widget") { return "Widget" }
+        if lowerName.contains("notification") || lowerName.contains("push") || lowerBundle.contains("notification") { return "推送扩展" }
+        if lowerName.contains("share") || lowerBundle.contains("share") { return "分享扩展" }
+        if lowerType.contains("watch") || lowerName.contains("watch") { return "Watch" }
+        if lowerType.contains("app-clip") || lowerType.contains("on-demand-install-capable") || lowerName.contains("clip") { return "App Clip" }
+        if lowerName.contains("liveactivity") || lowerName.contains("activity") { return "灵动岛/实时活动" }
+        return "App Extension"
+    }
+}
+
+nonisolated struct ProjectContainerCandidate: Identifiable, Codable, Sendable, Hashable {
+    var id: String { path }
+    var path: String
+    var name: String
+    var isWorkspace: Bool
+}
+
 nonisolated struct ProjectScanResult: Codable, Sendable, Hashable {
     var scannedAt: Date = Date()
     /// 仓库根目录（混编项目中含 pubspec.yaml / package.json / .git）
@@ -493,6 +523,184 @@ nonisolated struct ProjectScanResult: Codable, Sendable, Hashable {
     var availablePackagingTypes: [PackagingTypeAvailability]
     var readinessReport: BuildReadinessReport
     var diagnostics: [String]
+
+    // v1.0.4: 精准多 Target / 多环境 / 多容器 / 现代工程格式感知字段
+    var activeScheme: String = ""
+    var activeConfiguration: String = ""
+    var appTargetName: String = ""
+    var extensionTargets: [AppExtensionTargetInfo] = []
+    var availableContainers: [ProjectContainerCandidate] = []
+    var usesGeneratedInfoPlist: Bool = false
+    var versionStorageSource: String = ""
+    var projectGeneratorKind: String? = nil
+    var supportedPlatforms: String = ""
+    var sdkRoot: String = ""
+
+    /// 判断当前 Scheme 所指向的目标是否明确为非 iOS 平台（例如误拖入了 macOS / tvOS 工程）
+    var isNonIOSTarget: Bool {
+        let sdk = sdkRoot.lowercased()
+        let platforms = supportedPlatforms.lowercased()
+        if platforms.contains("iphoneos") || sdk.contains("iphone") {
+            return false
+        }
+        return sdk.contains("macosx") || sdk.contains("appletv") || sdk.contains("watchos")
+            || (!platforms.isEmpty && !platforms.contains("iphoneos"))
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scannedAt, projectRootPath, iosProjectDirectory, workspacePath, xcodeprojPath
+        case projectName, displayName, bundleIdentifier, marketingVersion, buildNumber
+        case deploymentTarget, swiftVersion, developmentTeam, codeSignStyle
+        case codeSignIdentity, provisioningProfileSpecifier
+        case primarySchemes, allSchemes, configurations, targets, appIconPath
+        case dependencyStatus, gitInfo, infoPlist, entitlements
+        case matchedProfiles, allLocalProfiles, signingIdentities
+        case matchedXcodeTeam, xcodeDeveloperTeams
+        case discoveredP8Paths, availablePackagingTypes, readinessReport, diagnostics
+        case activeScheme, activeConfiguration, appTargetName, extensionTargets
+        case availableContainers, usesGeneratedInfoPlist, versionStorageSource, projectGeneratorKind
+        case supportedPlatforms, sdkRoot
+    }
+
+    init(
+        scannedAt: Date = Date(),
+        projectRootPath: String,
+        iosProjectDirectory: String,
+        workspacePath: String? = nil,
+        xcodeprojPath: String? = nil,
+        projectName: String,
+        displayName: String,
+        bundleIdentifier: String,
+        marketingVersion: String,
+        buildNumber: String,
+        deploymentTarget: String = "",
+        swiftVersion: String = "",
+        developmentTeam: String = "",
+        codeSignStyle: String = "Automatic",
+        codeSignIdentity: String = "",
+        provisioningProfileSpecifier: String = "",
+        primarySchemes: [String] = [],
+        allSchemes: [String] = [],
+        configurations: [String] = [],
+        targets: [String] = [],
+        appIconPath: String? = nil,
+        dependencyStatus: DependencyStatus = DependencyStatus(),
+        gitInfo: GitRepositoryInfo = GitRepositoryInfo(),
+        infoPlist: InfoPlistSummary = InfoPlistSummary(),
+        entitlements: EntitlementSummary = EntitlementSummary(),
+        matchedProfiles: [ProvisioningProfileInfo] = [],
+        allLocalProfiles: [ProvisioningProfileInfo] = [],
+        signingIdentities: [SigningIdentityInfo] = [],
+        matchedXcodeTeam: XcodeDeveloperTeamInfo? = nil,
+        xcodeDeveloperTeams: [XcodeDeveloperTeamInfo] = [],
+        discoveredP8Paths: [String] = [],
+        availablePackagingTypes: [PackagingTypeAvailability] = [],
+        readinessReport: BuildReadinessReport = BuildReadinessReport(),
+        diagnostics: [String] = [],
+        activeScheme: String = "",
+        activeConfiguration: String = "",
+        appTargetName: String = "",
+        extensionTargets: [AppExtensionTargetInfo] = [],
+        availableContainers: [ProjectContainerCandidate] = [],
+        usesGeneratedInfoPlist: Bool = false,
+        versionStorageSource: String = "",
+        projectGeneratorKind: String? = nil,
+        supportedPlatforms: String = "",
+        sdkRoot: String = ""
+    ) {
+        self.scannedAt = scannedAt
+        self.projectRootPath = projectRootPath
+        self.iosProjectDirectory = iosProjectDirectory
+        self.workspacePath = workspacePath
+        self.xcodeprojPath = xcodeprojPath
+        self.projectName = projectName
+        self.displayName = displayName
+        self.bundleIdentifier = bundleIdentifier
+        self.marketingVersion = marketingVersion
+        self.buildNumber = buildNumber
+        self.deploymentTarget = deploymentTarget
+        self.swiftVersion = swiftVersion
+        self.developmentTeam = developmentTeam
+        self.codeSignStyle = codeSignStyle
+        self.codeSignIdentity = codeSignIdentity
+        self.provisioningProfileSpecifier = provisioningProfileSpecifier
+        self.primarySchemes = primarySchemes
+        self.allSchemes = allSchemes
+        self.configurations = configurations
+        self.targets = targets
+        self.appIconPath = appIconPath
+        self.dependencyStatus = dependencyStatus
+        self.gitInfo = gitInfo
+        self.infoPlist = infoPlist
+        self.entitlements = entitlements
+        self.matchedProfiles = matchedProfiles
+        self.allLocalProfiles = allLocalProfiles
+        self.signingIdentities = signingIdentities
+        self.matchedXcodeTeam = matchedXcodeTeam
+        self.xcodeDeveloperTeams = xcodeDeveloperTeams
+        self.discoveredP8Paths = discoveredP8Paths
+        self.availablePackagingTypes = availablePackagingTypes
+        self.readinessReport = readinessReport
+        self.diagnostics = diagnostics
+        self.activeScheme = activeScheme
+        self.activeConfiguration = activeConfiguration
+        self.appTargetName = appTargetName
+        self.extensionTargets = extensionTargets
+        self.availableContainers = availableContainers
+        self.usesGeneratedInfoPlist = usesGeneratedInfoPlist
+        self.versionStorageSource = versionStorageSource
+        self.projectGeneratorKind = projectGeneratorKind
+        self.supportedPlatforms = supportedPlatforms
+        self.sdkRoot = sdkRoot
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        scannedAt = try c.decodeIfPresent(Date.self, forKey: .scannedAt) ?? Date()
+        projectRootPath = try c.decode(String.self, forKey: .projectRootPath)
+        iosProjectDirectory = try c.decodeIfPresent(String.self, forKey: .iosProjectDirectory) ?? projectRootPath
+        workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath)
+        xcodeprojPath = try c.decodeIfPresent(String.self, forKey: .xcodeprojPath)
+        projectName = try c.decodeIfPresent(String.self, forKey: .projectName) ?? ""
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+        bundleIdentifier = try c.decodeIfPresent(String.self, forKey: .bundleIdentifier) ?? ""
+        marketingVersion = try c.decodeIfPresent(String.self, forKey: .marketingVersion) ?? ""
+        buildNumber = try c.decodeIfPresent(String.self, forKey: .buildNumber) ?? ""
+        deploymentTarget = try c.decodeIfPresent(String.self, forKey: .deploymentTarget) ?? ""
+        swiftVersion = try c.decodeIfPresent(String.self, forKey: .swiftVersion) ?? ""
+        developmentTeam = try c.decodeIfPresent(String.self, forKey: .developmentTeam) ?? ""
+        codeSignStyle = try c.decodeIfPresent(String.self, forKey: .codeSignStyle) ?? "Automatic"
+        codeSignIdentity = try c.decodeIfPresent(String.self, forKey: .codeSignIdentity) ?? ""
+        provisioningProfileSpecifier = try c.decodeIfPresent(String.self, forKey: .provisioningProfileSpecifier) ?? ""
+        primarySchemes = try c.decodeIfPresent([String].self, forKey: .primarySchemes) ?? []
+        allSchemes = try c.decodeIfPresent([String].self, forKey: .allSchemes) ?? []
+        configurations = try c.decodeIfPresent([String].self, forKey: .configurations) ?? []
+        targets = try c.decodeIfPresent([String].self, forKey: .targets) ?? []
+        appIconPath = try c.decodeIfPresent(String.self, forKey: .appIconPath)
+        dependencyStatus = try c.decodeIfPresent(DependencyStatus.self, forKey: .dependencyStatus) ?? DependencyStatus()
+        gitInfo = try c.decodeIfPresent(GitRepositoryInfo.self, forKey: .gitInfo) ?? GitRepositoryInfo()
+        infoPlist = try c.decodeIfPresent(InfoPlistSummary.self, forKey: .infoPlist) ?? InfoPlistSummary()
+        entitlements = try c.decodeIfPresent(EntitlementSummary.self, forKey: .entitlements) ?? EntitlementSummary()
+        matchedProfiles = try c.decodeIfPresent([ProvisioningProfileInfo].self, forKey: .matchedProfiles) ?? []
+        allLocalProfiles = try c.decodeIfPresent([ProvisioningProfileInfo].self, forKey: .allLocalProfiles) ?? []
+        signingIdentities = try c.decodeIfPresent([SigningIdentityInfo].self, forKey: .signingIdentities) ?? []
+        matchedXcodeTeam = try c.decodeIfPresent(XcodeDeveloperTeamInfo.self, forKey: .matchedXcodeTeam)
+        xcodeDeveloperTeams = try c.decodeIfPresent([XcodeDeveloperTeamInfo].self, forKey: .xcodeDeveloperTeams) ?? []
+        discoveredP8Paths = try c.decodeIfPresent([String].self, forKey: .discoveredP8Paths) ?? []
+        availablePackagingTypes = try c.decodeIfPresent([PackagingTypeAvailability].self, forKey: .availablePackagingTypes) ?? []
+        readinessReport = try c.decodeIfPresent(BuildReadinessReport.self, forKey: .readinessReport) ?? BuildReadinessReport()
+        diagnostics = try c.decodeIfPresent([String].self, forKey: .diagnostics) ?? []
+        activeScheme = try c.decodeIfPresent(String.self, forKey: .activeScheme) ?? ""
+        activeConfiguration = try c.decodeIfPresent(String.self, forKey: .activeConfiguration) ?? ""
+        appTargetName = try c.decodeIfPresent(String.self, forKey: .appTargetName) ?? ""
+        extensionTargets = try c.decodeIfPresent([AppExtensionTargetInfo].self, forKey: .extensionTargets) ?? []
+        availableContainers = try c.decodeIfPresent([ProjectContainerCandidate].self, forKey: .availableContainers) ?? []
+        usesGeneratedInfoPlist = try c.decodeIfPresent(Bool.self, forKey: .usesGeneratedInfoPlist) ?? false
+        versionStorageSource = try c.decodeIfPresent(String.self, forKey: .versionStorageSource) ?? ""
+        projectGeneratorKind = try c.decodeIfPresent(String.self, forKey: .projectGeneratorKind)
+        supportedPlatforms = try c.decodeIfPresent(String.self, forKey: .supportedPlatforms) ?? ""
+        sdkRoot = try c.decodeIfPresent(String.self, forKey: .sdkRoot) ?? ""
+    }
 
     var effectiveDisplayName: String {
         if !displayName.isEmpty { return displayName }
@@ -542,6 +750,10 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
     var manualSigningIdentityName: String = ""
     var manualProfileUUID: String = ""
     var manualTeamID: String = ""
+    /// 多工程容器仓库中用户指定的主构建容器（.xcworkspace 或 .xcodeproj 路径，空字符串表示自动识别）
+    var preferredContainerPath: String = ""
+    /// 手动签名模式下各 App Extension（Widget / 推送扩展等）对应的描述文件映射：[extensionBundleID: profileUUID]
+    var extensionManualProfileUUIDs: [String: String] = [:]
 
     var fastPackForDev: Bool = true
     var cleanBeforeBuild: Bool = false
@@ -568,6 +780,7 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         case id, rootPath, addedAt, lastScan
         case selectedScheme, selectedConfiguration, selectedPackagingType
         case signingMode, manualSigningIdentityName, manualProfileUUID, manualTeamID
+        case preferredContainerPath, extensionManualProfileUUIDs
         case fastPackForDev, cleanBeforeBuild, autoIncrementBuild, namingRule
         case extraXcodebuildArgs, preBuildScript, postBuildScript, allowProvisioningUpdates, exportIncludeSymbols
         case selectedDistributionID, selectedDistributionIDs, selectedBotIDs, presets
@@ -593,6 +806,8 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         manualSigningIdentityName = try c.decodeIfPresent(String.self, forKey: .manualSigningIdentityName) ?? ""
         manualProfileUUID = try c.decodeIfPresent(String.self, forKey: .manualProfileUUID) ?? ""
         manualTeamID = try c.decodeIfPresent(String.self, forKey: .manualTeamID) ?? ""
+        preferredContainerPath = try c.decodeIfPresent(String.self, forKey: .preferredContainerPath) ?? ""
+        extensionManualProfileUUIDs = try c.decodeIfPresent([String: String].self, forKey: .extensionManualProfileUUIDs) ?? [:]
         fastPackForDev = try c.decodeIfPresent(Bool.self, forKey: .fastPackForDev) ?? true
         cleanBeforeBuild = try c.decodeIfPresent(Bool.self, forKey: .cleanBeforeBuild) ?? false
         autoIncrementBuild = try c.decodeIfPresent(Bool.self, forKey: .autoIncrementBuild) ?? false
@@ -626,6 +841,8 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         try c.encode(manualSigningIdentityName, forKey: .manualSigningIdentityName)
         try c.encode(manualProfileUUID, forKey: .manualProfileUUID)
         try c.encode(manualTeamID, forKey: .manualTeamID)
+        try c.encode(preferredContainerPath, forKey: .preferredContainerPath)
+        try c.encode(extensionManualProfileUUIDs, forKey: .extensionManualProfileUUIDs)
         try c.encode(fastPackForDev, forKey: .fastPackForDev)
         try c.encode(cleanBeforeBuild, forKey: .cleanBeforeBuild)
         try c.encode(autoIncrementBuild, forKey: .autoIncrementBuild)

@@ -484,7 +484,7 @@ struct BuildWorkbenchView: View {
                         .frame(width: 88, alignment: .leading)
                     Picker("", selection: Binding(
                         get: { project.selectedScheme },
-                        set: { newVal in store.updateProject(project.id) { $0.selectedScheme = newVal } }
+                        set: { newVal in store.updateScheme(for: project.id, to: newVal) }
                     )) {
                         ForEach(schemes.isEmpty ? [project.selectedScheme] : schemes, id: \.self) { s in
                             Text(s).tag(s)
@@ -507,7 +507,7 @@ struct BuildWorkbenchView: View {
                     if configs.count <= 3 {
                         Picker("", selection: Binding(
                             get: { project.selectedConfiguration },
-                            set: { newVal in store.updateProject(project.id) { $0.selectedConfiguration = newVal } }
+                            set: { newVal in store.updateConfiguration(for: project.id, to: newVal) }
                         )) {
                             ForEach(configs, id: \.self) { cfg in
                                 Text(cfg).tag(cfg)
@@ -518,7 +518,7 @@ struct BuildWorkbenchView: View {
                     } else {
                         Picker("", selection: Binding(
                             get: { project.selectedConfiguration },
-                            set: { newVal in store.updateProject(project.id) { $0.selectedConfiguration = newVal } }
+                            set: { newVal in store.updateConfiguration(for: project.id, to: newVal) }
                         )) {
                             ForEach(configs, id: \.self) { cfg in
                                 Text(cfg).tag(cfg)
@@ -526,6 +526,33 @@ struct BuildWorkbenchView: View {
                         }
                         .labelsHidden()
                     }
+                }
+
+                if let scan {
+                    HStack(spacing: 6) {
+                        if store.isRefreshingBuildContext {
+                            ProgressView().controlSize(.mini)
+                            Text("正在同步当前 Scheme/配置下的 Bundle ID 与签名上下文...")
+                                .font(AppFont.captionRegular)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Image(systemName: "scope")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            let extNote = scan.extensionTargets.isEmpty ? "" : " · 含 \(scan.extensionTargets.count) 个扩展"
+                            let idText = scan.bundleIdentifier.isEmpty ? "未读取 Bundle ID" : scan.bundleIdentifier
+                            Text("当前生效：\(idText) · v\(scan.marketingVersion) (\(scan.buildNumber))\(extNote)")
+                                .font(AppFont.monoSmall)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
                 }
 
                 HStack {
@@ -633,9 +660,84 @@ struct BuildWorkbenchView: View {
                             }
                             .padding(.leading, 92)
                         }
+
+                        if let scan, !scan.extensionTargets.isEmpty {
+                            extensionManualSigningSection(
+                                extensions: scan.extensionTargets,
+                                allProfiles: scan.allLocalProfiles,
+                                targetProfType: targetProfType
+                            )
+                        }
                     }
                     .padding(11)
                     .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                }
+            }
+        }
+    }
+
+    private func extensionManualSigningSection(
+        extensions: [AppExtensionTargetInfo],
+        allProfiles: [ProvisioningProfileInfo],
+        targetProfType: ProvisioningProfileType
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider().padding(.vertical, 2)
+            HStack(spacing: 6) {
+                Image(systemName: "puzzlepiece.extension.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.blue)
+                Text("扩展 Target 描述文件 (\(extensions.count))")
+                    .font(AppFont.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(extensions) { ext in
+                let sortedExtProfiles = allProfiles.sorted { lhs, rhs in
+                    let lScore = (!lhs.isExpired && lhs.profileType == targetProfType ? 2 : 0)
+                        + (lhs.matches(bundleIdentifier: ext.bundleIdentifier) ? 2 : 0)
+                    let rScore = (!rhs.isExpired && rhs.profileType == targetProfType ? 2 : 0)
+                        + (rhs.matches(bundleIdentifier: ext.bundleIdentifier) ? 2 : 0)
+                    if lScore != rScore { return lScore > rScore }
+                    return lhs.name < rhs.name
+                }
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(ext.name)
+                            .font(AppFont.caption)
+                            .lineLimit(1)
+                        Text(ext.bundleIdentifier)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .frame(width: 120, alignment: .leading)
+
+                    Picker("", selection: Binding(
+                        get: { project.extensionManualProfileUUIDs[ext.bundleIdentifier] ?? "" },
+                        set: { val in
+                            store.updateProject(project.id) { p in
+                                if val.isEmpty {
+                                    p.extensionManualProfileUUIDs.removeValue(forKey: ext.bundleIdentifier)
+                                } else {
+                                    p.extensionManualProfileUUIDs[ext.bundleIdentifier] = val
+                                }
+                            }
+                        }
+                    )) {
+                        Text("未指定扩展描述文件...").tag("")
+                        ForEach(sortedExtProfiles) { prof in
+                            let prefix: String = {
+                                if prof.isExpired { return "[已过期] " }
+                                if prof.profileType != targetProfType { return "[\(prof.profileType.rawValue)] " }
+                                if prof.matches(bundleIdentifier: ext.bundleIdentifier) { return "✓ " }
+                                return "[其他AppID] "
+                            }()
+                            Text("\(prefix)\(prof.name)").tag(prof.uuid)
+                        }
+                    }
+                    .labelsHidden()
                 }
             }
         }
@@ -1010,8 +1112,10 @@ struct BuildWorkbenchView: View {
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 8) {
-                            Text("打包进度与状态")
+                            Text("打包进度")
                                 .font(AppFont.pageTitle)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             statusBadge
                             if store.isBuilding, let started = store.buildStartedAt {
                                 TimelineView(.periodic(from: started, by: 1.0)) { context in
@@ -1034,6 +1138,15 @@ struct BuildWorkbenchView: View {
                             Text("产物：\(previewName)")
                                 .font(AppFont.monoSmall)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+
+                            let activeDist = store.effectiveSelectedDistribution(for: project)
+                            let distLabel = activeDist?.name ?? "仅本地打包"
+                            let idLabel = scan.bundleIdentifier.isEmpty ? "—" : scan.bundleIdentifier
+                            Text("\(project.selectedScheme) · \(project.selectedConfiguration) · \(idLabel) · \(distLabel)")
+                                .font(AppFont.captionRegular)
+                                .foregroundStyle(.tertiary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
@@ -1585,6 +1698,7 @@ struct BuildWorkbenchView: View {
         case .switchToManualSigning: return "切换手动签名"
         case .switchToSupportedPackagingType: return "切回可用类型"
         case .importProvisioningProfile: return "导入描述文件"
+        case .openInXcode: return "打开 Xcode"
         case .rescan: return "重新扫描"
         }
     }

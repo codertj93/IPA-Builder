@@ -53,11 +53,46 @@ nonisolated final class ProcessCancellationBox: @unchecked Sendable {
 }
 
 nonisolated enum ShellRunner {
-    /// 补充常见 macOS 开发者工具 PATH，避免从 Finder 启动 App 时找不到 pod / git / brew 工具
+    /// 补充常见 macOS 开发者工具 PATH（含 Homebrew / nvm / volta / fnm / fvm / flutter / rbenv / rvm / asdf / mise），
+    /// 避免从 Finder/DMG 启动 App 时 Xcode Build Phase 找不到 node / flutter / pod / ruby 工具
     static func enrichedEnvironment(extra: [String: String] = [:]) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let extraPaths = [
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+
+        var dynamicPaths: [String] = []
+        // 1. 自动发现 nvm 最新 Node 版本目录（React Native / Capacitor 开发者最常用）
+        let nvmDir = "\(home)/.nvm/versions/node"
+        if let versions = try? fm.contentsOfDirectory(atPath: nvmDir) {
+            let sorted = versions.filter { !$0.hasPrefix(".") }.sorted {
+                $0.compare($1, options: .numeric) == .orderedDescending
+            }
+            if let latest = sorted.first {
+                dynamicPaths.append("\(nvmDir)/\(latest)/bin")
+            }
+        }
+        // 2. 自动发现系统/用户自定义安装的常见工具链目录（仅加入实际存在的目录以保持 PATH 干净）
+        let candidateOptionalPaths = [
+            "\(home)/.volta/bin",
+            "\(home)/.fnm/current/bin",
+            "\(home)/.nodenv/shims",
+            "\(home)/.asdf/shims",
+            "\(home)/.local/share/mise/shims",
+            "\(home)/fvm/default/bin",
+            "\(home)/development/flutter/bin",
+            "\(home)/flutter/bin",
+            "\(home)/.pub-cache/bin",
+            "/opt/homebrew/opt/ruby/bin",
+            "/usr/local/opt/ruby/bin",
+            "\(home)/.rbenv/shims",
+            "\(home)/.rvm/bin",
+            "\(home)/.mint/bin"
+        ]
+        for p in candidateOptionalPaths where fm.fileExists(atPath: p) {
+            dynamicPaths.append(p)
+        }
+
+        let corePaths = [
             "/opt/homebrew/bin",
             "/opt/homebrew/sbin",
             "/usr/local/bin",
@@ -65,15 +100,13 @@ nonisolated enum ShellRunner {
             "/bin",
             "/usr/sbin",
             "/sbin",
-            "\(home)/.rbenv/shims",
-            "\(home)/.rvm/bin",
-            "\(home)/.mint/bin",
             "/Applications/Xcode.app/Contents/Developer/usr/bin"
         ]
+
         let existing = env["PATH"] ?? ""
         let existingParts = existing.split(separator: ":").map(String.init)
         var merged: [String] = []
-        for p in extraPaths + existingParts {
+        for p in dynamicPaths + corePaths + existingParts {
             if !p.isEmpty && !merged.contains(p) {
                 merged.append(p)
             }
