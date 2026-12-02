@@ -1,0 +1,118 @@
+name: Publish Release Assets
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v1.0.4; leave blank for latest tag)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-release:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="$(git describe --tags --abbrev=0)"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag: ${TAG}"
+
+      - name: Prepare macOS Release Assets (.dmg + .zip + SHA256SUMS.txt)
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          DMG_SRC="releases/IPABuilder-${TAG}-macOS.dmg"
+          OUT_DIR="${RUNNER_TEMP}/release-assets"
+          MOUNT_DIR="${RUNNER_TEMP}/dmg-mount"
+          rm -rf "$OUT_DIR" "$MOUNT_DIR"
+          mkdir -p "$OUT_DIR" "$MOUNT_DIR"
+
+          if [ -f "$DMG_SRC" ]; then
+            cp "$DMG_SRC" "${OUT_DIR}/IPABuilder-${TAG}-macOS.dmg"
+          elif git cat-file -e "${TAG}:${DMG_SRC}" 2>/dev/null; then
+            git show "${TAG}:${DMG_SRC}" > "${OUT_DIR}/IPABuilder-${TAG}-macOS.dmg"
+          else
+            echo "ERROR: Expected release DMG not found at ${DMG_SRC} (neither in working tree nor in tag ${TAG})"
+            exit 1
+          fi
+
+          DMG_WORK="${OUT_DIR}/IPABuilder-${TAG}-macOS.dmg"
+          hdiutil attach "$DMG_WORK" -mountpoint "$MOUNT_DIR" -nobrowse -readonly -quiet
+          trap 'hdiutil detach "$MOUNT_DIR" -quiet || true' EXIT
+
+          APP_PATH="$(find "$MOUNT_DIR" -maxdepth 1 -name '*.app' | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: No .app bundle found inside ${DMG_SRC}"
+            exit 1
+          fi
+
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "${OUT_DIR}/IPABuilder-${TAG}-macOS.zip"
+          hdiutil detach "$MOUNT_DIR" -quiet || true
+          trap - EXIT
+
+          (
+            cd "$OUT_DIR"
+            shasum -a 256 "IPABuilder-${TAG}-macOS.dmg" "IPABuilder-${TAG}-macOS.zip" > SHA256SUMS.txt
+          )
+
+          ls -lh "$OUT_DIR"
+          cat "${OUT_DIR}/SHA256SUMS.txt"
+
+      - name: Create or update GitHub Release with Assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/release-assets"
+          NOTES_FILE="docs/release-notes/${TAG}.md"
+
+          if [ ! -f "$NOTES_FILE" ]; then
+            NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+            {
+              echo "# IPA Builder ${TAG}"
+              echo ""
+              echo "macOS 通用版安装包（支持 Apple Silicon & Intel，macOS 14.0+）。"
+              echo ""
+              echo "## 安装说明"
+              echo "- **DMG 安装**：下载 \`IPABuilder-${TAG}-macOS.dmg\`，双击并将 **IPA Builder** 拖入 \`Applications\`。"
+              echo "- **ZIP 便携包**：下载 \`IPABuilder-${TAG}-macOS.zip\` 解压即用。"
+              echo "- 首次打开如 macOS 提示「无法验证开发者」（开源未公证应用正常提示），可执行：\`xattr -cr \"/Applications/IPA Builder.app\"\`。"
+            } > "$NOTES_FILE"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "IPA Builder ${TAG}" --notes-file "$NOTES_FILE"
+            gh release upload "$TAG" \
+              "${OUT_DIR}/IPABuilder-${TAG}-macOS.dmg" \
+              "${OUT_DIR}/IPABuilder-${TAG}-macOS.zip" \
+              "${OUT_DIR}/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "${OUT_DIR}/IPABuilder-${TAG}-macOS.dmg" \
+              "${OUT_DIR}/IPABuilder-${TAG}-macOS.zip" \
+              "${OUT_DIR}/SHA256SUMS.txt" \
+              --title "IPA Builder ${TAG}" \
+              --notes-file "$NOTES_FILE"
+          fi

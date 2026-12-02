@@ -6,8 +6,8 @@
 
 **轻量、原生、开箱即用的 macOS iOS 工程体检、多类型 IPA 打包与自动分发软件**
 
-[![Download macOS](https://img.shields.io/badge/Download-macOS%20DMG%20v1.0.4-0071E3?style=flat-square&logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/raw/main/releases/IPABuilder-v1.0.4-macOS.dmg)
-[![macOS 14.0+](https://img.shields.io/badge/macOS-14.0%2B%20(Universal)-10B981?style=flat-square)](https://github.com/codertj93/IPA-Builder/releases)
+[![Download macOS](https://img.shields.io/badge/Download-macOS%20DMG%20v1.0.4-0071E3?style=flat-square&logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/releases/download/v1.0.4/IPABuilder-v1.0.4-macOS.dmg)
+[![macOS 14.0+](https://img.shields.io/badge/macOS-14.0%2B%20(Universal)-10B981?style=flat-square)](https://github.com/codertj93/IPA-Builder/releases/latest)
 [![SwiftUI](https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white)](https://developer.apple.com/xcode/swiftui/)
 [![License](https://img.shields.io/badge/License-MIT-6366F1?style=flat-square)](LICENSE)
 
@@ -44,7 +44,7 @@
 
 ### 直接下载安装包（推荐）
 - **macOS 通用版（Apple Silicon & Intel，macOS 14.0+）**：
-  👉 [点击下载 IPABuilder-v1.0.4-macOS.dmg](https://github.com/codertj93/IPA-Builder/raw/main/releases/IPABuilder-v1.0.4-macOS.dmg)（或前往 [releases 目录](releases/IPABuilder-v1.0.4-macOS.dmg) / [GitHub Releases](https://github.com/codertj93/IPA-Builder/releases)）
+  👉 前往 [GitHub Releases（推荐，含 `.dmg` / `.zip` 与 `SHA256SUMS.txt`）](https://github.com/codertj93/IPA-Builder/releases/latest) 下载，或直接下载 [IPABuilder-v1.0.4-macOS.dmg](https://github.com/codertj93/IPA-Builder/releases/download/v1.0.4/IPABuilder-v1.0.4-macOS.dmg) / [IPABuilder-v1.0.4-macOS.zip](https://github.com/codertj93/IPA-Builder/releases/download/v1.0.4/IPABuilder-v1.0.4-macOS.zip)
 - 下载后双击 `.dmg`，将 **IPA Builder** 拖入 `Applications` 即可使用。
   > 首次打开若 macOS 提示「无法验证开发者」（开源未公证应用正常提示），可在「系统设置 → 隐私与安全性」点击 **仍要打开**，或在终端执行：`xattr -cr "/Applications/IPA Builder.app"`。
 

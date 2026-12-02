@@ -78,10 +78,12 @@ description: >-
    bash .agents/skills/ipa-builder-dev/scripts/build_release_dmg.sh 1.0.4
    ```
    清理 `releases/` 中的旧版本 `.dmg`（旧版本包已永久保存在对应 git tag 中），保持主分支仓库轻量。
-4. **更新 `README.md`**：
-   - 更新顶部下载徽章与下载链接指向最新 `releases/IPABuilder-v<ver>-macOS.dmg`。
+4. **编写 Release Notes 与更新 `README.md`**：
+   - 新增 `docs/release-notes/v<ver>.md` 精简准确的中文版本发布说明（供 GitHub Actions 自动写入 GitHub Release 正文）。
+   - 更新 `README.md` 顶部下载徽章与下载链接指向 `https://github.com/codertj93/IPA-Builder/releases/download/v<ver>/IPABuilder-v<ver>-macOS.dmg` 及 `/releases/latest`。
    - 在 `## 更新日志` 顶部追加一行精简准确的当前版本变更摘要；保持整个 README 精炼、面向产品能力，杜绝冗余实现细节。
    - 若核心界面有显著变化，用 `touch /tmp/ipabuilder_render_docs` 配合 `testGenerateDocsScreenshotsWhenRequested` 刷新 `docs/assets/` 截图并目视确认后删除临时标记文件。
 5. **提交与推送（须已获用户明确确认）**：
    - 检查 `git status -s` 确认无临时文件、无隐私泄露。
    - 仅在用户明确确认同意推送/发版后，使用简洁准确的中文提交信息提交，创建带注释标签 `git tag -a v<ver> -m "IPA Builder v<ver>"`，推送 `origin main` 与 `origin v<ver>`。
+   - 推送 `v<ver>` Tag 后，`.github/workflows/release.yml` 将自动创建 GitHub Release 并挂载 `IPABuilder-v<ver>-macOS.dmg`、`IPABuilder-v<ver>-macOS.zip` 与 `SHA256SUMS.txt` 三件套 Assets。
