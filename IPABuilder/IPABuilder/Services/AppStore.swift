@@ -9,6 +9,7 @@ enum WorkspaceTab: String, CaseIterable, Identifiable {
     case build
     case history
     case ipaInspector
+    case signingAssets
     case distribute
     case settings
 
@@ -20,6 +21,7 @@ enum WorkspaceTab: String, CaseIterable, Identifiable {
         case .build: return "打包与日志"
         case .history: return "产物与历史"
         case .ipaInspector: return "IPA 体检仪"
+        case .signingAssets: return "证书与描述文件"
         case .distribute: return "分发与通知"
         case .settings: return "环境与设置"
         }
@@ -31,13 +33,14 @@ enum WorkspaceTab: String, CaseIterable, Identifiable {
         case .build: return "shippingbox.fill"
         case .history: return "archivebox.fill"
         case .ipaInspector: return "magnifyingglass.circle.fill"
+        case .signingAssets: return "checkmark.seal.fill"
         case .distribute: return "paperplane.fill"
         case .settings: return "gearshape.fill"
         }
     }
 
     static var projectTabs: [WorkspaceTab] { [.overview, .build, .history] }
-    static var globalTabs: [WorkspaceTab] { [.ipaInspector, .distribute, .settings] }
+    static var globalTabs: [WorkspaceTab] { [.ipaInspector, .signingAssets, .distribute, .settings] }
 }
 
 nonisolated struct NavigationRoute: Equatable, Hashable, Sendable {
@@ -52,9 +55,15 @@ nonisolated private struct PersistedState: Codable, Sendable {
     var emailConfigs: [EmailNotificationConfig] = []
     var buildHistory: [BuildRecord] = []
     var themeMode: AppThemeMode = .system
+    var accentPalette: AppAccentPalette = .oceanBlue
+    var backdropStyle: AppBackdropStyle = .auroraGlass
+    var glassIntensity: AppGlassIntensity = .airy
+    var customBackdropPath: String? = nil
+    var animateBackdrop: Bool = true
 
     enum CodingKeys: String, CodingKey {
-        case projects, distributionProfiles, botConfigs, emailConfigs, buildHistory, themeMode
+        case projects, distributionProfiles, botConfigs, emailConfigs, buildHistory, themeMode, accentPalette
+        case backdropStyle, glassIntensity, customBackdropPath, animateBackdrop
     }
 
     init(
@@ -63,7 +72,12 @@ nonisolated private struct PersistedState: Codable, Sendable {
         botConfigs: [BotConfig] = [],
         emailConfigs: [EmailNotificationConfig] = [],
         buildHistory: [BuildRecord] = [],
-        themeMode: AppThemeMode = .system
+        themeMode: AppThemeMode = .system,
+        accentPalette: AppAccentPalette = .oceanBlue,
+        backdropStyle: AppBackdropStyle = .auroraGlass,
+        glassIntensity: AppGlassIntensity = .airy,
+        customBackdropPath: String? = nil,
+        animateBackdrop: Bool = true
     ) {
         self.projects = projects
         self.distributionProfiles = distributionProfiles
@@ -71,6 +85,11 @@ nonisolated private struct PersistedState: Codable, Sendable {
         self.emailConfigs = emailConfigs
         self.buildHistory = buildHistory
         self.themeMode = themeMode
+        self.accentPalette = accentPalette
+        self.backdropStyle = backdropStyle
+        self.glassIntensity = glassIntensity
+        self.customBackdropPath = customBackdropPath
+        self.animateBackdrop = animateBackdrop
     }
 
     init(from decoder: Decoder) throws {
@@ -81,6 +100,11 @@ nonisolated private struct PersistedState: Codable, Sendable {
         emailConfigs = try c.decodeIfPresent([EmailNotificationConfig].self, forKey: .emailConfigs) ?? []
         buildHistory = try c.decodeIfPresent([BuildRecord].self, forKey: .buildHistory) ?? []
         themeMode = try c.decodeIfPresent(AppThemeMode.self, forKey: .themeMode) ?? .system
+        accentPalette = try c.decodeIfPresent(AppAccentPalette.self, forKey: .accentPalette) ?? .oceanBlue
+        backdropStyle = try c.decodeIfPresent(AppBackdropStyle.self, forKey: .backdropStyle) ?? .auroraGlass
+        glassIntensity = try c.decodeIfPresent(AppGlassIntensity.self, forKey: .glassIntensity) ?? .airy
+        customBackdropPath = try c.decodeIfPresent(String.self, forKey: .customBackdropPath)
+        animateBackdrop = try c.decodeIfPresent(Bool.self, forKey: .animateBackdrop) ?? true
     }
 }
 
@@ -131,6 +155,45 @@ final class AppStore {
         }
     }
 
+    var accentPalette: AppAccentPalette = .oceanBlue {
+        didSet {
+            persist()
+        }
+    }
+
+    var backdropStyle: AppBackdropStyle = .auroraGlass {
+        didSet {
+            persist()
+        }
+    }
+
+    var glassIntensity: AppGlassIntensity = .airy {
+        didSet {
+            persist()
+        }
+    }
+
+    var customBackdropPath: String? = nil {
+        didSet {
+            persist()
+        }
+    }
+
+    var animateBackdrop: Bool = true {
+        didSet {
+            persist()
+        }
+    }
+
+    // v1.0.6: 多任务批量打包队列 + 签名与证书资产管家
+    var buildQueue: [BuildQueueItem] = []
+    var activeQueueItemID: UUID? = nil
+    var showBuildQueueSheet: Bool = false
+
+    var localSigningIdentities: [SigningIdentityInfo] = []
+    var localProvisioningProfiles: [ProvisioningProfileInfo] = []
+    var isLoadingSigningAssets: Bool = false
+
     // 实时任务状态
     var scanningProjectIDs: Set<UUID> = []
     var repairingProjectIDs: Set<UUID> = []
@@ -138,7 +201,9 @@ final class AppStore {
     var toolchainInfo = ToolchainEnvironmentInfo()
     var isRefreshingToolchain = false
 
-    // 构建进度与日志状态
+    // 构建进度与日志状态（日志独立托管在 BuildLogStore，80ms 合帧且隔离 SwiftUI 视图重绘）
+    let logStore = BuildLogStore()
+    let fileAvailability = FileAvailabilityCache()
     var activeBuildProjectID: UUID?
     var lastBuildProjectID: UUID?
     var currentBuildStage: BuildStage = .prepare
@@ -146,9 +211,43 @@ final class AppStore {
     var buildProgress: Double = 0
     var buildStartedAt: Date?
     var buildStatus: BuildStatus = .idle
-    var liveLogs: [BuildLogLine] = []
+    var liveLogs: [BuildLogLine] {
+        get { logStore.lines }
+        set { logStore.replaceAll(newValue) }
+    }
     var latestBuildError: String?
     var latestBuildRecord: BuildRecord?
+
+    // 记忆化缓存：避免 SidebarView / ProjectOverviewView / BuildWorkbenchView 在 body 渲染期重复执行就绪度与打包能力推导
+    @ObservationIgnored private var packagingAvailCache: [UUID: (key: PackagingEvalCacheKey, value: [PackagingTypeAvailability])] = [:]
+    @ObservationIgnored private var readinessCache: [UUID: (key: ReadinessEvalCacheKey, value: BuildReadinessReport)] = [:]
+
+    private struct PackagingEvalCacheKey: Equatable {
+        let scanDate: Date
+        let bundleID: String
+        let signingMode: SigningMode
+        let manualIdentity: String
+        let manualProfileUUID: String
+        let profileCount: Int
+        let identityCount: Int
+        let teamCount: Int
+    }
+
+    private struct ReadinessEvalCacheKey: Equatable {
+        let scanDate: Date
+        let bundleID: String
+        let packagingType: PackagingType
+        let signingMode: SigningMode
+        let manualIdentity: String
+        let manualProfileUUID: String
+        let extensionProfiles: [String: String]
+        let hasXcodebuild: Bool
+        let hasAltool: Bool
+        let activeDistID: UUID?
+        let activeDistName: String
+        let activeDistPlatform: DistributionPlatform?
+        let inMemoryOnly: Bool
+    }
     var changelogDraft: String = "" {
         didSet {
             if !isSwitchingProjectDraft, let pid = selectedProjectID {
@@ -225,6 +324,7 @@ final class AppStore {
 
                 Task {
                     await refreshToolchain()
+                    await refreshSigningAssets()
                     await checkForUpdates(userInitiated: false)
                 }
             }
@@ -516,7 +616,7 @@ final class AppStore {
         return buildHistory.filter { $0.projectID == id }
     }
 
-    /// 动态评估指定工程在当前签名模式下 4 种打包类型各自是否可执行
+    /// 动态评估指定工程在当前签名模式下 4 种打包类型各自是否可执行（带指纹记忆化缓存）
     func packagingAvailabilities(for project: IOSProjectRecord) -> [PackagingTypeAvailability] {
         guard let scan = project.lastScan else {
             return PackagingType.allCases.map {
@@ -531,12 +631,27 @@ final class AppStore {
                 )
             }
         }
-        return ProjectScanner.evaluatePackagingTypes(
+        let key = PackagingEvalCacheKey(
+            scanDate: scan.scannedAt,
+            bundleID: scan.bundleIdentifier,
+            signingMode: project.signingMode,
+            manualIdentity: project.manualSigningIdentityName,
+            manualProfileUUID: project.manualProfileUUID,
+            profileCount: scan.allLocalProfiles.count,
+            identityCount: scan.signingIdentities.count,
+            teamCount: scan.xcodeDeveloperTeams.count
+        )
+        if let cached = packagingAvailCache[project.id], cached.key == key {
+            return cached.value
+        }
+        let evaluated = ProjectScanner.evaluatePackagingTypes(
             scan: scan,
             signingMode: project.signingMode,
             manualIdentity: project.manualSigningIdentityName,
             manualProfileUUID: project.manualProfileUUID
         )
+        packagingAvailCache[project.id] = (key, evaluated)
+        return evaluated
     }
 
     /// 是否已配置并启用至少一个云端分发平台（群机器人推送依赖分发平台生成 iOS 在线安装链接）
@@ -674,7 +789,7 @@ final class AppStore {
         }
     }
 
-    /// 动态计算指定工程在当前签名模式与当前所选打包类型下的实时就绪度
+    /// 动态计算指定工程在当前签名模式与当前所选打包类型下的实时就绪度（带指纹记忆化缓存）
     func readinessReport(for project: IOSProjectRecord) -> BuildReadinessReport {
         guard let scan = project.lastScan else {
             return BuildReadinessReport(
@@ -690,6 +805,27 @@ final class AppStore {
                 ]
             )
         }
+        let activeDist = effectiveSelectedDistribution(for: project)
+        let effectiveHasXcode = toolchainInfo.hasXcodebuild || scan.readinessReport.items.first(where: { $0.id == "xcode" })?.severity == .passed
+        let key = ReadinessEvalCacheKey(
+            scanDate: scan.scannedAt,
+            bundleID: scan.bundleIdentifier,
+            packagingType: project.selectedPackagingType,
+            signingMode: project.signingMode,
+            manualIdentity: project.manualSigningIdentityName,
+            manualProfileUUID: project.manualProfileUUID,
+            extensionProfiles: project.extensionManualProfileUUIDs,
+            hasXcodebuild: effectiveHasXcode,
+            hasAltool: toolchainInfo.hasAltool,
+            activeDistID: activeDist?.id,
+            activeDistName: activeDist?.name ?? "",
+            activeDistPlatform: activeDist?.platform,
+            inMemoryOnly: inMemoryOnly
+        )
+        if let cached = readinessCache[project.id], cached.key == key {
+            return cached.value
+        }
+
         var report = ProjectScanner.evaluateReadiness(
             scan: scan,
             packagingType: project.selectedPackagingType,
@@ -697,10 +833,10 @@ final class AppStore {
             manualIdentity: project.manualSigningIdentityName,
             manualProfileUUID: project.manualProfileUUID,
             extensionManualProfileUUIDs: project.extensionManualProfileUUIDs,
-            hasXcodebuild: toolchainInfo.hasXcodebuild || scan.readinessReport.items.first(where: { $0.id == "xcode" })?.severity == .passed
+            hasXcodebuild: effectiveHasXcode
         )
         // 若勾选了 TestFlight 云端上传，提前校验本机 altool 是否就绪（避免编译 5 分钟后上传阶段报错）
-        if let activeDist = effectiveSelectedDistribution(for: project),
+        if let activeDist,
            activeDist.platform == .testFlight,
            !toolchainInfo.hasAltool,
            !inMemoryOnly {
@@ -713,6 +849,7 @@ final class AppStore {
             ))
             report.status = .blocked
         }
+        readinessCache[project.id] = (key, report)
         return report
     }
 
@@ -771,6 +908,9 @@ final class AppStore {
             return
         }
         projects.removeAll { $0.id == id }
+        buildQueue.removeAll { $0.projectID == id && $0.status == .queued }
+        packagingAvailCache.removeValue(forKey: id)
+        readinessCache.removeValue(forKey: id)
         backStack.removeAll { $0.projectID == id }
         forwardStack.removeAll { $0.projectID == id }
         if selectedProjectID == id {
@@ -1150,6 +1290,13 @@ final class AppStore {
         ipaDiffReport = nil
     }
 
+    func clearIPAInspection() {
+        ipaInspection = nil
+        ipaDiffReport = nil
+        ipaInspectionError = nil
+        showToast("已清空当前 IPA 体检结果")
+    }
+
     // MARK: - Quick Fix & Provisioning Profile Import
 
     func performQuickAction(_ action: ReadinessQuickAction, for projectID: UUID) {
@@ -1203,6 +1350,7 @@ final class AppStore {
                         }
                     }
                     await rescanProject(id: projectID)
+                    await refreshSigningAssets()
                     showToast("已导入描述文件「\(profile.name)」(\(profile.profileType.rawValue))")
                 } else {
                     showToast("无法解析所选描述文件，请确认是有效的 .mobileprovision 文件", isError: true)
@@ -1513,10 +1661,11 @@ final class AppStore {
         buildProgress = 0.03
         buildStartedAt = Date()
         buildStatus = .running
-        liveLogs = []
+        logStore.clear()
         latestBuildError = nil
         latestBuildRecord = nil
 
+        let targetLogStore = logStore
         let callbacks = BuildEngineCallbacks(
             onStageChange: { [weak self] stage, subtitle in
                 let weakStore = self
@@ -1531,15 +1680,8 @@ final class AppStore {
                     weakStore?.buildProgress = max(weakStore?.buildProgress ?? 0, min(1.0, progress))
                 }
             },
-            onLog: { [weak self] level, text in
-                let weakStore = self
-                Task { @MainActor in
-                    guard let store = weakStore else { return }
-                    store.liveLogs.append(BuildLogLine(level: level, text: text))
-                    if store.liveLogs.count > 4000 {
-                        store.liveLogs.removeFirst(500)
-                    }
-                }
+            onLog: { level, text in
+                targetLogStore.enqueueFromBackground(level: level, text: text)
             }
         )
 
@@ -1549,12 +1691,19 @@ final class AppStore {
                 cancellationBox: cancelBox,
                 callbacks: callbacks
             )
+            self.logStore.flushBufferedLines()
             self.activeCancellationBox = nil
             self.activeBuildProjectID = nil
             self.buildStatus = record.status
             self.latestBuildError = record.errorSummary
             self.latestBuildRecord = record
             self.buildProgress = record.status == .succeeded ? 1.0 : self.buildProgress
+            if let ipa = record.ipaPath {
+                self.fileAvailability.setKnown(record.status == .succeeded, forPath: ipa)
+            }
+            if let dsym = record.dsymZipPath {
+                self.fileAvailability.setKnown(record.status == .succeeded, forPath: dsym)
+            }
             self.buildHistory.insert(record, at: 0)
             if self.buildHistory.count > 100 {
                 self.buildHistory = Array(self.buildHistory.prefix(100))
@@ -1588,7 +1737,293 @@ final class AppStore {
             default:
                 break
             }
+
+            // 若本次任务来自批量打包队列，同步回写状态并在非手动中止时自动流转下一项
+            self.finishActiveQueueItemIfNeeded(finalStatus: record.status, errorNote: record.errorSummary)
         }
+    }
+
+    // MARK: - v1.0.6 多任务批量打包队列
+
+    var pendingQueueCount: Int {
+        buildQueue.filter { $0.status == .queued }.count
+    }
+
+    @discardableResult
+    func enqueueBuild(
+        projectID: UUID,
+        packagingType: PackagingType? = nil,
+        scheme: String? = nil,
+        configuration: String? = nil,
+        presetID: UUID? = nil,
+        presetName: String? = nil,
+        autoStart: Bool = true
+    ) -> BuildQueueItem? {
+        guard let proj = projects.first(where: { $0.id == projectID }) else { return nil }
+        guard let scan = proj.lastScan else {
+            showToast("「\(proj.displayTitle)」尚未完成工程扫描，暂无法加入队列", isError: true)
+            return nil
+        }
+
+        let targetType = packagingType ?? proj.selectedPackagingType
+        let availabilities = packagingAvailabilities(for: proj)
+        if let avail = availabilities.first(where: { $0.type == targetType }), !avail.canPackage {
+            showToast("无法加入队列：\(avail.blockingReason ?? "\(targetType.title) 当前不可打包")", isError: true)
+            return nil
+        }
+
+        let targetScheme = (scheme?.isEmpty == false ? scheme : nil)
+            ?? (proj.selectedScheme.isEmpty ? scan.primarySchemes.first ?? scan.allSchemes.first ?? "" : proj.selectedScheme)
+        let targetConfig = (configuration?.isEmpty == false ? configuration : nil)
+            ?? (proj.selectedConfiguration.isEmpty ? (targetType == .development ? "Debug" : "Release") : proj.selectedConfiguration)
+
+        let item = BuildQueueItem(
+            projectID: proj.id,
+            projectName: proj.displayTitle,
+            packagingType: targetType,
+            scheme: targetScheme,
+            configuration: targetConfig,
+            presetID: presetID,
+            presetName: presetName,
+            status: .queued
+        )
+        buildQueue.append(item)
+
+        if autoStart && !isBuilding {
+            dequeueAndStartNextBuildIfNeeded()
+        } else {
+            showToast("已加入打包队列：\(item.projectName) · \(item.packagingType.shortTitle)（待执行 \(pendingQueueCount) 项）")
+        }
+        return item
+    }
+
+    @discardableResult
+    func enqueuePreset(_ preset: BuildPreset, for projectID: UUID, autoStart: Bool = true) -> BuildQueueItem? {
+        enqueueBuild(
+            projectID: projectID,
+            packagingType: preset.packagingType,
+            scheme: preset.scheme,
+            configuration: preset.configuration,
+            presetID: preset.id,
+            presetName: preset.name,
+            autoStart: autoStart
+        )
+    }
+
+    func removeQueueItem(id: UUID) {
+        guard let idx = buildQueue.firstIndex(where: { $0.id == id }) else { return }
+        guard buildQueue[idx].status != .running else {
+            showToast("正在执行中的任务请点击「中止」停止", isError: true)
+            return
+        }
+        buildQueue.remove(at: idx)
+    }
+
+    func clearPendingQueue() {
+        buildQueue.removeAll { $0.status == .queued }
+        showToast("已清空排队中的待构建任务")
+    }
+
+    func clearCompletedQueueItems() {
+        buildQueue.removeAll { $0.status == .succeeded || $0.status == .failed || $0.status == .cancelled }
+    }
+
+    func dequeueAndStartNextBuildIfNeeded() {
+        guard !isBuilding else { return }
+        guard let idx = buildQueue.firstIndex(where: { $0.status == .queued }) else { return }
+        let nextItem = buildQueue[idx]
+
+        guard projects.contains(where: { $0.id == nextItem.projectID }) else {
+            buildQueue[idx].status = .failed
+            buildQueue[idx].note = "工程已被移除"
+            dequeueAndStartNextBuildIfNeeded()
+            return
+        }
+
+        // 将队列项的打包类型、Scheme、Configuration（若来自快捷方案则同步还原其签名/分发渠道/群机器人/邮箱）应用到工程后再启动构建
+        updateProject(nextItem.projectID) { proj in
+            if let pid = nextItem.presetID, let preset = proj.presets.first(where: { $0.id == pid }) {
+                proj.selectedPackagingType = preset.packagingType
+                if !preset.scheme.isEmpty { proj.selectedScheme = preset.scheme }
+                if !preset.configuration.isEmpty { proj.selectedConfiguration = preset.configuration }
+                proj.signingMode = preset.signingMode
+                proj.fastPackForDev = preset.fastPackForDev
+                proj.cleanBeforeBuild = preset.cleanBeforeBuild
+                proj.autoIncrementBuild = preset.autoIncrementBuild
+                proj.namingRule = preset.namingRule
+                proj.selectedDistributionID = preset.selectedDistributionID
+                proj.selectedBotIDs = preset.selectedBotIDs.filter { bid in
+                    botConfigs.contains(where: { $0.id == bid })
+                }
+                proj.selectedEmailIDs = preset.selectedEmailIDs.filter { eid in
+                    emailConfigs.contains(where: { $0.id == eid })
+                }
+            } else {
+                proj.selectedPackagingType = nextItem.packagingType
+                if !nextItem.scheme.isEmpty { proj.selectedScheme = nextItem.scheme }
+                if !nextItem.configuration.isEmpty { proj.selectedConfiguration = nextItem.configuration }
+            }
+            if proj.signingMode == .manual {
+                autoMatchManualSigning(for: &proj)
+            }
+            sanitizeDistributionSelection(for: &proj)
+        }
+
+        buildQueue[idx].status = .running
+        activeQueueItemID = nextItem.id
+        startBuild(for: nextItem.projectID)
+        // 若 startBuild 因就绪度门禁未能进入 running，及时标记失败并继续下一项
+        if !isBuilding {
+            if let freshIdx = buildQueue.firstIndex(where: { $0.id == nextItem.id }) {
+                buildQueue[freshIdx].status = .failed
+                buildQueue[freshIdx].note = "未通过打包前就绪度检查"
+            }
+            activeQueueItemID = nil
+            dequeueAndStartNextBuildIfNeeded()
+        }
+    }
+
+    private func finishActiveQueueItemIfNeeded(finalStatus: BuildStatus, errorNote: String?) {
+        if let activeQID = activeQueueItemID,
+           let idx = buildQueue.firstIndex(where: { $0.id == activeQID }) {
+            switch finalStatus {
+            case .succeeded:
+                buildQueue[idx].status = .succeeded
+            case .cancelled:
+                buildQueue[idx].status = .cancelled
+                buildQueue[idx].note = "用户中止"
+            default:
+                buildQueue[idx].status = .failed
+                buildQueue[idx].note = errorNote ?? "构建失败"
+            }
+        }
+        activeQueueItemID = nil
+
+        // 用户主动中止当前构建时不自动续跑，保留队列供用户决定继续或清空
+        if finalStatus != .cancelled && pendingQueueCount > 0 {
+            dequeueAndStartNextBuildIfNeeded()
+        }
+    }
+
+    // MARK: - v1.0.6 签名与描述文件资产管家
+
+    var expiredProvisioningProfiles: [ProvisioningProfileInfo] {
+        localProvisioningProfiles.filter(\.isExpired)
+    }
+
+    var expiringSoonProvisioningProfiles: [ProvisioningProfileInfo] {
+        localProvisioningProfiles.filter { profile in
+            guard !profile.isExpired, let days = profile.daysUntilExpiration else { return false }
+            return days <= 14
+        }
+    }
+
+    func refreshSigningAssets() async {
+        guard !isLoadingSigningAssets else { return }
+        isLoadingSigningAssets = true
+        defer { isLoadingSigningAssets = false }
+
+        async let identities = ProjectScanner.loadSigningIdentities()
+        async let profiles = ProjectScanner.loadAllProvisioningProfiles()
+        let (loadedIDs, loadedProfiles) = await (identities, profiles)
+        self.localSigningIdentities = loadedIDs
+        self.localProvisioningProfiles = loadedProfiles
+        self.toolchainInfo.signingIdentityCount = loadedIDs.count
+        self.toolchainInfo.provisioningProfileCount = loadedProfiles.count
+    }
+
+    func importGlobalProvisioningProfile() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要导入本机 Xcode 的 .mobileprovision 描述文件"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.item]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            if let imported = await ProjectScanner.importProvisioningProfile(from: url.path) {
+                await refreshSigningAssets()
+                syncLocalProfilesToProjects()
+                showToast("已导入描述文件「\(imported.name)」(\(imported.profileType.rawValue))")
+            } else {
+                showToast("无法解析所选 .mobileprovision 文件，请确认格式有效", isError: true)
+            }
+        }
+    }
+
+    @discardableResult
+    func deleteProvisioningProfile(uuid: String) -> Bool {
+        guard let profile = localProvisioningProfiles.first(where: { $0.uuid == uuid }) else { return false }
+        let fm = FileManager.default
+        if !profile.filePath.isEmpty && fm.fileExists(atPath: profile.filePath) {
+            do {
+                try fm.removeItem(atPath: profile.filePath)
+            } catch {
+                showToast("移除描述文件失败：\(error.localizedDescription)", isError: true)
+                return false
+            }
+        }
+        localProvisioningProfiles.removeAll { $0.uuid == uuid }
+        toolchainInfo.provisioningProfileCount = localProvisioningProfiles.count
+        syncLocalProfilesToProjects(removedUUIDs: [uuid])
+        showToast("已移除描述文件「\(profile.name)」")
+        return true
+    }
+
+    @discardableResult
+    func cleanupExpiredProvisioningProfiles() -> Int {
+        let expired = expiredProvisioningProfiles
+        guard !expired.isEmpty else {
+            showToast("本机暂无已过期的描述文件")
+            return 0
+        }
+        let fm = FileManager.default
+        var removedCount = 0
+        var removedUUIDs: Set<String> = []
+        for profile in expired {
+            if !profile.filePath.isEmpty && fm.fileExists(atPath: profile.filePath) {
+                if (try? fm.removeItem(atPath: profile.filePath)) != nil {
+                    removedCount += 1
+                    removedUUIDs.insert(profile.uuid)
+                }
+            } else {
+                removedCount += 1
+                removedUUIDs.insert(profile.uuid)
+            }
+        }
+        localProvisioningProfiles.removeAll { removedUUIDs.contains($0.uuid) }
+        toolchainInfo.provisioningProfileCount = localProvisioningProfiles.count
+        syncLocalProfilesToProjects(removedUUIDs: removedUUIDs)
+        showToast("已一键清理 \(removedCount) 个已过期的描述文件")
+        return removedCount
+    }
+
+    /// 跨页面实时同步本地描述文件变动到所有已扫描工程，杜绝在资产管家删/导入描述文件后概览与打包页残留陈旧数据
+    private func syncLocalProfilesToProjects(removedUUIDs: Set<String> = []) {
+        let latestProfiles = localProvisioningProfiles
+        for idx in projects.indices {
+            guard var scan = projects[idx].lastScan else { continue }
+            if !removedUUIDs.isEmpty {
+                scan.allLocalProfiles.removeAll { removedUUIDs.contains($0.uuid) }
+                scan.matchedProfiles.removeAll { removedUUIDs.contains($0.uuid) }
+                if removedUUIDs.contains(projects[idx].manualProfileUUID) {
+                    projects[idx].manualProfileUUID = ""
+                }
+                projects[idx].extensionManualProfileUUIDs = projects[idx].extensionManualProfileUUIDs.filter { !removedUUIDs.contains($0.value) }
+            }
+            if !latestProfiles.isEmpty {
+                scan.allLocalProfiles = latestProfiles
+                scan.matchedProfiles = latestProfiles.filter {
+                    !scan.bundleIdentifier.isEmpty && $0.matches(bundleIdentifier: scan.bundleIdentifier)
+                }
+            }
+            projects[idx].lastScan = scan
+            if projects[idx].signingMode == .manual {
+                autoMatchManualSigning(for: &projects[idx])
+            }
+        }
+        packagingAvailCache.removeAll()
+        readinessCache.removeAll()
+        persist()
     }
 
     func cancelActiveBuild() {
@@ -1741,6 +2176,19 @@ final class AppStore {
         toolchainInfo.managedVaultSizeBytes = ProjectScanner.computeDirectorySize(atPath: vaultPath)
     }
 
+    /// 后台批量预热构建历史与最近产物的磁盘存在性状态（避免 SwiftUI 列表渲染期同步调用 FileManager.fileExists）
+    func refreshHistoryFileAvailability() {
+        var paths: [String] = []
+        paths.reserveCapacity(buildHistory.count * 2 + 2)
+        for rec in buildHistory {
+            if let ipa = rec.ipaPath { paths.append(ipa) }
+            if let dsym = rec.dsymZipPath { paths.append(dsym) }
+        }
+        if let ipa = latestBuildRecord?.ipaPath { paths.append(ipa) }
+        if let dsym = latestBuildRecord?.dsymZipPath { paths.append(dsym) }
+        fileAvailability.prime(paths: paths)
+    }
+
     @discardableResult
     private func removeHistoryRecords(_ targets: [BuildRecord], deleteFiles: Bool) -> (removedCount: Int, freedBytes: Int64) {
         let removeIDs = Set(targets.map(\.id))
@@ -1757,6 +2205,8 @@ final class AppStore {
                 if let dsym = rec.dsymZipPath, fm.fileExists(atPath: dsym) {
                     try? fm.removeItem(atPath: dsym)
                 }
+                fileAvailability.setKnown(false, forPath: rec.ipaPath)
+                fileAvailability.setKnown(false, forPath: rec.dsymZipPath)
             }
         }
 
@@ -2244,6 +2694,120 @@ final class AppStore {
         toolchainInfo = await ProjectScanner.inspectToolchainEnvironment()
     }
 
+    // MARK: - 自定义窗口背景图管理（安全拷贝至软件专属目录，防止原图被删失效）
+
+    func presentChooseCustomBackdropPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "选择自定义窗口背景图片"
+        panel.prompt = "设为背景"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.image]
+
+        if let window = NSApp?.mainWindow ?? NSApp?.keyWindow, window.attachedSheet == nil {
+            panel.beginSheetModal(for: window) { [weak self] response in
+                guard response == .OK, let url = panel.url else { return }
+                Task { @MainActor [weak self] in
+                    _ = self?.setCustomBackdrop(from: url.path)
+                }
+            }
+        } else {
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            _ = setCustomBackdrop(from: url.path)
+        }
+    }
+
+    @discardableResult
+    func setCustomBackdrop(from sourcePath: String) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sourcePath),
+              NSImage(contentsOfFile: sourcePath) != nil else {
+            showToast("所选文件不是有效的图片格式，请重新选择 PNG / JPG / HEIC 图片", isError: true)
+            return false
+        }
+
+        if inMemoryOnly {
+            customBackdropPath = sourcePath
+            backdropStyle = .customImage
+            showToast("已应用自定义窗口背景图")
+            return true
+        }
+
+        let dir = storageURL.deletingLastPathComponent()
+        let ext = URL(fileURLWithPath: sourcePath).pathExtension.lowercased()
+        let safeExt = ext.isEmpty ? "png" : ext
+        let destURL = dir.appendingPathComponent("custom_backdrop_\(UUID().uuidString.prefix(8)).\(safeExt)")
+
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try fm.copyItem(at: URL(fileURLWithPath: sourcePath), to: destURL)
+            // 清理旧的自定义壁纸文件并刷新内存缓存
+            if let old = customBackdropPath, old != destURL.path {
+                MediaCacheService.shared.invalidateCustomBackdrop(atPath: old)
+                if old.hasPrefix(dir.path) {
+                    try? fm.removeItem(atPath: old)
+                }
+            }
+            customBackdropPath = destURL.path
+            backdropStyle = .customImage
+            showToast("已更换自定义窗口背景图")
+            return true
+        } catch {
+            showToast("保存自定义背景图失败：\(error.localizedDescription)", isError: true)
+            return false
+        }
+    }
+
+    /// 是否处于非默认外观状态（供「恢复默认」按钮准确判定可用性）
+    var hasCustomAppearanceSettings: Bool {
+        themeMode != .system
+            || accentPalette != .oceanBlue
+            || backdropStyle != .auroraGlass
+            || customBackdropPath != nil
+            || !animateBackdrop
+    }
+
+    /// 一键恢复全部外观为默认配置（跟随系统 + 深海蓝 + 极光流云 + 通透毛玻璃 + 开启动态流光 + 清理自定义图片），
+    /// 原子更新且单次持久化，彻底解决多次点击无效或只重置部分字段的缺陷。
+    func resetAppearanceToDefault() {
+        let dir = storageURL.deletingLastPathComponent()
+        if let old = customBackdropPath {
+            MediaCacheService.shared.invalidateCustomBackdrop(atPath: old)
+            if !inMemoryOnly && old.hasPrefix(dir.path) {
+                try? FileManager.default.removeItem(atPath: old)
+            }
+        }
+        isLoadingPersistedState = true
+        customBackdropPath = nil
+        themeMode = .system
+        accentPalette = .oceanBlue
+        backdropStyle = .auroraGlass
+        glassIntensity = .airy
+        animateBackdrop = true
+        isLoadingPersistedState = false
+
+        themeMode.applyToApplication()
+        persist()
+        showToast("已恢复默认外观（跟随系统 · 深海蓝 · 极光流云）")
+    }
+
+    func clearCustomBackdrop() {
+        let dir = storageURL.deletingLastPathComponent()
+        if let old = customBackdropPath {
+            MediaCacheService.shared.invalidateCustomBackdrop(atPath: old)
+            if !inMemoryOnly && old.hasPrefix(dir.path) {
+                try? FileManager.default.removeItem(atPath: old)
+            }
+        }
+        isLoadingPersistedState = true
+        customBackdropPath = nil
+        backdropStyle = .auroraGlass
+        isLoadingPersistedState = false
+        persist()
+        showToast("已恢复默认「极光流云」背景")
+    }
+
     // MARK: - Persistence (本地 AES-256-GCM 独立加密保险箱 + 无损平滑迁移)
 
     private func loadPersistedState() {
@@ -2256,6 +2820,7 @@ final class AppStore {
         }
         self.projects = state.projects
         self.buildHistory = state.buildHistory
+        refreshHistoryFileAvailability()
 
         let needsMigration = !isCustomStorageDirectory && KeychainService.needsLegacyKeychainHydration(
             distributions: state.distributionProfiles,
@@ -2284,6 +2849,18 @@ final class AppStore {
         }
         // 放在最后赋值且受 isLoadingPersistedState 保护，杜绝 didSet 触发 persist() 反向清空磁盘配置与密钥库
         self.themeMode = state.themeMode
+        self.accentPalette = state.accentPalette
+        self.glassIntensity = state.glassIntensity
+        self.customBackdropPath = state.customBackdropPath
+        self.animateBackdrop = state.animateBackdrop
+        // 若此前选了自定义壁纸但文件已丢失，自动安全回退为默认「极光流云」门面背景
+        if state.backdropStyle == .customImage,
+           let path = state.customBackdropPath,
+           !FileManager.default.fileExists(atPath: path) {
+            self.backdropStyle = .auroraGlass
+        } else {
+            self.backdropStyle = state.backdropStyle
+        }
     }
 
     func persist() {
@@ -2310,7 +2887,12 @@ final class AppStore {
             botConfigs: savedToVault ? cleanBots : botConfigs,
             emailConfigs: savedToVault ? cleanEmails : emailConfigs,
             buildHistory: buildHistory,
-            themeMode: themeMode
+            themeMode: themeMode,
+            accentPalette: accentPalette,
+            backdropStyle: backdropStyle,
+            glassIntensity: glassIntensity,
+            customBackdropPath: customBackdropPath,
+            animateBackdrop: animateBackdrop
         )
         if let data = try? JSONEncoder().encode(state) {
             try? data.write(to: storageURL, options: .atomic)

@@ -32,7 +32,11 @@ struct UpdateAvailableSheet: View {
             }
             .frame(maxHeight: 260)
             .padding(12)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: AppStroke.hairline)
+            )
 
             HStack {
                 Button("查看 GitHub Release") {

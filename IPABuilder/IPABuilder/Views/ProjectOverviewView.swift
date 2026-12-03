@@ -4,6 +4,7 @@ import AppKit
 struct ProjectOverviewView: View {
     @Bindable var store: AppStore
     let project: IOSProjectRecord
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var showVersionEditor = false
     @State private var editVersion = ""
@@ -146,7 +147,7 @@ struct ProjectOverviewView: View {
                         store.navigate(to: .build)
                     } label: {
                         Label("前往打包", systemImage: "shippingbox.fill")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(AppFont.ui(13.5, weight: .semibold))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
                     }
@@ -253,7 +254,7 @@ struct ProjectOverviewView: View {
             VStack(alignment: .leading, spacing: 13) {
                 SectionHeaderRow(
                     title: "打包就绪度与签名状态",
-                    subtitle: "动态体检依赖与签名环境，点击描述文件查看详情",
+                    subtitle: "依赖与签名环境体检，点击描述文件可查看详情",
                     icon: "checkmark.seal.fill"
                 ) {
                     StatusPill(text: project.signingMode.shortTitle, tint: .accentColor)
@@ -290,7 +291,20 @@ struct ProjectOverviewView: View {
                             }
                         }
                         .padding(10)
-                        .background(colorForSeverity(item.severity).opacity(item.severity == .passed ? 0.045 : 0.085), in: RoundedRectangle(cornerRadius: 9))
+                        .background {
+                            ZStack {
+                                if colorScheme == .light {
+                                    RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                        .fill(Color.white.opacity(0.56))
+                                }
+                                RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                    .fill(colorForSeverity(item.severity).opacity(item.severity == .passed ? (colorScheme == .light ? 0.075 : 0.045) : (colorScheme == .light ? 0.11 : 0.085)))
+                            }
+                        }
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                                .strokeBorder(colorForSeverity(item.severity).opacity(item.severity == .passed ? (colorScheme == .light ? 0.22 : 0.12) : (colorScheme == .light ? 0.28 : 0.22)), lineWidth: AppStroke.hairline)
+                        )
                     }
                 }
 
@@ -309,7 +323,11 @@ struct ProjectOverviewView: View {
                         Spacer()
                     }
                     .padding(10)
-                    .background((team.isPaidDeveloperAccount ? Color.green : Color.orange).opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+                    .background((team.isPaidDeveloperAccount ? Color.green : Color.orange).opacity(0.08), in: RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                            .strokeBorder((team.isPaidDeveloperAccount ? Color.green : Color.orange).opacity(0.20), lineWidth: AppStroke.hairline)
+                    )
                 }
 
                 if !scan.developmentTeam.isEmpty || !scan.signingIdentities.isEmpty || !scan.matchedProfiles.isEmpty {
@@ -375,8 +393,14 @@ struct ProjectOverviewView: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 7)
-                                .hoverHighlight(cornerRadius: 8)
-                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                                .hoverHighlight(cornerRadius: AppRadius.input)
+                                .background(
+                                    ElevatedInnerWellBackground(cornerRadius: AppRadius.input)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                                        .strokeBorder(colorScheme == .light ? Color(red: 0.08, green: 0.15, blue: 0.30).opacity(0.11) : Color.primary.opacity(0.07), lineWidth: AppStroke.hairline)
+                                )
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -397,7 +421,7 @@ struct ProjectOverviewView: View {
             VStack(alignment: .leading, spacing: 13) {
                 SectionHeaderRow(
                     title: "工程结构与已集成生态",
-                    subtitle: "按工程实际扫描结果动态展示，无多余占位",
+                    subtitle: "Schemes、配置环境、依赖组件与扩展 Target",
                     icon: "square.stack.3d.up.fill"
                 )
 
@@ -570,7 +594,13 @@ struct ProjectOverviewView: View {
                                 }
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 6)
-                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
+                                .background(
+                                    ElevatedInnerWellBackground(cornerRadius: AppRadius.input)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                                        .strokeBorder(colorScheme == .light ? Color(red: 0.08, green: 0.15, blue: 0.30).opacity(0.11) : Color.primary.opacity(0.07), lineWidth: AppStroke.hairline)
+                                )
                             }
                         }
                     }
@@ -839,11 +869,11 @@ struct ProjectOverviewView: View {
                                     store.showToast("已复制 Commit Hash：\(commit.hash)")
                                 } label: {
                                     Text(commit.hash)
-                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                        .font(AppFont.code(11.8, weight: .semibold))
                                         .foregroundStyle(Color.accentColor)
                                         .padding(.horizontal, 7)
                                         .padding(.vertical, 3)
-                                        .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 6))
+                                        .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: AppRadius.badge, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
                                 .help("点击复制提交哈希")

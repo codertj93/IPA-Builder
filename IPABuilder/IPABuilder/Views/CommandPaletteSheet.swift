@@ -108,6 +108,15 @@ struct CommandPaletteSheet: View {
 
         // 4. 全局工具与外观
         list.append(PaletteCommand(
+            id: "act-build-queue",
+            title: "打开多任务批量打包队列",
+            subtitle: store.pendingQueueCount > 0 ? "当前有 \(store.pendingQueueCount) 项排队任务等待执行 (⇧⌘Q)" : "连续排队执行多个打包类型或工程 (⇧⌘Q)",
+            icon: "square.stack.3d.down.right",
+            tint: store.accentPalette.color,
+            keywords: "queue batch 队列 批量 排队",
+            action: { store.showBuildQueueSheet = true }
+        ))
+        list.append(PaletteCommand(
             id: "act-import-project",
             title: "导入新的 iOS 工程...",
             subtitle: "选择目录、.xcworkspace 或 .xcodeproj (⌘O)",
@@ -124,6 +133,15 @@ struct CommandPaletteSheet: View {
             tint: .orange,
             keywords: "ipa inspect 体检 解析",
             action: { store.presentOpenIPAPanel() }
+        ))
+        list.append(PaletteCommand(
+            id: "act-choose-backdrop",
+            title: "更换自定义窗口背景图...",
+            subtitle: "选择本地 PNG / JPG / HEIC 图片作为毛玻璃窗口底图",
+            icon: "photo.on.rectangle.angled",
+            tint: .purple,
+            keywords: "backdrop wallpaper background 壁纸 背景 毛玻璃 图片",
+            action: { store.presentChooseCustomBackdropPanel() }
         ))
         list.append(PaletteCommand(
             id: "act-check-update",
@@ -189,7 +207,7 @@ struct CommandPaletteSheet: View {
                     .foregroundStyle(.tertiary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: AppRadius.badge, style: .continuous))
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 13)
@@ -220,7 +238,7 @@ struct CommandPaletteSheet: View {
                                             .font(.system(size: 14, weight: .semibold))
                                             .foregroundStyle(cmd.tint)
                                             .frame(width: 26, height: 26)
-                                            .background(cmd.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                                            .background(cmd.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: AppRadius.badge, style: .continuous))
 
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(cmd.title)

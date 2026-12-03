@@ -172,6 +172,17 @@ struct DistributionAndBotsView: View {
                 syncDraftEmail()
             }
         }
+        .onChange(of: store.selectedTab) { oldTab, newTab in
+            if oldTab == .distribute && newTab != .distribute {
+                autoSavePendingDistributionIfValid(previousID: selectedDistributionID)
+                autoSavePendingBotIfValid(previousID: selectedBotID)
+                autoSavePendingEmailIfValid(previousID: selectedEmailID)
+            } else if newTab == .distribute {
+                syncDraftDistribution()
+                syncDraftBot()
+                syncDraftEmail()
+            }
+        }
         .onDisappear {
             autoSavePendingDistributionIfValid(previousID: selectedDistributionID)
             autoSavePendingBotIfValid(previousID: selectedBotID)
@@ -196,7 +207,7 @@ struct DistributionAndBotsView: View {
                 pendingDeleteDistribution = nil
             }
         } message: { target in
-            Text("删除后，已关联「\(target.name)」的工程将自动切回「仅本地导出」。")
+            Text("删除后，已关联「\(target.name)」的工程将自动切回「仅本地打包」。")
         }
         .confirmationDialog(
             "确认删除群机器人？",
@@ -349,10 +360,7 @@ struct DistributionAndBotsView: View {
                     List(selection: $selectedDistributionID) {
                         ForEach(store.distributionProfiles) { item in
                             HStack(spacing: 10) {
-                                Image(systemName: item.platform.iconName)
-                                    .font(.system(size: 15))
-                                    .foregroundStyle(Color.accentColor)
-                                    .frame(width: 24)
+                                DistributionPlatformBadge(platform: item.platform, size: 28)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.name)
                                         .font(AppFont.bodyMedium)
@@ -377,6 +385,7 @@ struct DistributionAndBotsView: View {
                         }
                     }
                     .listStyle(.inset)
+                    .scrollContentBackground(.hidden)
                 }
             }
             .frame(width: 256)
@@ -418,11 +427,17 @@ struct DistributionAndBotsView: View {
 
         return SurfaceCard(padding: 20) {
             VStack(alignment: .leading, spacing: 16) {
-                SectionHeaderRow(
-                    title: current.platform.title,
-                    subtitle: current.platform.description,
-                    icon: current.platform.iconName
-                ) {
+                HStack(alignment: .center, spacing: 12) {
+                    DistributionPlatformBadge(platform: current.platform, size: 36)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(current.platform.title)
+                            .font(AppFont.sectionTitle)
+                        Text(current.platform.description)
+                            .font(AppFont.captionRegular)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 8)
                     Toggle("启用", isOn: Binding(
                         get: { draftDistribution?.isEnabled ?? true },
                         set: { draftDistribution?.isEnabled = $0 }
@@ -701,10 +716,7 @@ struct DistributionAndBotsView: View {
                         List(selection: $selectedBotID) {
                             ForEach(store.botConfigs) { bot in
                                 HStack(spacing: 10) {
-                                    Image(systemName: bot.platform.iconName)
-                                        .font(.system(size: 15))
-                                        .foregroundStyle(.green)
-                                        .frame(width: 24)
+                                    BotPlatformBadge(platform: bot.platform, size: 28)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(bot.name)
                                             .font(AppFont.bodyMedium)
@@ -729,6 +741,7 @@ struct DistributionAndBotsView: View {
                             }
                         }
                         .listStyle(.inset)
+                    .scrollContentBackground(.hidden)
                     }
                 }
                 .frame(width: 256)
@@ -773,11 +786,17 @@ struct DistributionAndBotsView: View {
 
         return SurfaceCard(padding: 20) {
             VStack(alignment: .leading, spacing: 16) {
-                SectionHeaderRow(
-                    title: current.platform.title,
-                    subtitle: "上传至分发平台后，自动向群内推送带 iOS 在线安装链接的富文本卡片",
-                    icon: current.platform.iconName
-                ) {
+                HStack(alignment: .center, spacing: 12) {
+                    BotPlatformBadge(platform: current.platform, size: 36)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(current.platform.title)
+                            .font(AppFont.sectionTitle)
+                        Text("上传至分发平台后，自动向群内推送带 iOS 在线安装链接的富文本卡片")
+                            .font(AppFont.captionRegular)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 8)
                     HStack(spacing: 10) {
                         Toggle("启用", isOn: Binding(
                             get: { draftBot?.isEnabled ?? true },
@@ -870,7 +889,11 @@ struct DistributionAndBotsView: View {
                         .frame(minHeight: 120)
                         .padding(6)
                         .scrollContentBackground(.hidden)
-                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.09), lineWidth: AppStroke.hairline)
+                        )
 
                     Text("点击变量快速追加到正文模板：")
                         .font(AppFont.captionRegular)
@@ -884,7 +907,7 @@ struct DistributionAndBotsView: View {
                                 .font(AppFont.monoSmall)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3.5)
-                                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: AppRadius.badge, style: .continuous))
                                 .foregroundStyle(Color.accentColor)
                         }
                         .buttonStyle(.plain)
@@ -1013,10 +1036,7 @@ struct DistributionAndBotsView: View {
                         List(selection: $selectedEmailID) {
                             ForEach(store.emailConfigs) { item in
                                 HStack(spacing: 10) {
-                                    Image(systemName: "envelope.fill")
-                                        .font(.system(size: 14))
-                                        .foregroundStyle(.blue)
-                                        .frame(width: 24)
+                                    EmailProviderBadge(provider: item.provider, size: 28)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(item.name)
                                             .font(AppFont.bodyMedium)
@@ -1049,6 +1069,7 @@ struct DistributionAndBotsView: View {
                             }
                         }
                         .listStyle(.inset)
+                    .scrollContentBackground(.hidden)
                     }
                 }
                 .frame(width: 256)
@@ -1093,11 +1114,17 @@ struct DistributionAndBotsView: View {
 
         return SurfaceCard(padding: 20) {
             VStack(alignment: .leading, spacing: 16) {
-                SectionHeaderRow(
-                    title: current.name.isEmpty ? "邮件通知方案" : current.name,
-                    subtitle: "上传至云端分发平台后，自动发送含下载按钮与扫码二维码的 HTML 发版邮件",
-                    icon: "envelope.fill"
-                ) {
+                HStack(alignment: .center, spacing: 12) {
+                    EmailProviderBadge(provider: current.provider, size: 36)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(current.name.isEmpty ? "邮件通知方案" : current.name)
+                            .font(AppFont.sectionTitle)
+                        Text("上传至云端分发平台后，自动发送含下载按钮与扫码二维码的 HTML 发版邮件")
+                            .font(AppFont.captionRegular)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 8)
                     HStack(spacing: 8) {
                         Toggle("启用", isOn: Binding(
                             get: { draftEmail?.isEnabled ?? true },
@@ -1269,7 +1296,11 @@ struct DistributionAndBotsView: View {
                         .frame(minHeight: 110)
                         .padding(6)
                         .scrollContentBackground(.hidden)
-                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.09), lineWidth: AppStroke.hairline)
+                        )
 
                     Text("点击变量快速追加到正文模板：")
                         .font(AppFont.captionRegular)
@@ -1283,7 +1314,7 @@ struct DistributionAndBotsView: View {
                                 .font(AppFont.monoSmall)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3.5)
-                                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: AppRadius.badge, style: .continuous))
                                 .foregroundStyle(Color.accentColor)
                         }
                         .buttonStyle(.plain)

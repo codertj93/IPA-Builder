@@ -323,3 +323,37 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         distributionOutcomes.first(where: { $0.succeeded && ($0.downloadURL?.isEmpty == false) })?.downloadURL
     }
 }
+
+// MARK: - v1.0.6 多任务批量打包队列模型
+
+nonisolated enum BuildQueueItemStatus: String, Codable, Sendable, Hashable {
+    case queued
+    case running
+    case succeeded
+    case failed
+    case cancelled
+
+    var title: String {
+        switch self {
+        case .queued: return "排队中"
+        case .running: return "构建中"
+        case .succeeded: return "已完成"
+        case .failed: return "失败"
+        case .cancelled: return "已取消"
+        }
+    }
+}
+
+nonisolated struct BuildQueueItem: Identifiable, Sendable, Hashable {
+    var id: UUID = UUID()
+    var projectID: UUID
+    var projectName: String
+    var packagingType: PackagingType
+    var scheme: String
+    var configuration: String
+    var presetID: UUID? = nil
+    var presetName: String? = nil
+    var status: BuildQueueItemStatus = .queued
+    var enqueuedAt: Date = Date()
+    var note: String = ""
+}

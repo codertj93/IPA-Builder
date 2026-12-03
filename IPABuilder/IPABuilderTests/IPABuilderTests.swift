@@ -961,8 +961,66 @@ final class IPABuilderTests: XCTestCase {
             store.ipaDiffReport = IPAInspectorService.diff(baseline: base, current: curr)
         }
         if let rec = store.latestBuildRecord {
-            store.buildHistory = [rec]
+            var older1 = rec
+            older1.id = UUID()
+            older1.version = "2.3.8"
+            older1.buildNumber = "198"
+            older1.ipaSizeBytes = 34_200_000
+            older1.startedAt = rec.startedAt.addingTimeInterval(-7200)
+            older1.finishedAt = older1.startedAt.addingTimeInterval(68)
+            var older2 = rec
+            older2.id = UUID()
+            older2.version = "2.3.9"
+            older2.buildNumber = "200"
+            older2.ipaSizeBytes = 35_800_000
+            older2.startedAt = rec.startedAt.addingTimeInterval(-3600)
+            older2.finishedAt = older2.startedAt.addingTimeInterval(54)
+            store.buildHistory = [rec, older2, older1]
         }
+
+        // 注入签名资产样例用于测试证书与描述文件管家视图
+        store.localSigningIdentities = [
+            SigningIdentityInfo(sha1: "A1B2C3D4E5F600112233445566778899AABBCCDD", name: "Apple Development: OpenSource Dev (TEAM8899AA)"),
+            SigningIdentityInfo(sha1: "FF11223344556677889900AABBCCDDEEFF112233", name: "Apple Distribution: CloudNotes Inc. (TEAM8899AA)")
+        ]
+        store.localProvisioningProfiles = [
+            ProvisioningProfileInfo(
+                uuid: "11111111-2222-3333-4444-555555555555",
+                name: "CloudNotes AdHoc Profile",
+                teamID: "TEAM8899AA",
+                teamName: "CloudNotes Inc.",
+                appIDPattern: "TEAM8899AA.com.cloudnotes.ios",
+                creationDate: Date().addingTimeInterval(-86400 * 60),
+                expirationDate: Date().addingTimeInterval(86400 * 180),
+                profileType: .adHoc,
+                provisionedDeviceCount: 12,
+                filePath: ""
+            ),
+            ProvisioningProfileInfo(
+                uuid: "22222222-3333-4444-5555-666666666666",
+                name: "CloudNotes Dev Soon Expiring",
+                teamID: "TEAM8899AA",
+                teamName: "CloudNotes Inc.",
+                appIDPattern: "TEAM8899AA.com.cloudnotes.ios",
+                creationDate: Date().addingTimeInterval(-86400 * 355),
+                expirationDate: Date().addingTimeInterval(86400 * 7),
+                profileType: .development,
+                provisionedDeviceCount: 6,
+                filePath: ""
+            ),
+            ProvisioningProfileInfo(
+                uuid: "33333333-4444-5555-6666-777777777777",
+                name: "Legacy Expired Profile",
+                teamID: "TEAM8899AA",
+                teamName: "CloudNotes Inc.",
+                appIDPattern: "TEAM8899AA.com.cloudnotes.legacy",
+                creationDate: Date().addingTimeInterval(-86400 * 400),
+                expirationDate: Date().addingTimeInterval(-86400 * 15),
+                profileType: .adHoc,
+                provisionedDeviceCount: 4,
+                filePath: ""
+            )
+        ]
 
         if !store.projects.isEmpty {
             store.projects[0].lastScan?.extensionTargets = [
@@ -1009,14 +1067,49 @@ final class IPABuilderTests: XCTestCase {
 
         renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "overview_1060")
         store.selectedTab = .build
+        store.themeMode = .dark
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1280, height: 820), auditName: "build_redesign_dark_1280")
+        store.themeMode = .light
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1280, height: 820), auditName: "build_redesign_light_1280")
+        store.themeMode = .dark
         if !store.projects.isEmpty {
             store.projects[0].signingMode = .manual
         }
         renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "build_manual_1060")
+        store.themeMode = .system
         store.selectedTab = .history
         renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "history_1060")
         store.selectedTab = .ipaInspector
         renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "inspector_1060")
+        let savedInspection = store.ipaInspection
+        let savedDiff = store.ipaDiffReport
+        store.clearIPAInspection()
+        XCTAssertNil(store.ipaInspection)
+        XCTAssertNil(store.ipaDiffReport)
+        store.toastMessage = nil
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "inspector_empty_1060")
+        store.ipaInspection = savedInspection
+        store.ipaDiffReport = savedDiff
+
+        // v1.0.6: 证书与描述文件资产管家 + 底部悬浮迷你构建条 + 多任务批量队列弹窗
+        store.selectedTab = .signingAssets
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "signing_1060")
+        if let firstProj = store.projects.first {
+            store.buildStatus = .running
+            store.activeBuildProjectID = firstProj.id
+            store.buildProgress = 0.64
+            store.currentStageSubtitle = "正在编译 CloudNotes (arm64)..."
+            store.buildQueue = [
+                BuildQueueItem(projectID: firstProj.id, projectName: firstProj.displayTitle, packagingType: .development, scheme: "CloudNotes", configuration: "Debug", status: .running),
+                BuildQueueItem(projectID: firstProj.id, projectName: firstProj.displayTitle, packagingType: .adHoc, scheme: "CloudNotes", configuration: "Release", presetName: "测试内测包", status: .queued)
+            ]
+            renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1280, height: 820), auditName: "signing_minibar_1280")
+            renderCheck(BuildQueueSheet(store: store), size: NSSize(width: 640, height: 500), auditName: "queue_sheet")
+            store.buildStatus = .idle
+            store.activeBuildProjectID = nil
+            store.buildQueue = []
+        }
+
         store.selectedTab = .distribute
         renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "distribute_1060")
         // 专项回归测试：空机器人 + 空邮件通知页绝不撑爆 NavigationSplitView 窗口高度
@@ -1037,7 +1130,15 @@ final class IPABuilderTests: XCTestCase {
         store.emailConfigs = [emailDemo]
         renderCheck(DistributionAndBotsView(store: store, project: store.selectedProject, initialSection: 2), size: NSSize(width: 1060, height: 740), auditName: "emails_1060")
         store.selectedTab = .settings
-        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "settings_1060")
+        store.themeMode = .dark
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1120, height: 760), auditName: "settings_glass_dark")
+        store.themeMode = .light
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1120, height: 760), auditName: "settings_glass_light")
+        store.selectedTab = .overview
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1280, height: 820), auditName: "overview_glass_light")
+        store.themeMode = .dark
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1280, height: 820), auditName: "overview_glass_dark")
+        store.themeMode = .system
         renderCheck(VaultPruneSheet(store: store))
         renderCheck(DeviceInstallSheet(
             store: store,
@@ -1217,8 +1318,75 @@ final class IPABuilderTests: XCTestCase {
         try? Data(repeating: 0x50, count: 1024).write(to: demoIPA)
         defer { try? FileManager.default.removeItem(at: demoIPA) }
         demoStore.latestBuildRecord?.ipaPath = demoIPA.path
+        demoStore.fileAvailability.setKnown(true, forPath: demoIPA.path)
+        demoStore.backdropStyle = .auroraGlass
+        demoStore.accentPalette = .oceanBlue
+        demoStore.toastMessage = nil
+        demoStore.toolchainInfo.managedVaultPath = "/Users/dev/Library/Application Support/IPABuilder/Archives"
+        demoStore.toolchainInfo.managedVaultSizeBytes = 38_400_000
 
-        // 1. 工程概览（白天模式）
+        // 注入纯合成演示数据，确保产物趋势图、资产管家与设置页 100% 脱离本机真实磁盘数据（零隐私泄露）
+        demoStore.localSigningIdentities = [
+            SigningIdentityInfo(sha1: "A1B2C3D4E5F60718293A", name: "Apple Development: OpenSource Dev (TEAM8899AA)"),
+            SigningIdentityInfo(sha1: "9F8E7D6C5B4A3210FEDC", name: "Apple Distribution: CloudNotes Inc. (TEAM8899AA)")
+        ]
+        demoStore.localProvisioningProfiles = [
+            ProvisioningProfileInfo(
+                uuid: "11111111-2222-3333-4444-555555555555",
+                name: "CloudNotes AdHoc Profile",
+                teamID: "TEAM8899AA",
+                teamName: "CloudNotes Inc.",
+                appIDPattern: "TEAM8899AA.com.cloudnotes.ios",
+                creationDate: Date().addingTimeInterval(-86400 * 120),
+                expirationDate: Date().addingTimeInterval(86400 * 180),
+                profileType: .adHoc,
+                provisionedDeviceCount: 12,
+                filePath: "/Users/dev/Library/Developer/Xcode/UserData/Provisioning Profiles/adhoc.mobileprovision"
+            ),
+            ProvisioningProfileInfo(
+                uuid: "22222222-3333-4444-5555-666666666666",
+                name: "CloudNotes Dev Soon Expiring",
+                teamID: "TEAM8899AA",
+                teamName: "CloudNotes Inc.",
+                appIDPattern: "TEAM8899AA.com.cloudnotes.ios",
+                creationDate: Date().addingTimeInterval(-86400 * 355),
+                expirationDate: Date().addingTimeInterval(86400 * 6),
+                profileType: .development,
+                provisionedDeviceCount: 6,
+                filePath: "/Users/dev/Library/Developer/Xcode/UserData/Provisioning Profiles/dev.mobileprovision"
+            ),
+            ProvisioningProfileInfo(
+                uuid: "33333333-4444-5555-6666-777777777777",
+                name: "Legacy Expired Profile",
+                teamID: "TEAM8899AA",
+                teamName: "CloudNotes Inc.",
+                appIDPattern: "TEAM8899AA.com.cloudnotes.legacy",
+                creationDate: Date().addingTimeInterval(-86400 * 400),
+                expirationDate: Date().addingTimeInterval(-86400 * 15),
+                profileType: .adHoc,
+                provisionedDeviceCount: 4,
+                filePath: "/Users/dev/Library/Developer/Xcode/UserData/Provisioning Profiles/expired.mobileprovision"
+            )
+        ]
+        if let latest = demoStore.latestBuildRecord {
+            var r2 = latest
+            r2.id = UUID()
+            r2.version = "2.3.9"
+            r2.buildNumber = "200"
+            r2.ipaSizeBytes = 35_800_000
+            r2.finishedAt = Date().addingTimeInterval(-3600)
+            r2.startedAt = r2.finishedAt.addingTimeInterval(-54)
+            var r3 = latest
+            r3.id = UUID()
+            r3.version = "2.3.8"
+            r3.buildNumber = "198"
+            r3.ipaSizeBytes = 34_100_000
+            r3.finishedAt = Date().addingTimeInterval(-7200)
+            r3.startedAt = r3.finishedAt.addingTimeInterval(-68)
+            demoStore.buildHistory = [latest, r2, r3]
+        }
+
+        // 1. 工程概览（白天 · 霜白毛玻璃）
         demoStore.selectedTab = .overview
         demoStore.themeMode = .light
         try renderShowcaseScreenshot(
@@ -1227,7 +1395,7 @@ final class IPABuilderTests: XCTestCase {
             outputPath: "\(assetsDir)/screenshot_overview_light.png"
         )
 
-        // 2. 打包与日志工作台（夜间模式）
+        // 2. 打包与实时日志工作台（夜间 · 极光毛玻璃）
         demoStore.selectedTab = .build
         demoStore.themeMode = .dark
         try renderShowcaseScreenshot(
@@ -1236,7 +1404,38 @@ final class IPABuilderTests: XCTestCase {
             outputPath: "\(assetsDir)/screenshot_build_dark.png"
         )
 
-        // 3. IPA 静态体检仪（白天模式）
+        // 3. 产物库与构建趋势图表（夜间）
+        demoStore.selectedTab = .history
+        demoStore.themeMode = .dark
+        try renderShowcaseScreenshot(
+            view: ShowcaseWindowFrame(store: demoStore, colorScheme: .dark),
+            appearance: NSAppearance(named: .darkAqua)!,
+            outputPath: "\(assetsDir)/screenshot_history_dark.png"
+        )
+
+        // 4. 证书与描述文件资产管家 + 悬浮迷你构建条（夜间）
+        demoStore.selectedTab = .signingAssets
+        demoStore.themeMode = .dark
+        if let firstProj = demoStore.projects.first {
+            demoStore.buildStatus = .running
+            demoStore.activeBuildProjectID = firstProj.id
+            demoStore.buildProgress = 0.64
+            demoStore.currentStageSubtitle = "正在编译 CloudNotes (arm64)..."
+            demoStore.buildQueue = [
+                BuildQueueItem(projectID: firstProj.id, projectName: firstProj.displayTitle, packagingType: .development, scheme: "CloudNotes", configuration: "Debug", status: .running),
+                BuildQueueItem(projectID: firstProj.id, projectName: firstProj.displayTitle, packagingType: .adHoc, scheme: "CloudNotes", configuration: "Release", status: .queued)
+            ]
+        }
+        try renderShowcaseScreenshot(
+            view: ShowcaseWindowFrame(store: demoStore, colorScheme: .dark),
+            appearance: NSAppearance(named: .darkAqua)!,
+            outputPath: "\(assetsDir)/screenshot_signing_dark.png"
+        )
+        demoStore.buildStatus = .idle
+        demoStore.activeBuildProjectID = nil
+        demoStore.buildQueue = []
+
+        // 5. IPA 静态体检仪（白天）
         demoStore.selectedTab = .ipaInspector
         demoStore.themeMode = .light
         try renderShowcaseScreenshot(
@@ -1245,13 +1444,15 @@ final class IPABuilderTests: XCTestCase {
             outputPath: "\(assetsDir)/screenshot_inspector_light.png"
         )
 
-        // 4. 分发与通知中心 · 多邮箱与群机器人（夜间模式）
-        demoStore.selectedTab = .distribute
-        demoStore.themeMode = .dark
+        // 6. 外观主题与流光壁纸设置（白天）
+        demoStore.selectedTab = .settings
+        demoStore.themeMode = .light
+        demoStore.toolchainInfo.managedVaultPath = "/Users/dev/Library/Application Support/IPABuilder/Archives"
+        demoStore.toolchainInfo.managedVaultSizeBytes = 38_400_000
         try renderShowcaseScreenshot(
-            view: ShowcaseWindowFrame(store: demoStore, colorScheme: .dark, distributeSection: 2),
-            appearance: NSAppearance(named: .darkAqua)!,
-            outputPath: "\(assetsDir)/screenshot_notify_dark.png"
+            view: ShowcaseWindowFrame(store: demoStore, colorScheme: .light),
+            appearance: NSAppearance(named: .aqua)!,
+            outputPath: "\(assetsDir)/screenshot_settings_light.png"
         )
     }
 
@@ -2609,6 +2810,386 @@ final class IPABuilderTests: XCTestCase {
         XCTAssertTrue(store2.emailConfigs.allSatisfy { $0.smtpPassword == "qq-auth-secret-999" && $0.isConfigured })
     }
 
+    @MainActor
+    func testBuildLogStoreBatchingCapAndMemoizedFiltering() async {
+        let logStore = BuildLogStore()
+        for i in 0..<250 {
+            let lvl: BuildLogLevel = (i % 50 == 0) ? .error : (i % 25 == 0 ? .warning : .info)
+            logStore.enqueueFromBackground(level: lvl, text: "xcodebuild line \(i)")
+        }
+        // 构建结束强制 flush，确保 0 丢行
+        logStore.flushBufferedLines()
+        XCTAssertEqual(logStore.lines.count, 250)
+
+        let onlyIssues = logStore.filteredLines(onlyErrorsAndWarnings: true, searchText: "")
+        XCTAssertEqual(onlyIssues.count, 10)
+        // 再次调用应命中记忆化缓存且结果一致
+        let cachedIssues = logStore.filteredLines(onlyErrorsAndWarnings: true, searchText: "")
+        XCTAssertEqual(cachedIssues.count, 10)
+
+        let searched = logStore.filteredLines(onlyErrorsAndWarnings: false, searchText: "line 125")
+        XCTAssertEqual(searched.count, 1)
+
+        // 超过 4000 行上限自动裁剪保护内存
+        for i in 0..<4200 {
+            logStore.enqueueFromBackground(level: .info, text: "burst \(i)")
+        }
+        logStore.flushBufferedLines()
+        XCTAssertLessThanOrEqual(logStore.lines.count, BuildLogStore.maxRetainedLines)
+    }
+
+    @MainActor
+    func testMediaCacheQRAndFileAvailabilityCache() throws {
+        let qr1 = MediaCacheService.shared.qrCodeImage(for: "https://example.com/install/v106")
+        let qr2 = MediaCacheService.shared.qrCodeImage(for: "https://example.com/install/v106")
+        XCTAssertNotNil(qr1)
+        XCTAssertTrue(qr1 === qr2, "相同链接的二维码应命中 NSCache 内存缓存，避免重复重建 GPU CIContext")
+
+        let cache = FileAvailabilityCache()
+        cache.setKnown(true, forPath: "/tmp/demo_cached.ipa")
+        XCTAssertTrue(cache.exists(atPath: "/tmp/demo_cached.ipa"))
+        cache.setKnown(false, forPath: "/tmp/demo_cached.ipa")
+        XCTAssertFalse(cache.exists(atPath: "/tmp/demo_cached.ipa"))
+    }
+
+    @MainActor
+    func testAccentPalettePersistenceAndLegacyBackwardCompatibility() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ipabuilder-accent-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 1. 模拟旧版 state.json（无 accentPalette 字段）平滑无损加载，默认深海蓝
+        let legacyJSON = #"{"projects":[],"distributionProfiles":[],"botConfigs":[],"emailConfigs":[],"buildHistory":[],"themeMode":"dark"}"#
+        try legacyJSON.write(to: tmpDir.appendingPathComponent("state.json"), atomically: true, encoding: .utf8)
+
+        let storeLegacy = AppStore(inMemoryOnly: false, storageDirectory: tmpDir)
+        XCTAssertEqual(storeLegacy.themeMode, .dark)
+        XCTAssertEqual(storeLegacy.accentPalette, .oceanBlue)
+
+        // 2. 切换强调色并重启验证持久化
+        storeLegacy.accentPalette = .auroraPurple
+        let storeReloaded = AppStore(inMemoryOnly: false, storageDirectory: tmpDir)
+        XCTAssertEqual(storeReloaded.accentPalette, .auroraPurple)
+        XCTAssertEqual(storeReloaded.themeMode, .dark)
+    }
+
+    @MainActor
+    func testBuildQueueLifecycleAndSigningAssetsCleanup() throws {
+        let store = makeDemoShowcaseStore()
+        guard let proj = store.projects.first else {
+            XCTFail("缺少演示工程")
+            return
+        }
+
+        // 1. 多任务批量队列入队、移除与清空
+        let q1 = store.enqueueBuild(projectID: proj.id, packagingType: .development, autoStart: false)
+        let q2 = store.enqueueBuild(projectID: proj.id, packagingType: .adHoc, autoStart: false)
+        XCTAssertNotNil(q1)
+        XCTAssertNotNil(q2)
+        XCTAssertEqual(store.pendingQueueCount, 2)
+        if let q1 {
+            store.removeQueueItem(id: q1.id)
+        }
+        XCTAssertEqual(store.pendingQueueCount, 1)
+        store.clearPendingQueue()
+        XCTAssertEqual(store.pendingQueueCount, 0)
+
+        // 2. 签名与描述文件资产管家：临期/过期分类 + 真实临时文件一键清理
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ipabuilder-profiles-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let expiredFile = tmpDir.appendingPathComponent("expired.mobileprovision").path
+        let validFile = tmpDir.appendingPathComponent("valid.mobileprovision").path
+        FileManager.default.createFile(atPath: expiredFile, contents: Data("dummy".utf8))
+        FileManager.default.createFile(atPath: validFile, contents: Data("dummy".utf8))
+
+        store.localProvisioningProfiles = [
+            ProvisioningProfileInfo(
+                uuid: "EXP-1",
+                name: "Expired Profile",
+                teamID: "TEAM1",
+                teamName: "Team 1",
+                appIDPattern: "TEAM1.com.demo.app",
+                creationDate: Date().addingTimeInterval(-86400 * 400),
+                expirationDate: Date().addingTimeInterval(-86400 * 5),
+                profileType: .adHoc,
+                provisionedDeviceCount: 2,
+                filePath: expiredFile
+            ),
+            ProvisioningProfileInfo(
+                uuid: "SOON-1",
+                name: "Expiring Soon Profile",
+                teamID: "TEAM1",
+                teamName: "Team 1",
+                appIDPattern: "TEAM1.com.demo.app",
+                creationDate: Date().addingTimeInterval(-86400 * 355),
+                expirationDate: Date().addingTimeInterval(86400 * 6),
+                profileType: .development,
+                provisionedDeviceCount: 3,
+                filePath: validFile
+            )
+        ]
+
+        store.projects[0].manualProfileUUID = "EXP-1"
+        XCTAssertEqual(store.expiredProvisioningProfiles.count, 1)
+        XCTAssertEqual(store.expiringSoonProvisioningProfiles.count, 1)
+
+        let cleaned = store.cleanupExpiredProvisioningProfiles()
+        XCTAssertEqual(cleaned, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expiredFile), "已过期描述文件必须从磁盘移除")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: validFile), "有效/临期描述文件绝不能被误删")
+        XCTAssertEqual(store.localProvisioningProfiles.count, 1)
+        XCTAssertEqual(store.projects[0].manualProfileUUID, "", "清理已过期描述文件后，关联工程中失效的 manualProfileUUID 必须同步清空")
+    }
+
+    @MainActor
+    func testBackdropStylesCustomImagePersistenceAndOriginalRendering() throws {
+        // 1. 验证 3 套内置原创艺术背景在白天/夜间模式均可高精度离屏渲染并命中缓存
+        for style in [AppBackdropStyle.auroraGlass, .oceanSilk, .sunsetMist] {
+            for isDark in [false, true] {
+                let img1 = OriginalBackdropRenderer.image(style: style, isDark: isDark, accent: .oceanBlue, size: CGSize(width: 320, height: 200))
+                let img2 = OriginalBackdropRenderer.image(style: style, isDark: isDark, accent: .oceanBlue, size: CGSize(width: 320, height: 200))
+                XCTAssertNotNil(img1, "内置原创背景 \(style.rawValue) 必须渲染成功")
+                XCTAssertTrue(img1 === img2, "相同参数的内置背景应命中 NSCache 缓存实现 0% 实时着色开销")
+                let sprites = OriginalBackdropRenderer.flowSprites(style: style, isDark: isDark, accent: .oceanBlue)
+                XCTAssertNotNil(sprites.primaryOrb)
+                XCTAssertNotNil(sprites.secondaryOrb)
+                XCTAssertNotNil(sprites.silkWave)
+            }
+        }
+
+        // 2. 验证旧版 state.json 向后兼容（默认启用「极光流云」+「通透轻纱」默认毛玻璃）及自定义背景图拷贝持久化与恢复默认
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ipabuilder-backdrop-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let legacyJSON = #"{"projects":[],"distributionProfiles":[],"botConfigs":[],"emailConfigs":[],"buildHistory":[],"themeMode":"system"}"#
+        try legacyJSON.write(to: tmpDir.appendingPathComponent("state.json"), atomically: true, encoding: .utf8)
+
+        let store1 = AppStore(inMemoryOnly: false, storageDirectory: tmpDir)
+        XCTAssertEqual(store1.backdropStyle, .auroraGlass)
+        XCTAssertEqual(store1.glassIntensity, .airy)
+        XCTAssertNil(store1.customBackdropPath)
+
+        // 生成一张真实 PNG 测试图并设置为自定义背景
+        let samplePNG = tmpDir.appendingPathComponent("user_wall.png")
+        if let art = OriginalBackdropRenderer.image(style: .sunsetMist, isDark: true, accent: .amberGold, size: CGSize(width: 160, height: 100)),
+           let tiff = art.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let pngData = rep.representation(using: .png, properties: [:]) {
+            try pngData.write(to: samplePNG)
+        }
+        XCTAssertTrue(store1.setCustomBackdrop(from: samplePNG.path))
+        store1.glassIntensity = .airy
+        XCTAssertEqual(store1.backdropStyle, .customImage)
+        XCTAssertNotNil(store1.customBackdropPath)
+        XCTAssertNotEqual(store1.customBackdropPath, samplePNG.path, "应拷贝至软件专属存储目录防止原图被删失效")
+
+        // 删除原始临时图后重启，软件专属副本仍完整可用
+        try? FileManager.default.removeItem(at: samplePNG)
+        let store2 = AppStore(inMemoryOnly: false, storageDirectory: tmpDir)
+        XCTAssertEqual(store2.backdropStyle, .customImage)
+        XCTAssertEqual(store2.glassIntensity, .airy)
+        XCTAssertNotNil(store2.customBackdropPath.flatMap { MediaCacheService.shared.customBackdropImage(atPath: $0) })
+
+        // 验证「恢复默认」原子重置全部外观字段并持久化
+        store2.themeMode = .dark
+        store2.accentPalette = .crimsonRose
+        store2.backdropStyle = .sunsetMist
+        store2.glassIntensity = .frosted
+        store2.animateBackdrop = false
+        XCTAssertTrue(store2.hasCustomAppearanceSettings)
+
+        store2.resetAppearanceToDefault()
+        XCTAssertFalse(store2.hasCustomAppearanceSettings)
+        XCTAssertEqual(store2.themeMode, .system)
+        XCTAssertEqual(store2.accentPalette, .oceanBlue)
+        XCTAssertEqual(store2.backdropStyle, .auroraGlass)
+        XCTAssertEqual(store2.glassIntensity, .airy)
+        XCTAssertTrue(store2.animateBackdrop)
+        XCTAssertNil(store2.customBackdropPath)
+
+        let store3 = AppStore(inMemoryOnly: false, storageDirectory: tmpDir)
+        XCTAssertEqual(store3.themeMode, .system)
+        XCTAssertEqual(store3.accentPalette, .oceanBlue)
+        XCTAssertEqual(store3.backdropStyle, .auroraGlass)
+        XCTAssertTrue(store3.animateBackdrop)
+        XCTAssertNil(store3.customBackdropPath)
+    }
+
+    @MainActor
+    func testSettingsCustomBackdropPortraitImageDoesNotBlockActionButtons() throws {
+        // 真实复现并回归验证：导入 600×1200 竖屏大图作为自定义背景后：
+        // 1) BackdropThumbnailView 严格受限于 52pt 高度且完全不参与命中测试，绝不向上溢出遮挡「移除图片 / 更换背景图」按钮；
+        // 2) 更换第二张背景图与移除图片均可原子生效并正确持久化。
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ipabuilder-hit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        func writeSolidPNG(to url: URL, width: Int, height: Int, color: NSColor) throws {
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: width,
+                pixelsHigh: height,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            )
+            XCTAssertNotNil(rep)
+            if let rep, let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = ctx
+                color.setFill()
+                NSRect(x: 0, y: 0, width: width, height: height).fill()
+                NSGraphicsContext.restoreGraphicsState()
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try png.write(to: url)
+                }
+            }
+        }
+
+        let portraitURL1 = tmpDir.appendingPathComponent("portrait_wall_1.png")
+        let portraitURL2 = tmpDir.appendingPathComponent("portrait_wall_2.png")
+        try writeSolidPNG(to: portraitURL1, width: 600, height: 1200, color: .systemIndigo)
+        try writeSolidPNG(to: portraitURL2, width: 600, height: 1200, color: .systemTeal)
+
+        let store = AppStore(inMemoryOnly: false, storageDirectory: tmpDir)
+        XCTAssertTrue(store.setCustomBackdrop(from: portraitURL1.path))
+        XCTAssertEqual(store.backdropStyle, .customImage)
+        let firstStoredPath = try XCTUnwrap(store.customBackdropPath)
+
+        // 验证 1：竖图缩略图在 180×52 卡片内绝不被 1:2 比例撑高到 360pt，且不会在上方区域劫持命中
+        var measuredThumbSize: CGSize = .zero
+        let probeView = VStack(spacing: 0) {
+            Color.clear.frame(width: 180, height: 40)
+            BackdropThumbnailView(
+                style: .customImage,
+                accentPalette: .oceanBlue,
+                customImagePath: firstStoredPath
+            )
+            .frame(width: 180, height: 52)
+            .background(
+                GeometryReader { geo in
+                    Color.clear.onAppear { measuredThumbSize = geo.size }
+                }
+            )
+        }
+        let thumbHost = NSHostingView(rootView: probeView)
+        thumbHost.frame = NSRect(x: 0, y: 0, width: 180, height: 92)
+        thumbHost.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+        XCTAssertEqual(measuredThumbSize.height, 52, accuracy: 1.0, "竖图缩略图布局高度必须严格锁定在 52pt，绝不可向上下溢出")
+        XCTAssertEqual(measuredThumbSize.width, 180, accuracy: 1.0)
+
+        // 验证 2：在完整 SettingsView 中渲染含竖图自定义壁纸界面不崩溃且不撑爆高度
+        let settingsHost = NSHostingView(rootView: SettingsView(store: store))
+        settingsHost.frame = NSRect(x: 0, y: 0, width: 1080, height: 820)
+        settingsHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(settingsHost.bounds.width, 1000)
+
+        // 验证 3：「更换背景图」能够无缝替换为新图片并清理旧副本
+        XCTAssertTrue(store.setCustomBackdrop(from: portraitURL2.path))
+        let secondStoredPath = try XCTUnwrap(store.customBackdropPath)
+        XCTAssertNotEqual(secondStoredPath, firstStoredPath)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: firstStoredPath), "更换背景图后应自动清理旧壁纸副本")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: secondStoredPath))
+        XCTAssertEqual(store.backdropStyle, .customImage)
+
+        // 验证 4：「移除图片」能够彻底删除沙盒壁纸副本并恢复默认「极光流云」
+        store.clearCustomBackdrop()
+        XCTAssertNil(store.customBackdropPath)
+        XCTAssertEqual(store.backdropStyle, .auroraGlass)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secondStoredPath))
+    }
+
+    @MainActor
+    func testBundledGoogleFontsRegistrationAndCascadeTypography() {
+        // 验证 3 套 SIL OFL 1.1 Google Variable Fonts 均打包入主 Bundle 并成功通过 CoreText 注册生效
+        let registeredCount = AppTypography.registerBundledFonts()
+        XCTAssertEqual(registeredCount, 3, "Plus Jakarta Sans / Inter / JetBrains Mono 三套可变字体必须全部注册成功")
+
+        let displayFont = AppTypography.nsFont(role: .display, size: 22, weight: .bold)
+        let uiFont = AppTypography.nsFont(role: .ui, size: 13, weight: .medium)
+        let monoFont = AppTypography.nsFont(role: .mono, size: 12, weight: .regular)
+
+        XCTAssertEqual(displayFont.familyName, "Plus Jakarta Sans")
+        XCTAssertEqual(uiFont.familyName, "Inter")
+        XCTAssertEqual(monoFont.familyName, "JetBrains Mono")
+
+        // 验证同参数二次调用命中 O(1) 缓存且保留 PingFang SC 中文级联列表
+        let uiFontCached = AppTypography.nsFont(role: .ui, size: 13, weight: .medium)
+        XCTAssertTrue(uiFont === uiFontCached)
+        let cascade = uiFont.fontDescriptor.object(forKey: .cascadeList) as? [NSFontDescriptor]
+        XCTAssertEqual(cascade?.first?.postscriptName, "PingFangSC-Medium")
+
+        // SIL OFL 1.1 第 2 条合规性强制门禁：验证随 .app 二进制产物一并分发完整版权声明与 OFL 1.1 全文
+        let licenseURL = Bundle.main.url(forResource: "OFL-LICENSES", withExtension: "txt")
+            ?? Bundle.main.url(forResource: "OFL-LICENSES", withExtension: "txt", subdirectory: "Fonts")
+        XCTAssertNotNil(licenseURL, "App Bundle 内必须随字体文件一并包含 OFL-LICENSES.txt（满足 SIL OFL 1.1 Condition 2）")
+        if let licenseURL, let text = try? String(contentsOf: licenseURL, encoding: .utf8) {
+            XCTAssertTrue(text.contains("SIL OPEN FONT LICENSE Version 1.1"))
+            XCTAssertTrue(text.contains("The Plus Jakarta Sans Project Authors"))
+            XCTAssertTrue(text.contains("The Inter Project Authors"))
+            XCTAssertTrue(text.contains("The JetBrains Mono Project Authors"))
+        }
+    }
+
+    @MainActor
+    func testRound1QueuePresetFidelityProjectRemovalCleanupAndBackdropDownscaling() throws {
+        let store = makeDemoShowcaseStore()
+        let proj = try XCTUnwrap(store.projects.first)
+        let preset = try XCTUnwrap(proj.presets.first)
+
+        // 1. 验证快捷方案入队完整携带 presetID 与 presetName
+        let queued = store.enqueuePreset(preset, for: proj.id, autoStart: false)
+        XCTAssertEqual(queued?.presetID, preset.id)
+        XCTAssertEqual(queued?.presetName, preset.name)
+        XCTAssertEqual(store.pendingQueueCount, 1)
+
+        // 2. 验证移除工程时自动清理其排队中的构建任务，绝不残留孤立队列项
+        store.removeProject(id: proj.id)
+        XCTAssertEqual(store.pendingQueueCount, 0)
+        XCTAssertTrue(store.buildQueue.isEmpty)
+
+        // 3. 验证超大自定义壁纸（2400×3600）经线程安全 NSBitmapImageRep 精准降采样至 <= 1920px
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ipabuilder-r1-img-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let bigURL = tmpDir.appendingPathComponent("huge_4k.png")
+        if let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 2400, pixelsHigh: 3600,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ), let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = ctx
+            NSColor.systemBlue.setFill()
+            NSRect(x: 0, y: 0, width: 2400, height: 3600).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try png.write(to: bigURL)
+            }
+        }
+        let downscaled = MediaCacheService.shared.customBackdropImage(atPath: bigURL.path, maxDimension: 1920)
+        XCTAssertNotNil(downscaled)
+        if let downscaled {
+            XCTAssertLessThanOrEqual(max(downscaled.size.width, downscaled.size.height), 1920.5)
+            XCTAssertEqual(downscaled.size.width, 1280, accuracy: 2.0)
+            XCTAssertEqual(downscaled.size.height, 1920, accuracy: 2.0)
+        }
+        MediaCacheService.shared.invalidateCustomBackdrop(atPath: bigURL.path)
+    }
+
     func testRealIOSProjectScanIfAvailable() async throws {
         guard let samplePath = ProcessInfo.processInfo.environment["IPABUILDER_SAMPLE_IOS_PROJECT"],
               !samplePath.isEmpty,
@@ -2630,56 +3211,87 @@ private struct ShowcaseWindowFrame: View {
     var distributeSection: Int = 0
 
     var body: some View {
-        HStack(spacing: 0) {
-            SidebarView(store: store)
-                .frame(width: 266)
-                .background(Color(nsColor: .underPageBackgroundColor))
-            Divider()
-            VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    Image(systemName: "chevron.left").foregroundStyle(.secondary)
-                    Image(systemName: "chevron.right").foregroundStyle(.tertiary)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(WorkspaceTab.globalTabs.contains(store.selectedTab) ? store.selectedTab.title : (store.selectedProject?.displayTitle ?? "IPA Builder"))
-                            .font(.system(size: 14, weight: .semibold))
-                        Text(WorkspaceTab.globalTabs.contains(store.selectedTab) ? "IPA Builder" : (store.selectedTab.title + " · com.cloudnotes.ios"))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    if WorkspaceTab.projectTabs.contains(store.selectedTab) {
-                        Image(systemName: "hammer").foregroundStyle(.secondary)
-                        Image(systemName: "arrow.clockwise").foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 11)
-                .background(.bar)
-                Divider()
+        ZStack {
+            WindowBackdropView(
+                style: store.backdropStyle,
+                intensity: store.glassIntensity,
+                accentPalette: store.accentPalette,
+                customImagePath: store.customBackdropPath,
+                isFlowAnimated: false
+            )
 
-                Group {
-                    switch store.selectedTab {
-                    case .overview:
-                        if let proj = store.selectedProject {
-                            ProjectOverviewView(store: store, project: proj)
+            HStack(spacing: 0) {
+                SidebarView(store: store)
+                    .frame(width: 264)
+                    .background(colorScheme == .dark ? Color(white: 0.10).opacity(0.92) : Color(white: 0.98).opacity(0.92))
+                Divider()
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "chevron.left").foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(WorkspaceTab.globalTabs.contains(store.selectedTab) ? store.selectedTab.title : (store.selectedProject?.displayTitle ?? "IPA Builder"))
+                                .font(AppFont.ui(14, weight: .semibold))
+                            Text(WorkspaceTab.globalTabs.contains(store.selectedTab) ? "IPA Builder" : (store.selectedTab.title + " · com.cloudnotes.ios"))
+                                .font(AppFont.ui(11.5))
+                                .foregroundStyle(.secondary)
                         }
-                    case .build:
-                        if let proj = store.selectedProject {
-                            BuildWorkbenchView(store: store, project: proj)
+                        Spacer()
+                        Image(systemName: "square.stack.3d.down.right").foregroundStyle(.secondary)
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        if WorkspaceTab.projectTabs.contains(store.selectedTab) {
+                            Image(systemName: "hammer").foregroundStyle(.secondary)
+                            Image(systemName: "arrow.clockwise").foregroundStyle(.secondary)
                         }
-                    case .ipaInspector:
-                        IPAInspectorView(store: store)
-                    case .distribute:
-                        DistributionAndBotsView(store: store, project: store.selectedProject, initialSection: distributeSection)
-                    default:
-                        EmptyView()
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background {
+                        ZStack {
+                            Rectangle().fill(.ultraThinMaterial)
+                            Rectangle().fill(colorScheme == .dark ? Color.black.opacity(0.16) : Color.white.opacity(0.42))
+                        }
+                    }
+                    Divider()
+
+                    Group {
+                        switch store.selectedTab {
+                        case .overview:
+                            if let proj = store.selectedProject {
+                                ProjectOverviewView(store: store, project: proj)
+                            }
+                        case .build:
+                            if let proj = store.selectedProject {
+                                BuildWorkbenchView(store: store, project: proj)
+                            }
+                        case .history:
+                            BuildHistoryView(store: store, project: store.selectedProject)
+                        case .signingAssets:
+                            SigningAssetsView(store: store)
+                        case .ipaInspector:
+                            IPAInspectorView(store: store)
+                        case .distribute:
+                            DistributionAndBotsView(store: store, project: store.selectedProject, initialSection: distributeSection)
+                        case .settings:
+                            SettingsView(store: store)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .bottom) {
+                        if store.isBuilding {
+                            FloatingMiniBuildBar(store: store) {}
+                                .padding(.horizontal, 18)
+                                .padding(.bottom, 12)
+                        }
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: .windowBackgroundColor))
             }
         }
+        .environment(\.isGlassBackdropEnabled, store.backdropStyle.usesGlassSurface)
+        .environment(\.appGlassIntensity, store.glassIntensity)
+        .font(AppFont.body)
+        .tint(store.accentPalette.color)
+        .accentColor(store.accentPalette.color)
         .preferredColorScheme(colorScheme)
     }
 }

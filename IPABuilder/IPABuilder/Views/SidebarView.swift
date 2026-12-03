@@ -3,6 +3,8 @@ import AppKit
 
 struct SidebarView: View {
     @Bindable var store: AppStore
+    @Namespace private var sidebarAnimNS
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ScrollView {
@@ -18,7 +20,7 @@ struct SidebarView: View {
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text("IPA Builder")
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .font(AppFont.display(15, weight: .bold))
                             .lineLimit(1)
                         Text("iOS 打包与分发")
                             .font(AppFont.captionRegular)
@@ -78,10 +80,10 @@ struct SidebarView: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 11)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 1)
+                                RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                                    .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: AppStroke.hairline)
                             )
                         }
                         .buttonStyle(.plain)
@@ -97,31 +99,33 @@ struct SidebarView: View {
                 Divider()
                     .padding(.horizontal, 4)
 
-                // 3. 当前工程工作台导航
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("工程工作台")
-                        .font(AppFont.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 2)
+                // 3 & 4. 工程工作台 + 工作台全局配置（共享单个局部动画域，跨分组切换滑块同样丝滑不拖尾）
+                VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("工程工作台")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 2)
 
-                    ForEach(WorkspaceTab.projectTabs) { tab in
-                        sidebarNavItem(tab: tab, isProjectScoped: true)
+                        ForEach(WorkspaceTab.projectTabs) { tab in
+                            sidebarNavItem(tab: tab, isProjectScoped: true)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("工作台配置")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 2)
+
+                        ForEach(WorkspaceTab.globalTabs) { tab in
+                            sidebarNavItem(tab: tab, isProjectScoped: false)
+                        }
                     }
                 }
-
-                // 4. 工作台全局配置
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("工作台配置")
-                        .font(AppFont.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 2)
-
-                    ForEach(WorkspaceTab.globalTabs) { tab in
-                        sidebarNavItem(tab: tab, isProjectScoped: false)
-                    }
-                }
+                .animation(.snappy(duration: 0.16, extraBounce: 0), value: store.selectedTab)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 16)
@@ -157,8 +161,9 @@ struct SidebarView: View {
                 }
                 HStack(spacing: 4) {
                     ForEach(AppThemeMode.allCases) { mode in
+                        let active = store.themeMode == mode
                         Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                                 store.themeMode = mode
                             }
                         } label: {
@@ -166,28 +171,59 @@ struct SidebarView: View {
                                 Image(systemName: mode.iconName)
                                     .font(.system(size: 12))
                                 Text(mode.shortTitle)
-                                    .font(.system(size: 12.5, weight: .medium))
+                                    .font(AppFont.ui(12.5, weight: active ? .semibold : .medium))
                                     .lineLimit(1)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(store.themeMode == mode ? Color.accentColor.opacity(0.16) : Color.clear)
-                            )
-                            .foregroundStyle(store.themeMode == mode ? Color.accentColor : Color.secondary)
+                            .background {
+                                if active {
+                                    ZStack {
+                                        if colorScheme == .light {
+                                            RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                                                .fill(Color.white.opacity(0.90))
+                                        }
+                                        RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                                            .fill(store.accentPalette.color.opacity(colorScheme == .light ? 0.12 : 0.16))
+                                    }
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                                            .strokeBorder(store.accentPalette.color.opacity(colorScheme == .light ? 0.38 : 0.28), lineWidth: AppStroke.hairline)
+                                    )
+                                    .matchedGeometryEffect(id: "themePillHighlight", in: sidebarAnimNS)
+                                }
+                            }
+                            .foregroundStyle(active ? store.accentPalette.color : Color.secondary)
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(4)
                 .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.primary.opacity(0.055))
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(colorScheme == .light ? Color.white.opacity(0.55) : Color.primary.opacity(0.055))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(
+                            colorScheme == .light ? Color(red: 0.08, green: 0.15, blue: 0.30).opacity(0.11) : Color.clear,
+                            lineWidth: AppStroke.hairline
+                        )
                 )
                 .padding(11)
             }
-            .background(.bar)
+            .background {
+                if store.backdropStyle.usesGlassSurface {
+                    ZStack {
+                        Rectangle().fill(.ultraThinMaterial)
+                        if colorScheme == .light {
+                            Rectangle().fill(Color.white.opacity(0.28))
+                        }
+                    }
+                } else {
+                    Rectangle().fill(.bar)
+                }
+            }
         }
     }
 
@@ -199,13 +235,21 @@ struct SidebarView: View {
         let isMuted = isProjectScoped && !hasProject && tab != .history
 
         return Button {
+            // 不使用全局 withAnimation 包裹导航变更，避免将动画事务泄漏至右侧重型详情页导致切页掉帧迟滞；
+            // 侧边栏自身选中态由局部 .animation(.snappy(duration: 0.16)) 独立驱动，实现 120Hz 跟手瞬切。
             store.navigate(to: tab)
         } label: {
             HStack(spacing: 10) {
-                // 左侧灵动高亮指示条
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(isSelected ? Color.accentColor : Color.clear)
-                    .frame(width: 3, height: 16)
+                // 左侧弹性滑块指示条（matchedGeometryEffect 平滑滑动）
+                ZStack {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(store.accentPalette.color)
+                            .frame(width: 3.2, height: 17)
+                            .matchedGeometryEffect(id: "sidebarActiveBar", in: sidebarAnimNS)
+                    }
+                }
+                .frame(width: 3.2, height: 17)
 
                 Image(systemName: tab.iconName)
                     .font(.system(size: 14.5, weight: isSelected ? .semibold : .regular))
@@ -221,18 +265,43 @@ struct SidebarView: View {
                     HStack(spacing: 4) {
                         ProgressView().controlSize(.mini)
                         Text("\(Int(store.buildProgress * 100))%")
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .font(AppFont.code(11.5, weight: .semibold))
                     }
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(store.accentPalette.color)
+                } else if tab == .build && store.pendingQueueCount > 0 {
+                    Text("队列 \(store.pendingQueueCount)")
+                        .font(AppFont.code(11, weight: .semibold))
+                        .foregroundStyle(store.accentPalette.color)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(store.accentPalette.color.opacity(0.13), in: Capsule())
                 } else if tab == .overview, let proj = store.selectedProject, !store.readinessReport(for: proj).canBuild {
                     Circle()
                         .fill(Color.orange)
                         .frame(width: 8, height: 8)
+                } else if tab == .signingAssets {
+                    let expired = store.expiredProvisioningProfiles.count
+                    let expiring = store.expiringSoonProvisioningProfiles.count
+                    if expired > 0 {
+                        Text("\(expired)")
+                            .font(AppFont.code(11, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.red.opacity(0.88), in: Capsule())
+                    } else if expiring > 0 {
+                        Text("\(expiring)")
+                            .font(AppFont.code(11, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.orange.opacity(0.90), in: Capsule())
+                    }
                 } else if tab == .history {
                     let count = store.historyForSelectedProject().count
                     if count > 0 {
                         Text("\(count)")
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .font(AppFont.code(11.5, weight: .medium))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
@@ -244,11 +313,18 @@ struct SidebarView: View {
             .padding(.trailing, 10)
             .padding(.vertical, 8.5)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .foregroundStyle(isSelected ? Color.accentColor : (isMuted ? Color.secondary : Color.primary))
-            .hoverHighlight(cornerRadius: 9, isSelected: isSelected)
+            .foregroundStyle(isSelected ? store.accentPalette.color : (isMuted ? Color.secondary : Color.primary))
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(store.accentPalette.color.opacity(0.13))
+                        .matchedGeometryEffect(id: "sidebarActiveBg", in: sidebarAnimNS)
+                }
+            }
+            .hoverHighlight(cornerRadius: 9, isSelected: false, accent: store.accentPalette.color)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SidebarPressButtonStyle())
     }
 
     // MARK: - Project Switcher Row
@@ -300,7 +376,7 @@ struct SidebarView: View {
                             .frame(width: 7, height: 7)
                         if let scan = project.lastScan {
                             Text("v\(scan.marketingVersion)")
-                                .font(.system(size: 11.5, design: .monospaced))
+                                .font(AppFont.code(11.5))
                                 .foregroundStyle(.secondary)
                             if scan.gitInfo.isGitRepo && !scan.gitInfo.currentBranch.isEmpty {
                                 Text("· \(scan.gitInfo.currentBranch)")
@@ -320,14 +396,14 @@ struct SidebarView: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 7.5)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .hoverHighlight(cornerRadius: 10, isSelected: isSelected)
+            .hoverHighlight(cornerRadius: AppRadius.innerCard, isSelected: isSelected)
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.28) : Color.clear, lineWidth: 1)
+                RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                    .strokeBorder(isSelected ? Color.accentColor.opacity(colorScheme == .light ? 0.38 : 0.30) : Color.clear, lineWidth: AppStroke.hairline)
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SidebarPressButtonStyle())
         .contextMenu {
             Button(project.isPinned ? "取消置顶" : "置顶此工程") {
                 store.togglePinProject(id: project.id)
@@ -337,6 +413,9 @@ struct SidebarView: View {
                 store.requestStartBuild(for: project.id)
             }
             .disabled(store.isBuilding)
+            Button("加入批量打包队列") {
+                store.enqueueBuild(projectID: project.id)
+            }
             Divider()
             Button("重新扫描工程") {
                 Task { await store.rescanProject(id: project.id) }

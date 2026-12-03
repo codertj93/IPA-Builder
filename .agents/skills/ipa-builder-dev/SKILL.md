@@ -34,12 +34,22 @@ description: >-
 5. **先验证通过，再提交发布；推送远端与发版必须经用户明确同意**
    - **严禁自主推送或擅自发版**：任何 `git push`（包含推送分支、推送标签）以及发布新版本（升级正式版本号、打发版 Tag、更新远端 `.dmg`）的操作，**都必须先向用户汇报变更摘要与测试验收结果，获得用户明确同意和确认后才能执行**，绝不可在未经确认的情况下自行 push 代码到远程仓库。
    - **Git 提交信息必须极致精简（≤ 40 字）**：使用 `<type>: <简明摘要>` 格式（如 `release: v1.0.5 (Build 6)`、`docs: 修复 README 截图等宽排版`、`fix: 修复钉钉消息换行与重启丢配置`），严禁将冗长更新明细塞进 Commit 标题导致提交历史臃肿。
-   - 任何版本在向用户申请发布确认前，必须先通过完整单元测试（0 警告、0 错误）、静态安全与隐私审计；涉及 UI 改动必须验证最小窗口（`1060×740`）与标准窗口（`1280×820`）无截断、无溢出、无错位。
+   - **发版前必过 3 轮深度巡检**：任何版本在向用户申请发版确认前，必须完成下文「三.3 发版前强制 3 轮深度巡检机制」并交付验收报告，绝不可跳过直接提请发版。
    - 获得确认正式发版时，必须同步更新 `MARKETING_VERSION`、`CURRENT_PROJECT_VERSION`、`SettingsView` 回退版本号、Universal `.dmg`（清理旧 `.dmg` 仅保留最新版于 `releases/`，旧版留在对应 git tag）以及精简清晰的 `README.md` 更新日志。
 6. **README 截图排版与 macOS 26/27 实战约束**
    - **`README.md` 多图并排必须等宽**：使用单个 HTML `<table>` + 显式 `<td width="50%" align="center">` 且保证每张截图像素尺寸完全一致（如 `1260×780`），严禁拆成多个 Markdown 表格，避免 GitHub `table-layout: auto` 按表头字数或加载时序把左右图拉成不同大小。
    - **macOS 26/27 `NavigationSplitView` 布局防顶穿**：`NavigationSplitView` 必须作为根视图，Toast / Loading HUD 一律用 `.overlay` 挂载，各详情主视图必须补齐 `.frame(maxWidth: .infinity, maxHeight: .infinity)`，避免详情页撑爆窗口高度顶穿红绿灯。
    - **真机安装与多渠道通知第一性原理**：`devicectl` 列表必须过滤 Xcode 27 模拟器并执行 6 维准入前置校验；群机器人与多邮箱 SMTP 均强依赖云端分发渠道（发送在线安装链接 + 内嵌二维码，不发大体积 `.ipa` 附件）；钉钉 Markdown 必须使用 `  \n`（两空格+换行）硬换行符。
+7. **100% 原创矢量资产与开源版权合规红线**
+   - 严禁从 `iconfont.cn` 或其他第三方素材站搬运来源不明或非 MIT 兼容的图标、插画、Lottie 文件；严禁直接抄录第三方商业商标 Logo 矢量路径。
+   - 所有渠道徽章、技术栈徽章、空状态插画与微动效必须使用本项目 **100% 原创 SwiftUI 几何矢量 / `Canvas` 资产**（集中维护于 [OriginalArtwork.swift](../../../IPABuilder/IPABuilder/Views/OriginalArtwork.swift)）搭配苹果原生 SF Symbols；内置第三方开源字体（如 Google Fonts `SIL OFL 1.1`）必须使用官方未修改原版，在根目录 [THIRD_PARTY_LICENSES.md](../../../THIRD_PARTY_LICENSES.md) 明确与 MIT 协议边界分离，并将完整版权声明与协议全文（`OFL-LICENSES.txt`）随 `.app/Contents/Resources/` 一并分发。
+   - 性能底线：编译日志必须经由 [BuildLogStore.swift](../../../IPABuilder/IPABuilder/Services/BuildLogStore.swift) 80ms 后台合帧入队；图标与二维码必须经 [MediaCacheService.swift](../../../IPABuilder/IPABuilder/Services/MediaCacheService.swift) 内存缓存；严禁在 SwiftUI 列表 `body` 渲染期同步调用 `FileManager.default.fileExists`（统一走 `FileAvailabilityCache`）。
+8. **第一性原理逐元素逻辑自检（杜绝拍脑袋堆砌）**
+   - 每一个图标、徽章、按钮、数据图表与交互动作都必须有**真实事实依据**且**逻辑自洽**：
+     - 严禁把「原生 iOS」等同于「Swift」（纯 Objective-C 工程绝不显示 Swift 图标），仅在扫描真实检出 `SWIFT_VERSION` 时才展示 Swift 徽章，且避免与相邻标签语义重复；
+     - 趋势图表仅对**同一工程**的可比构建样本生效，严禁把多个不同 App 混在同一条包体曲线里算出假增幅；
+     - 批量队列编排应先入队后由用户显式触发或跟在运行任务之后，绝不在空闲态绕过 Git 代码卫士静默开打；
+     - 在全局资产管家（如删除/导入描述文件）变更本机环境后，必须实时同步关联工程的缓存状态，确保跨页面所见即真实磁盘状态。
 
 ---
 
@@ -72,8 +82,22 @@ description: >-
 1. 对照 [ui-hig-checklist.md](./references/ui-hig-checklist.md) 检查窄屏（`1060×740`）与标准屏（`1280×820`）布局。
 2. 如有视觉结构变动，渲染实际截图（白天 + 夜间、窄窗 + 标准窗）并用图片查看能力逐屏目视验收，确保零溢出、零竖排折字、零异常截断；验收后清理所有 `/tmp` 临时文件。
 
-### 3. 正式版本发布流程（Release Runbook）
-**硬性前置条件**：必须先完成全部测试与审计、向用户汇报变更内容与验证结果，并**获得用户明确同意确认后**，才可执行以下步骤（严禁自主 push 或自主发版）：
+### 3. 发版前强制 3 轮深度巡检机制（Pre-Release 3-Round QA Gate）
+凡进入版本迭代收尾准备发版前，**必须完整执行以下 3 轮递进巡检**（严禁仅重复跑一遍脚本敷衍过关），全部通过后再向用户提交验收报告并申请发版确认：
+1. **第 1 轮 · 逻辑、状态机与并发边界巡检**
+   - 通读本次迭代所有变更的 `Models/`、`Services/` 与关键交互视图，重点排查：跨页状态同步、队列/缓存/移除工程清理、弹窗 Sheet 叠加冲突、旧版 `state.json` 向后兼容、以及线程安全（严禁已废弃非线程安全 API）。
+   - 每发现一处隐患即根治，并在 `IPABuilderTests.swift` 补齐针对性回归单测后跑通 `run_tests.sh`。
+2. **第 2 轮 · 全视图 UI、双模式光学与命中区巡检**
+   - 启用 `/tmp/ipabuilder_ui_audit` 渲染全部页面与弹窗，覆盖 **白天 + 夜间**、**`1060×740` 窄窗 + `1280×820` 标准窗**、**空态 + 满载态**。
+   - 逐屏目视核查：连续曲率圆角与描边一致性、文案截断/异常折行、白天/夜间毛玻璃与控件对比度、以及 `.aspectRatio(contentMode: .fill)` 图片是否用 `Color.clear.overlay(...).clipped().allowsHitTesting(false)` 隔离防止遮挡相邻按钮命中区。
+   - 修复全部 UI 瑕疵后二次截图复查，验收后清理 `/tmp/ipabuilder_ui_audit`。
+3. **第 3 轮 · 隔离 Release 编译、产物资源与法务合规巡检**
+   - 在隔离目录执行 `xcodebuild -project IPABuilder/IPABuilder.xcodeproj -scheme IPABuilder -configuration Release -derivedDataPath /tmp/ipabuilder-release-qa CODE_SIGNING_ALLOWED=NO build` 并立刻清理 `/tmp/ipabuilder-release-qa`，确认 **`Release (-O)` 零编译警告**。
+   - 实测核验 `IPABuilder.app/Contents/Resources/` 内置字体与 `OFL-LICENSES.txt` 等协议文件完整无漏打包，核查 `git status -s` 无临时/隐私文件。
+   - 纯净复跑最终 `bash .agents/skills/ipa-builder-dev/scripts/run_tests.sh`，确认全量单测绿灯 + `ZERO_SWIFT_WARNINGS` + `STATIC_AUDIT_100_CLEAN` + `PRIVACY_AUDIT_100_CLEAN`，汇总交付验收报告给用户拍板。
+
+### 4. 正式版本发布流程（Release Runbook）
+**硬性前置条件**：必须先完成上述 **3 轮深度巡检**、向用户汇报验收报告，并**获得用户明确同意确认后**，才可执行以下步骤（严禁自主 push 或自主发版）：
 1. **升级版本号**：在 `IPABuilder/IPABuilder.xcodeproj/project.xcproj` 同步更新全部 3 个 Target 的 `MARKETING_VERSION`（如 `1.0.4`）与 `CURRENT_PROJECT_VERSION`（递增整数，如 `5`），并同步 `SettingsView.swift` 中的 `appVersionLabel` 回退值。
 2. **运行全量测试与审计**：
    ```bash
@@ -84,11 +108,12 @@ description: >-
    bash .agents/skills/ipa-builder-dev/scripts/build_release_dmg.sh 1.0.4
    ```
    清理 `releases/` 中的旧版本 `.dmg`（旧版本包已永久保存在对应 git tag 中），保持主分支仓库轻量。
-4. **编写 Release Notes 与更新 `README.md`**：
-   - 新增 `docs/release-notes/v<ver>.md` 精简准确的中文版本发布说明（供 GitHub Actions 自动写入 GitHub Release 正文）。
-   - 更新 `README.md` 顶部下载徽章与下载链接指向 `https://github.com/codertj93/IPA-Builder/releases/download/v<ver>/IPABuilder-v<ver>-macOS.dmg` 及 `/releases/latest`。
-   - 在 `## 更新日志` 顶部追加一行精简准确的当前版本变更摘要；保持整个 README 精炼、面向产品能力，杜绝冗余实现细节。
-   - 若核心界面有显著变化，用 `touch /tmp/ipabuilder_render_docs` 配合 `testGenerateDocsScreenshotsWhenRequested` 刷新 `docs/assets/` 截图并目视确认后删除临时标记文件。
+4. **编写 Release Notes 与同步最新 `README.md` / 截图**：
+   - 新增 `docs/release-notes/v<ver>.md` 中文版本发布说明（供 GitHub Actions 自动写入 GitHub Release 正文）：**内容必须正确、精简、直击用户可感知的变更，严禁废话文学与冗余堆砌**。
+   - **同步保持 `README.md` 与 `docs/assets/` 截图为最新版本**：
+     - 更新顶部下载徽章与下载链接指向 `v<ver>` 与 `/releases/latest`，更新核心能力描述覆盖新特性；
+     - 在 `## 更新日志` 顶部追加精简准确的一行版本摘要（杜绝长篇流水账与废话）；
+     - 每次发版如涉及界面/视觉/新增核心页面改动，**必须**用 `touch /tmp/ipabuilder_render_docs` 配合 `testGenerateDocsScreenshotsWhenRequested` 刷新 `docs/assets/` 全部等宽截图（统一 `1260×780`）并逐张目视确认后删除临时标记文件。
 5. **提交与推送（须已获用户明确确认）**：
    - 检查 `git status -s` 确认无临时文件、无隐私泄露。
    - 仅在用户明确确认同意推送/发版后，使用极简规范的提交信息（≤ 40 字，如 `release: v<ver> (Build <n>)`）提交，创建带注释标签 `git tag -a v<ver> -m "IPA Builder v<ver>"`，推送 `origin main` 与 `origin v<ver>`。

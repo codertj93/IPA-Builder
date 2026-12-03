@@ -68,6 +68,9 @@ struct IPAInspectorView: View {
             .padding(22)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            store.refreshHistoryFileAvailability()
+        }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedIPA(providers)
         }
@@ -81,14 +84,12 @@ struct IPAInspectorView: View {
     private var emptyDropCard: some View {
         SurfaceCard(padding: 42) {
             VStack(spacing: 16) {
-                Image(systemName: "magnifyingglass.circle.fill")
-                    .font(.system(size: 52))
-                    .foregroundStyle(Color.accentColor)
+                IPADropZoneArtwork(isTargeted: isDropTargeted, accent: store.accentPalette.color)
 
                 Text("IPA 静态体检仪")
                     .font(AppFont.heroTitle)
 
-                Text("拖入任意 .ipa 文件，秒级透视签名证书、描述文件有效期、测试设备 UDID 白名单、CPU 架构与包体积分布")
+                Text("拖入 .ipa 文件，快速查看签名证书、描述文件、设备白名单、架构与包体分布")
                     .font(AppFont.body)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -107,8 +108,7 @@ struct IPAInspectorView: View {
                     .controlSize(.large)
 
                     if let latestIPA = store.buildHistory.first(where: { rec in
-                        guard let path = rec.ipaPath else { return false }
-                        return FileManager.default.fileExists(atPath: path)
+                        store.fileAvailability.exists(atPath: rec.ipaPath)
                     }),
                        let path = latestIPA.ipaPath {
                         Button {
@@ -146,22 +146,24 @@ struct IPAInspectorView: View {
     private func inspectionHeaderCard(result: IPAInspectionResult) -> some View {
         SurfaceCard(padding: 20) {
             HStack(alignment: .center, spacing: 18) {
-                Group {
-                    if let data = result.extractedIconData, let nsImg = NSImage(data: data) {
-                        Image(nsImage: nsImg)
-                            .resizable()
-                            .interpolation(.high)
-                            .scaledToFill()
-                    } else {
-                        ProjectAppIconView(iconPath: nil, fallbackTitle: result.appName, size: 68)
+                Color.clear
+                    .overlay {
+                        if let data = result.extractedIconData, let nsImg = NSImage(data: data) {
+                            Image(nsImage: nsImg)
+                                .resizable()
+                                .interpolation(.high)
+                                .scaledToFill()
+                        } else {
+                            ProjectAppIconView(iconPath: nil, fallbackTitle: result.appName, size: 68)
+                        }
                     }
-                }
-                .frame(width: 68, height: 68)
-                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                )
+                    .frame(width: 68, height: 68)
+                    .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: AppStroke.hairline)
+                    )
+                    .allowsHitTesting(false)
 
                 VStack(alignment: .leading, spacing: 7) {
                     Text(result.appName)
@@ -195,7 +197,7 @@ struct IPAInspectorView: View {
                     }
                 }
 
-                Spacer()
+                Spacer(minLength: 10)
 
                 VStack(alignment: .trailing, spacing: 8) {
                     if result.profileType == .appStore {
@@ -205,6 +207,7 @@ struct IPAInspectorView: View {
                         }
                         .buttonStyle(.bordered)
                         .disabled(true)
+                        .fixedSize()
                         .help("App Store / TestFlight 签名包受苹果系统限制无法直接安装到真机，请通过 TestFlight 分发")
                     } else {
                         Button {
@@ -218,12 +221,13 @@ struct IPAInspectorView: View {
                                 .font(AppFont.bodyMedium)
                         }
                         .buttonStyle(.borderedProminent)
+                        .fixedSize()
                     }
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         let comparableHistory = store.buildHistory.filter { rec in
                             guard let p = rec.ipaPath, p != result.ipaPath else { return false }
-                            return FileManager.default.fileExists(atPath: p)
+                            return store.fileAvailability.exists(atPath: p)
                         }
                         Menu {
                             Button {
@@ -260,6 +264,7 @@ struct IPAInspectorView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .fixedSize()
 
                         Button {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: result.ipaPath)])
@@ -269,8 +274,22 @@ struct IPAInspectorView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .fixedSize()
+
+                        Button {
+                            udidSearchText = ""
+                            store.clearIPAInspection()
+                        } label: {
+                            Label("清空", systemImage: "xmark.circle")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("清空当前体检结果并返回拖入页面（不会删除原 IPA 文件）")
                     }
                 }
+                .layoutPriority(1)
             }
         }
     }
@@ -308,7 +327,7 @@ struct IPAInspectorView: View {
                             .foregroundStyle(.secondary)
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(diff.formattedIPADelta)
-                                .font(.system(size: 18, weight: .bold, design: .monospaced))
+                                .font(AppFont.code(18, weight: .bold))
                                 .foregroundStyle(ipaTint)
                             StatusPill(text: diff.formattedIPAPercent, tint: ipaTint)
                         }
@@ -318,7 +337,11 @@ struct IPAInspectorView: View {
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(ipaTint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                    .background(ipaTint.opacity(0.08), in: RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                            .strokeBorder(ipaTint.opacity(0.20), lineWidth: AppStroke.hairline)
+                    )
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text("解包后 .app 体积变化")
@@ -326,7 +349,7 @@ struct IPAInspectorView: View {
                             .foregroundStyle(.secondary)
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(diff.formattedUncompressedDelta)
-                                .font(.system(size: 18, weight: .bold, design: .monospaced))
+                                .font(AppFont.code(18, weight: .bold))
                                 .foregroundStyle(rawTint)
                             StatusPill(text: diff.formattedUncompressedPercent, tint: rawTint)
                         }
@@ -336,7 +359,11 @@ struct IPAInspectorView: View {
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(rawTint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                    .background(rawTint.opacity(0.08), in: RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                            .strokeBorder(rawTint.opacity(0.20), lineWidth: AppStroke.hairline)
+                    )
                 }
 
                 // 模块体积增减 Top 榜
@@ -418,8 +445,8 @@ struct IPAInspectorView: View {
         SurfaceCard {
             VStack(alignment: .leading, spacing: 13) {
                 SectionHeaderRow(
-                    title: "签名证书与内嵌描述文件",
-                    subtitle: "直接解析自 IPA 内的 codesign 与 embedded.mobileprovision",
+                    title: "签名与描述文件",
+                    subtitle: "解析自 codesign 与 embedded.mobileprovision",
                     icon: "checkmark.seal.fill"
                 ) {
                     if let type = result.profileType {
@@ -521,9 +548,9 @@ struct IPAInspectorView: View {
 
                             GeometryReader { geo in
                                 ZStack(alignment: .leading) {
-                                    RoundedRectangle(cornerRadius: 3)
+                                    Capsule(style: .continuous)
                                         .fill(Color.primary.opacity(0.07))
-                                    RoundedRectangle(cornerRadius: 3)
+                                    Capsule(style: .continuous)
                                         .fill(Color.accentColor.opacity(0.85))
                                         .frame(width: max(4, geo.size.width * min(1.0, seg.ratio)))
                                 }
@@ -608,7 +635,11 @@ struct IPAInspectorView: View {
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
-                            .background((included ? Color.green : Color.red).opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                            .background((included ? Color.green : Color.red).opacity(0.07), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                                    .strokeBorder((included ? Color.green : Color.red).opacity(0.20), lineWidth: AppStroke.hairline)
+                            )
                         }
                     }
                 }
@@ -627,7 +658,11 @@ struct IPAInspectorView: View {
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(((exactMatched || !filtered.isEmpty) ? Color.green : Color.red).opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                    .background(((exactMatched || !filtered.isEmpty) ? Color.green : Color.red).opacity(0.09), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                            .strokeBorder(((exactMatched || !filtered.isEmpty) ? Color.green : Color.red).opacity(0.22), lineWidth: AppStroke.hairline)
+                    )
                 }
 
                 Divider()
@@ -641,7 +676,7 @@ struct IPAInspectorView: View {
                             .font(AppFont.monoSmall)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6))
+                            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: AppRadius.badge, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
@@ -662,7 +697,7 @@ struct IPAInspectorView: View {
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeaderRow(
                     title: "内嵌权限与能力声明",
-                    subtitle: "按 IPA 包内实际解析结果展示",
+                    subtitle: "包内权限声明、系统能力与 URL Schemes",
                     icon: "lock.shield.fill"
                 )
                 Divider()

@@ -5,11 +5,17 @@ import AppKit
 struct IPABuilderApp: App {
     @State private var store = AppStore()
 
+    init() {
+        AppTypography.registerBundledFonts()
+    }
+
     var body: some Scene {
         WindowGroup("IPA Builder") {
             ContentView(store: store)
                 .frame(minWidth: 1060, minHeight: 700)
         }
+        .windowStyle(.titleBar)
+        .windowToolbarStyle(.unified)
         .defaultSize(width: 1280, height: 820)
         .commands {
             CommandGroup(replacing: .newItem) {
@@ -44,6 +50,9 @@ struct IPABuilderApp: App {
                 Button("快捷命令面板...") { store.showCommandPalette = true }
                     .keyboardShortcut("k", modifiers: [.command])
 
+                Button("多任务批量打包队列...") { store.showBuildQueueSheet = true }
+                    .keyboardShortcut("q", modifiers: [.command, .shift])
+
                 Divider()
 
                 Button("返回上一页") { store.goBack() }
@@ -65,10 +74,12 @@ struct IPABuilderApp: App {
                 Divider()
                 Button("IPA 体检仪") { store.navigate(to: .ipaInspector) }
                     .keyboardShortcut("4", modifiers: [.command])
-                Button("分发与通知") { store.navigate(to: .distribute) }
+                Button("证书与描述文件") { store.navigate(to: .signingAssets) }
                     .keyboardShortcut("5", modifiers: [.command])
-                Button("环境与设置") { store.navigate(to: .settings) }
+                Button("分发与通知") { store.navigate(to: .distribute) }
                     .keyboardShortcut("6", modifiers: [.command])
+                Button("环境与设置") { store.navigate(to: .settings) }
+                    .keyboardShortcut("7", modifiers: [.command])
                 Divider()
                 Button("检查软件更新...") {
                     Task { await store.checkForUpdates(userInitiated: true) }
@@ -80,6 +91,21 @@ struct IPABuilderApp: App {
                     Button(mode.title) {
                         store.themeMode = mode
                     }
+                }
+                Divider()
+                ForEach(AppAccentPalette.allCases) { palette in
+                    Button("强调色：\(palette.title)") {
+                        store.accentPalette = palette
+                    }
+                }
+                Divider()
+                ForEach(AppBackdropStyle.builtInPresets) { style in
+                    Button("背景图：\(style.title)") {
+                        store.backdropStyle = style
+                    }
+                }
+                Button("更换自定义背景图...") {
+                    store.presentChooseCustomBackdropPanel()
                 }
             }
         }
@@ -110,7 +136,7 @@ struct IPABuilderApp: App {
                             ClipboardHelper.copy(link)
                         }
                     }
-                    if let ipa = last.ipaPath, FileManager.default.fileExists(atPath: ipa) {
+                    if let ipa = last.ipaPath, store.fileAvailability.exists(atPath: ipa) {
                         Button("在 Finder 中显示最新 IPA") {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: ipa)])
                         }

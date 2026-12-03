@@ -43,7 +43,7 @@ struct BuildHistoryView: View {
                     Text("IPA 产物库与构建历史 (\(records.count))")
                         .font(AppFont.pageTitle)
                     let vaultSize = FormatHelper.bytes(store.toolchainInfo.managedVaultSizeBytes)
-                    Text("软件沙盒目录统一归档 · 当前占用 \(vaultSize) · 支持导出、直装与补传")
+                    Text("统一归档于沙盒目录 · 当前占用 \(vaultSize)")
                         .font(AppFont.secondary)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -130,10 +130,8 @@ struct BuildHistoryView: View {
 
                 Spacer(minLength: 8)
 
-                TextField("搜索文件名、版本或分支...", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
-                    .frame(minWidth: 160, maxWidth: 230)
+                AppGlassSearchField(placeholder: "搜索文件名、版本或分支...", text: $searchText)
+                    .frame(minWidth: 180, maxWidth: 250)
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 12)
@@ -147,9 +145,9 @@ struct BuildHistoryView: View {
                         .font(.system(size: 34))
                         .foregroundStyle(.tertiary)
                     Text("暂无归档的 IPA 产物")
-                        .font(.system(size: 15, weight: .semibold))
-                    Text("打包完成后，规范命名的 IPA 会自动归档至软件专属沙盒目录，支持随时导出、查看日志或扫码分发。")
-                        .font(.system(size: 12))
+                        .font(AppFont.sectionTitle)
+                    Text("打包完成的 IPA 与 dSYM 将自动归档于此，支持导出、真机安装与补传分发。")
+                        .font(AppFont.captionRegular)
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
@@ -157,6 +155,12 @@ struct BuildHistoryView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 12) {
+                        BuildTrendChartsCard(
+                            records: records,
+                            accent: store.accentPalette.color,
+                            secondaryAccent: store.accentPalette.secondaryGradientColor
+                        )
+
                         ForEach(records) { record in
                             historyRowCard(record: record)
                         }
@@ -166,11 +170,14 @@ struct BuildHistoryView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            store.refreshHistoryFileAvailability()
+        }
         .sheet(item: $inspectingLogRecord) { rec in
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("构建日志 · \(rec.ipaFileName)")
-                        .font(.system(size: 15, weight: .bold))
+                        .font(AppFont.display(15, weight: .bold))
                     Spacer()
                     Button("复制日志") {
                         ClipboardHelper.copy(rec.logSnippet)
@@ -182,12 +189,16 @@ struct BuildHistoryView: View {
                 Divider()
                 ScrollView {
                     Text(rec.logSnippet.isEmpty ? "无日志内容" : rec.logSnippet)
-                        .font(.system(size: 11.5, design: .monospaced))
+                        .font(AppFont.code(11.5))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(10)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.09), lineWidth: AppStroke.hairline)
+                )
             }
             .padding(20)
             .frame(width: 720, height: 500)
@@ -199,10 +210,10 @@ struct BuildHistoryView: View {
             if let link = qrPreviewURL {
                 VStack(spacing: 14) {
                     Text("扫码安装测试包")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(AppFont.display(16, weight: .bold))
                     QRCodeImageView(content: link, size: 190)
                     Text(link)
-                        .font(.system(size: 11.5, design: .monospaced))
+                        .font(AppFont.code(11.5))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                     HStack {
@@ -280,14 +291,14 @@ struct BuildHistoryView: View {
             default: return .secondary
             }
         }()
-        let fileExists = record.ipaPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+        let fileExists = store.fileAvailability.exists(atPath: record.ipaPath)
 
         return SurfaceCard(padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 8) {
                     StatusPill(text: record.status.title, tint: statusTint)
                     Text(record.ipaPath != nil ? record.ipaFileName : "\(record.projectName) v\(record.version)")
-                        .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                        .font(AppFont.code(13, weight: .semibold))
                         .lineLimit(1)
                         .truncationMode(.middle)
                     StatusPill(text: "v\(record.version) (\(record.buildNumber))", tint: .secondary)
@@ -318,7 +329,7 @@ struct BuildHistoryView: View {
                         .lineLimit(2)
                         .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 7))
+                        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
                 }
 
                 if let err = record.errorSummary, !err.isEmpty {
@@ -355,7 +366,11 @@ struct BuildHistoryView: View {
                                     .font(.system(size: 11.5))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 4)
-                                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+                                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: AppStroke.hairline)
+                                    )
                                 }
                             }
                         }
@@ -373,7 +388,7 @@ struct BuildHistoryView: View {
                                     .foregroundStyle(botOut.succeeded ? Color.secondary : Color.orange)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 4)
-                                    .background((botOut.succeeded ? Color.primary : Color.orange).opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+                                    .background((botOut.succeeded ? Color.primary : Color.orange).opacity(0.07), in: RoundedRectangle(cornerRadius: AppRadius.badge, style: .continuous))
                                 }
                                 ForEach(record.emailOutcomes) { emailOut in
                                     HStack(spacing: 4) {
@@ -386,7 +401,7 @@ struct BuildHistoryView: View {
                                     .foregroundStyle(emailOut.succeeded ? Color.secondary : Color.orange)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 4)
-                                    .background((emailOut.succeeded ? Color.blue : Color.orange).opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+                                    .background((emailOut.succeeded ? Color.blue : Color.orange).opacity(0.07), in: RoundedRectangle(cornerRadius: AppRadius.badge, style: .continuous))
                                 }
                             }
                         }
@@ -426,7 +441,7 @@ struct BuildHistoryView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
 
-                            if let dsym = record.dsymZipPath, FileManager.default.fileExists(atPath: dsym) {
+                            if let dsym = record.dsymZipPath, store.fileAvailability.exists(atPath: dsym) {
                                 Button {
                                     store.exportDSYM(at: dsym)
                                 } label: {
@@ -498,7 +513,7 @@ struct BuildHistoryView: View {
 
                     Spacer(minLength: 6)
 
-                    let dsymExists = record.dsymZipPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+                    let dsymExists = store.fileAvailability.exists(atPath: record.dsymZipPath)
                     Menu {
                         Button("仅移除历史记录（保留沙盒文件）") {
                             store.deleteHistoryRecord(id: record.id, deleteFile: false)
@@ -564,7 +579,11 @@ struct BuildHistoryView: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(10)
-                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                            .strokeBorder(Color.orange.opacity(0.22), lineWidth: AppStroke.hairline)
+                    )
                 } else {
                     FlowLayout(spacing: 8) {
                         ForEach(compatibleDists) { dist in
@@ -581,9 +600,10 @@ struct BuildHistoryView: View {
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 6)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 8)
+                                    RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
                                         .fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05))
                                 )
+                                .interactiveGlassBorder(isSelected: selected, cornerRadius: AppRadius.control)
                                 .foregroundStyle(selected ? Color.accentColor : Color.primary)
                             }
                             .buttonStyle(.plain)
@@ -614,9 +634,10 @@ struct BuildHistoryView: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 8)
+                                    RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
                                         .fill(selected ? Color.green.opacity(0.15) : Color.primary.opacity(0.05))
                                 )
+                                .interactiveGlassBorder(isSelected: selected, cornerRadius: AppRadius.control, accent: .green)
                                 .foregroundStyle(selected ? Color.green : Color.primary)
                             }
                             .buttonStyle(.plain)
@@ -649,9 +670,10 @@ struct BuildHistoryView: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 8)
+                                    RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
                                         .fill(selected ? Color.blue.opacity(0.15) : Color.primary.opacity(0.05))
                                 )
+                                .interactiveGlassBorder(isSelected: selected, cornerRadius: AppRadius.control, accent: .blue)
                                 .foregroundStyle(selected ? Color.blue : Color.primary)
                             }
                             .buttonStyle(.plain)
@@ -668,7 +690,11 @@ struct BuildHistoryView: View {
                     .frame(height: 76)
                     .padding(5)
                     .scrollContentBackground(.hidden)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.09), lineWidth: AppStroke.hairline)
+                    )
             }
 
             if store.isRedistributing {

@@ -165,7 +165,11 @@ struct GitBranchSwitcherSheet: View {
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.red.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                .background(Color.red.opacity(0.09), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                        .strokeBorder(Color.red.opacity(0.22), lineWidth: AppStroke.hairline)
+                )
             }
 
             Divider()
@@ -267,11 +271,15 @@ struct GitBranchSwitcherSheet: View {
                 }
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7))
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: AppRadius.badge, style: .continuous))
             }
         }
         .padding(11)
-        .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+        .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                .strokeBorder(tint.opacity(0.22), lineWidth: AppStroke.hairline)
+        )
     }
 
     private func branchSection(title: String, items: [GitBranchItem]) -> some View {
@@ -322,13 +330,10 @@ struct GitBranchSwitcherSheet: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
                             .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.03))
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.2)
-                    )
+                    .interactiveGlassBorder(isSelected: isSelected, cornerRadius: AppRadius.input)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -493,7 +498,7 @@ struct PreBuildGitAlertSheet: View {
                             }
                             .padding(9)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+                            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
                         }
                     }
                 }
@@ -507,7 +512,11 @@ struct PreBuildGitAlertSheet: View {
                     }
                     .padding(11)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+                    .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                            .strokeBorder(Color.green.opacity(0.22), lineWidth: AppStroke.hairline)
+                    )
                 }
             }
 
@@ -578,7 +587,11 @@ struct PreBuildGitAlertSheet: View {
                 .fixedSize()
         }
         .padding(11)
-        .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
+        .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                .strokeBorder(tint.opacity(0.20), lineWidth: AppStroke.hairline)
+        )
     }
 
     private func runPullLatest() async {

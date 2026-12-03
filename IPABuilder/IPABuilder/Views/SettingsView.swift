@@ -9,18 +9,100 @@ struct SettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                // 1. 外观主题设置（白天 / 夜间 / 跟随系统）
+                // 1. 外观主题、强调色与窗口毛玻璃背景设置
                 SurfaceCard {
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 14) {
                         SectionHeaderRow(
-                            title: "外观与主题设置",
-                            subtitle: "支持白天、夜间以及跟随 macOS 系统外观自动切换",
+                            title: "外观与主题",
+                            subtitle: "明暗外观、强调色与窗口毛玻璃背景",
                             icon: "paintbrush.fill"
-                        )
+                        ) {
+                            Button {
+                                store.resetAppearanceToDefault()
+                            } label: {
+                                Label("恢复默认", systemImage: "arrow.counterclockwise")
+                                    .font(AppFont.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!store.hasCustomAppearanceSettings)
+                            .fixedSize()
+                            .help("一键重置为默认外观（跟随系统 · 深海蓝 · 极光流云）")
+                        }
                         Divider()
                         HStack(spacing: 12) {
                             ForEach(AppThemeMode.allCases) { mode in
                                 themeCard(mode: mode)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("界面强调色")
+                                .font(AppFont.caption)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 10) {
+                                ForEach(AppAccentPalette.allCases) { palette in
+                                    accentPaletteCard(palette: palette)
+                                }
+                            }
+                        }
+
+                        Divider()
+
+                        // 窗口背景图与毛玻璃融合质感（默认门面「极光流云」，支持自由替换自定义图片）
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(alignment: .center, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("窗口背景与毛玻璃")
+                                        .font(AppFont.bodySemibold)
+                                    Text("选择内置流光壁纸或本地图片，与毛玻璃卡片自然融合")
+                                        .font(AppFont.captionRegular)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                                HStack(spacing: 7) {
+                                    if store.customBackdropPath != nil {
+                                        Button("移除图片") {
+                                            store.clearCustomBackdrop()
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .fixedSize()
+                                    }
+                                    Button {
+                                        store.presentChooseCustomBackdropPanel()
+                                    } label: {
+                                        Label(store.customBackdropPath == nil ? "上传自定义背景" : "更换背景图", systemImage: "photo.badge.plus")
+                                            .font(AppFont.caption)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .fixedSize()
+                                }
+                            }
+                            .zIndex(2)
+
+                            HStack(spacing: 10) {
+                                ForEach(AppBackdropStyle.builtInPresets) { style in
+                                    backdropCard(style: style)
+                                }
+                                customBackdropCard
+                            }
+
+                            if store.backdropStyle.usesGlassSurface && store.backdropStyle != .customImage {
+                                HStack(spacing: 12) {
+                                    Toggle("动态流光动画", isOn: $store.animateBackdrop)
+                                        .toggleStyle(.switch)
+                                        .controlSize(.small)
+                                        .font(AppFont.caption)
+                                        .fixedSize()
+                                    Text("60fps Metal 流体光影，通透毛玻璃默认自动融合")
+                                        .font(AppFont.captionRegular)
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                }
+                                .padding(.top, 2)
                             }
                         }
                     }
@@ -30,8 +112,8 @@ struct SettingsView: View {
                 SurfaceCard {
                     VStack(alignment: .leading, spacing: 12) {
                         SectionHeaderRow(
-                            title: "软件沙盒产物存储库",
-                            subtitle: "所有打包生成的 IPA 与 dSYM 均统一归档于此，整洁隔离且可随时导出或智能清理",
+                            title: "沙盒产物存储库",
+                            subtitle: "统一归档 IPA 与 dSYM，不污染工程源码目录",
                             icon: "archivebox.fill"
                         ) {
                             HStack(spacing: 8) {
@@ -73,8 +155,8 @@ struct SettingsView: View {
                 SurfaceCard {
                     VStack(alignment: .leading, spacing: 12) {
                         SectionHeaderRow(
-                            title: "安全凭证与团队协作配置",
-                            subtitle: "敏感 API Key、机器人加签密钥与 SMTP 授权码采用本机 AES-256-GCM 独立加密托管（免钥匙串反复弹窗）",
+                            title: "安全凭证与团队协作",
+                            subtitle: "凭证经本机 AES-256-GCM 加密托管，支持脱敏导出与团队共享",
                             icon: "key.fill"
                         ) {
                             StatusPill(text: "AES-256 加密托管", icon: "lock.shield.fill", tint: .green)
@@ -187,7 +269,7 @@ struct SettingsView: View {
                                     .buttonStyle(.plain)
                                 }
                             }
-                            Text("纯原生 SwiftUI 构建，支持原生/Flutter/React Native 工程动态体检、自动与手动证书签名、dSYM 自动归档、真机一键安装与主流办公群机器人推送。")
+                            Text("原生 macOS iOS 工程体检、签名资产管理、多类型打包队列与多渠道分发工作台。")
                                 .font(AppFont.secondary)
                                 .foregroundStyle(.secondary)
                         }
@@ -225,12 +307,12 @@ struct SettingsView: View {
         } label: {
             VStack(spacing: 8) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
                         .fill(previewBackground(for: mode))
                         .frame(height: 52)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.11), lineWidth: AppStroke.hairline)
                         )
                     Image(systemName: mode.iconName)
                         .font(.system(size: 19, weight: .semibold))
@@ -240,23 +322,221 @@ struct SettingsView: View {
                     if isSelected {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 11))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(store.accentPalette.color)
                     }
                     Text(mode.title)
-                        .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                        .font(AppFont.ui(13, weight: isSelected ? .semibold : .regular))
                         .foregroundStyle(.primary)
                 }
             }
             .padding(10)
             .frame(maxWidth: .infinity)
             .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.03))
+                ElevatedInnerWellBackground(
+                    cornerRadius: AppRadius.innerCard,
+                    isSelected: isSelected,
+                    accent: store.accentPalette.color
+                )
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(0.08), lineWidth: isSelected ? 1.5 : 1)
+            .interactiveGlassBorder(
+                isSelected: isSelected,
+                cornerRadius: AppRadius.innerCard,
+                accent: store.accentPalette.color,
+                secondaryAccent: store.accentPalette.secondaryGradientColor
             )
+            .contentShape(RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func accentPaletteCard(palette: AppAccentPalette) -> some View {
+        let isSelected = store.accentPalette == palette
+        return Button {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                store.accentPalette = palette
+            }
+        } label: {
+            VStack(spacing: 6) {
+                ZStack {
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: [palette.color, palette.secondaryGradientColor],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 28, height: 28)
+                        .shadow(color: palette.color.opacity(0.32), radius: 5, x: 0, y: 2)
+
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                }
+
+                Text(palette.title)
+                    .font(AppFont.ui(12, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? palette.color : .primary)
+                    .lineLimit(1)
+            }
+            .padding(.vertical, 9)
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity)
+            .background(
+                ElevatedInnerWellBackground(
+                    cornerRadius: AppRadius.innerCard,
+                    isSelected: isSelected,
+                    accent: palette.color
+                )
+            )
+            .interactiveGlassBorder(
+                isSelected: isSelected,
+                cornerRadius: AppRadius.innerCard,
+                accent: palette.color,
+                secondaryAccent: palette.secondaryGradientColor
+            )
+            .contentShape(RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func backdropCard(style: AppBackdropStyle) -> some View {
+        let isSelected = store.backdropStyle == style
+        return Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                store.backdropStyle = style
+            }
+        } label: {
+            VStack(spacing: 6) {
+                ZStack(alignment: .topTrailing) {
+                    BackdropThumbnailView(
+                        style: style,
+                        accentPalette: store.accentPalette,
+                        customImagePath: nil
+                    )
+                    .frame(height: 52)
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: AppStroke.hairline)
+                    )
+
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white, store.accentPalette.color)
+                            .padding(4)
+                    }
+                }
+
+                VStack(spacing: 1) {
+                    Text(style.title)
+                        .font(AppFont.ui(12, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? store.accentPalette.color : .primary)
+                        .lineLimit(1)
+                    Text(style.subtitle)
+                        .font(AppFont.ui(10.8))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(7)
+            .frame(maxWidth: .infinity)
+            .background(
+                ElevatedInnerWellBackground(
+                    cornerRadius: AppRadius.innerCard,
+                    isSelected: isSelected,
+                    accent: store.accentPalette.color
+                )
+            )
+            .interactiveGlassBorder(
+                isSelected: isSelected,
+                cornerRadius: AppRadius.innerCard,
+                accent: store.accentPalette.color,
+                secondaryAccent: store.accentPalette.secondaryGradientColor
+            )
+            .contentShape(RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var customBackdropCard: some View {
+        let isSelected = store.backdropStyle == .customImage
+        let hasCustom = store.customBackdropPath != nil
+        return Button {
+            if hasCustom && !isSelected {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    store.backdropStyle = .customImage
+                }
+            } else {
+                store.presentChooseCustomBackdropPanel()
+            }
+        } label: {
+            VStack(spacing: 6) {
+                ZStack {
+                    if hasCustom {
+                        BackdropThumbnailView(
+                            style: .customImage,
+                            accentPalette: store.accentPalette,
+                            customImagePath: store.customBackdropPath
+                        )
+                    } else {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.primary.opacity(0.04))
+                        VStack(spacing: 3) {
+                            Image(systemName: "photo.badge.plus")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(store.accentPalette.color)
+                        }
+                    }
+                }
+                .frame(height: 52)
+                .clipShape(RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                        .strokeBorder(
+                            hasCustom ? Color.primary.opacity(0.12) : store.accentPalette.color.opacity(0.38),
+                            style: hasCustom ? StrokeStyle(lineWidth: AppStroke.hairline) : StrokeStyle(lineWidth: 0.9, dash: [4, 3])
+                        )
+                )
+                .overlay(alignment: .topTrailing) {
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white, store.accentPalette.color)
+                            .padding(4)
+                    }
+                }
+
+                VStack(spacing: 1) {
+                    Text("自定义壁纸")
+                        .font(AppFont.ui(12, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? store.accentPalette.color : .primary)
+                        .lineLimit(1)
+                    Text(hasCustom ? (isSelected ? "点击更换" : "已导入图片") : "点击选择")
+                        .font(AppFont.ui(10.8))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(7)
+            .frame(maxWidth: .infinity)
+            .background(
+                ElevatedInnerWellBackground(
+                    cornerRadius: AppRadius.innerCard,
+                    isSelected: isSelected,
+                    accent: store.accentPalette.color
+                )
+            )
+            .interactiveGlassBorder(
+                isSelected: isSelected,
+                cornerRadius: AppRadius.innerCard,
+                accent: store.accentPalette.color,
+                secondaryAccent: store.accentPalette.secondaryGradientColor
+            )
+            .contentShape(RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -281,8 +561,8 @@ struct SettingsView: View {
     }
 
     private var appVersionLabel: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.5"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "6"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.6"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7"
         return "v\(short) (\(build))"
     }
 

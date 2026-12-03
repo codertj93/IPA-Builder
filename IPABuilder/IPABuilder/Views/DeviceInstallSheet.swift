@@ -60,7 +60,11 @@ struct DeviceInstallSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(10)
-                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.22), lineWidth: AppStroke.hairline)
+                )
             } else if let policy = installPolicy, policy.isProfileExpired {
                 HStack(spacing: 8) {
                     Image(systemName: "xmark.octagon.fill")
@@ -70,7 +74,11 @@ struct DeviceInstallSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(10)
-                .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+                .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                        .strokeBorder(Color.red.opacity(0.22), lineWidth: AppStroke.hairline)
+                )
             } else if let policy = installPolicy {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.shield.fill")
@@ -88,7 +96,11 @@ struct DeviceInstallSheet: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.green.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                .background(Color.green.opacity(0.07), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                        .strokeBorder(Color.green.opacity(0.20), lineWidth: AppStroke.hairline)
+                )
             }
 
             Divider()
@@ -202,7 +214,11 @@ struct DeviceInstallSheet: View {
                                 }
                             }
                             .padding(11)
-                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: AppStroke.hairline)
+                            )
                             .opacity(eligibility.canInstall ? 1.0 : 0.78)
                         }
                     }
@@ -220,7 +236,11 @@ struct DeviceInstallSheet: View {
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background((lastResultSucceeded ? Color.green : Color.red).opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                .background((lastResultSucceeded ? Color.green : Color.red).opacity(0.09), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                        .strokeBorder((lastResultSucceeded ? Color.green : Color.red).opacity(0.22), lineWidth: AppStroke.hairline)
+                )
             }
 
             Divider()

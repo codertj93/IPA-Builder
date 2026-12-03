@@ -69,13 +69,10 @@ struct VaultPruneSheet: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)
                         .background(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
                                 .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04))
                         )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1)
-                        )
+                        .interactiveGlassBorder(isSelected: isSelected, cornerRadius: AppRadius.control)
                     }
                     .buttonStyle(.plain)
                 }
@@ -104,7 +101,11 @@ struct VaultPruneSheet: View {
                 Spacer()
             }
             .padding(11)
-            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: AppStroke.hairline)
+            )
 
             Divider()
 
