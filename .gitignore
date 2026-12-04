@@ -30,6 +30,7 @@ dist/
 !releases/*.dmg
 *.pkg
 *.zip
+!releases/*.zip
 
 # Secrets, Signing Keys & Private Configs (Never commit!)
 *.p8

@@ -14,9 +14,13 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: publish-release-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   publish-release:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -36,44 +40,52 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Resolved tag: ${TAG}"
 
-      - name: Prepare macOS Release Assets (.dmg + .zip + SHA256SUMS.txt)
+      - name: Prepare & Verify Release Assets (.dmg + .zip + SHA256SUMS.txt)
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          DMG_SRC="releases/IPABuilder-${TAG}-macOS.dmg"
+          DMG_NAME="IPABuilder-${TAG}-macOS.dmg"
+          ZIP_NAME="IPABuilder-${TAG}-macOS.zip"
           OUT_DIR="${RUNNER_TEMP}/release-assets"
-          MOUNT_DIR="${RUNNER_TEMP}/dmg-mount"
-          rm -rf "$OUT_DIR" "$MOUNT_DIR"
-          mkdir -p "$OUT_DIR" "$MOUNT_DIR"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
 
-          if [ -f "$DMG_SRC" ]; then
-            cp "$DMG_SRC" "${OUT_DIR}/IPABuilder-${TAG}-macOS.dmg"
-          elif git cat-file -e "${TAG}:${DMG_SRC}" 2>/dev/null; then
-            git show "${TAG}:${DMG_SRC}" > "${OUT_DIR}/IPABuilder-${TAG}-macOS.dmg"
+          fetch_asset() {
+            local rel_path="$1"
+            local dst_path="$2"
+            if git cat-file -e "${TAG}:${rel_path}" 2>/dev/null; then
+              git show "${TAG}:${rel_path}" > "$dst_path"
+              return 0
+            elif [ -f "$rel_path" ]; then
+              cp "$rel_path" "$dst_path"
+              return 0
+            fi
+            return 1
+          }
+
+          if ! fetch_asset "releases/${DMG_NAME}" "${OUT_DIR}/${DMG_NAME}"; then
+            echo "ERROR: Expected release DMG not found at releases/${DMG_NAME}"
+            exit 1
+          fi
+
+          if ! fetch_asset "releases/${ZIP_NAME}" "${OUT_DIR}/${ZIP_NAME}"; then
+            echo "ERROR: Expected macOS ditto ZIP not found at releases/${ZIP_NAME} (run build_release_dmg.sh locally first)"
+            exit 1
+          fi
+
+          if fetch_asset "releases/SHA256SUMS.txt" "${OUT_DIR}/SHA256SUMS.txt"; then
+            echo "Verifying precomputed SHA256SUMS.txt..."
+            (
+              cd "$OUT_DIR"
+              sha256sum -c SHA256SUMS.txt
+            )
           else
-            echo "ERROR: Expected release DMG not found at ${DMG_SRC} (neither in working tree nor in tag ${TAG})"
-            exit 1
+            (
+              cd "$OUT_DIR"
+              sha256sum "$DMG_NAME" "$ZIP_NAME" > SHA256SUMS.txt
+            )
           fi
-
-          DMG_WORK="${OUT_DIR}/IPABuilder-${TAG}-macOS.dmg"
-          hdiutil attach "$DMG_WORK" -mountpoint "$MOUNT_DIR" -nobrowse -readonly -quiet
-          trap 'hdiutil detach "$MOUNT_DIR" -quiet || true' EXIT
-
-          APP_PATH="$(find "$MOUNT_DIR" -maxdepth 1 -name '*.app' | head -n 1)"
-          if [ -z "$APP_PATH" ]; then
-            echo "ERROR: No .app bundle found inside ${DMG_SRC}"
-            exit 1
-          fi
-
-          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "${OUT_DIR}/IPABuilder-${TAG}-macOS.zip"
-          hdiutil detach "$MOUNT_DIR" -quiet || true
-          trap - EXIT
-
-          (
-            cd "$OUT_DIR"
-            shasum -a 256 "IPABuilder-${TAG}-macOS.dmg" "IPABuilder-${TAG}-macOS.zip" > SHA256SUMS.txt
-          )
 
           ls -lh "$OUT_DIR"
           cat "${OUT_DIR}/SHA256SUMS.txt"
@@ -85,10 +97,14 @@ jobs:
         run: |
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/release-assets"
-          NOTES_FILE="docs/release-notes/${TAG}.md"
+          NOTES_REL="docs/release-notes/${TAG}.md"
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
 
-          if [ ! -f "$NOTES_FILE" ]; then
-            NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          if git cat-file -e "${TAG}:${NOTES_REL}" 2>/dev/null; then
+            git show "${TAG}:${NOTES_REL}" > "$NOTES_FILE"
+          elif [ -f "$NOTES_REL" ]; then
+            cp "$NOTES_REL" "$NOTES_FILE"
+          else
             {
               echo "# IPA Builder ${TAG}"
               echo ""

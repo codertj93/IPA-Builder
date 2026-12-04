@@ -35,7 +35,7 @@ description: >-
    - **严禁自主推送或擅自发版**：任何 `git push`（包含推送分支、推送标签）以及发布新版本（升级正式版本号、打发版 Tag、更新远端 `.dmg`）的操作，**都必须先向用户汇报变更摘要与测试验收结果，获得用户明确同意和确认后才能执行**，绝不可在未经确认的情况下自行 push 代码到远程仓库。
    - **Git 提交信息必须极致精简（≤ 40 字）**：使用 `<type>: <简明摘要>` 格式（如 `release: v1.0.5 (Build 6)`、`docs: 修复 README 截图等宽排版`、`fix: 修复钉钉消息换行与重启丢配置`），严禁将冗长更新明细塞进 Commit 标题导致提交历史臃肿。
    - **发版前必过 3 轮深度巡检**：任何版本在向用户申请发版确认前，必须完成下文「三.3 发版前强制 3 轮深度巡检机制」并交付验收报告，绝不可跳过直接提请发版。
-   - 获得确认正式发版时，必须同步更新 `MARKETING_VERSION`、`CURRENT_PROJECT_VERSION`、`SettingsView` 回退版本号、Universal `.dmg`（清理旧 `.dmg` 仅保留最新版于 `releases/`，旧版留在对应 git tag）以及精简清晰的 `README.md` 更新日志。
+   - 获得确认正式发版时，必须同步更新 `MARKETING_VERSION`、`CURRENT_PROJECT_VERSION`、`SettingsView` 回退版本号、Universal 完整三件套产物（`releases/` 中仅保留最新版 `.dmg` + 原生 `ditto` `.zip` + `SHA256SUMS.txt`，旧版永久留在对应 git tag 与 GitHub Releases）以及精简清晰的 `README.md` 更新日志。
 6. **README 截图排版与 macOS 26/27 实战约束**
    - **`README.md` 多图并排必须等宽**：使用单个 HTML `<table>` + 显式 `<td width="50%" align="center">` 且保证每张截图像素尺寸完全一致（如 `1260×780`），严禁拆成多个 Markdown 表格，避免 GitHub `table-layout: auto` 按表头字数或加载时序把左右图拉成不同大小。
    - **macOS 26/27 `NavigationSplitView` 布局防顶穿**：`NavigationSplitView` 必须作为根视图，Toast / Loading HUD 一律用 `.overlay` 挂载，各详情主视图必须补齐 `.frame(maxWidth: .infinity, maxHeight: .infinity)`，避免详情页撑爆窗口高度顶穿红绿灯。
@@ -103,11 +103,11 @@ description: >-
    ```bash
    bash .agents/skills/ipa-builder-dev/scripts/run_tests.sh
    ```
-3. **构建并校验通用版 DMG**（Apple Silicon + Intel，`codesign --verify --deep --strict` + `hdiutil verify` CRC32）：
+3. **构建并校验通用版三件套（`.dmg` + 原生 `ditto` `.zip` + `SHA256SUMS.txt`）**：
    ```bash
-   bash .agents/skills/ipa-builder-dev/scripts/build_release_dmg.sh 1.0.4
+   bash .agents/skills/ipa-builder-dev/scripts/build_release_dmg.sh 1.0.6
    ```
-   清理 `releases/` 中的旧版本 `.dmg`（旧版本包已永久保存在对应 git tag 中），保持主分支仓库轻量。
+   脚本将在隔离目录编译 Apple Silicon + Intel 通用包，完成深度代码签名（`codesign --verify --deep --strict`）、DMG CRC32 校验（`hdiutil verify`）、ZIP 解压回环签名复验与 `SHA256SUMS.txt` 校验，并自动清理 `releases/` 中的旧版本产物（旧版本已永久保存在对应 git tag 与 GitHub Releases 中）。
 4. **编写 Release Notes 与同步最新 `README.md` / 截图**：
    - 新增 `docs/release-notes/v<ver>.md` 中文版本发布说明（供 GitHub Actions 自动写入 GitHub Release 正文）：**内容必须正确、精简、直击用户可感知的变更，严禁废话文学与冗余堆砌**。
    - **同步保持 `README.md` 与 `docs/assets/` 截图为最新版本**：
@@ -117,4 +117,4 @@ description: >-
 5. **提交与推送（须已获用户明确确认）**：
    - 检查 `git status -s` 确认无临时文件、无隐私泄露。
    - 仅在用户明确确认同意推送/发版后，使用极简规范的提交信息（≤ 40 字，如 `release: v<ver> (Build <n>)`）提交，创建带注释标签 `git tag -a v<ver> -m "IPA Builder v<ver>"`，推送 `origin main` 与 `origin v<ver>`。
-   - 推送 `v<ver>` Tag 后，`.github/workflows/release.yml` 将自动创建 GitHub Release 并挂载 `IPABuilder-v<ver>-macOS.dmg`、`IPABuilder-v<ver>-macOS.zip` 与 `SHA256SUMS.txt` 三件套 Assets。
+   - 推送 `v<ver>` Tag 后，`.github/workflows/release.yml` 在 **`ubuntu-latest`** 上秒级启动（**严禁改为 `macos-latest`**，避免 GitHub 免费 macOS ARM64 Runner 算力池拥堵导致排队 15 分钟被取消），复核 `sha256sum -c SHA256SUMS.txt` 后自动创建 GitHub Release 并挂载 `IPABuilder-v<ver>-macOS.dmg`、`IPABuilder-v<ver>-macOS.zip` 与 `SHA256SUMS.txt` 完整三件套 Assets。
