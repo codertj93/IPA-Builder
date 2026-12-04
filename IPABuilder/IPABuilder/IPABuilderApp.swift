@@ -110,63 +110,17 @@ struct IPABuilderApp: App {
             }
         }
 
-        // macOS 顶部菜单栏常驻监控：切回 Xcode 写代码时也能实时看打包进度、拷贝链接或打开产物目录
-        MenuBarExtra {
-            VStack(alignment: .leading, spacing: 6) {
-                if store.isBuilding {
-                    Text("打包中 · \(Int(store.buildProgress * 100))%")
-                        .font(.headline)
-                    if !store.currentStageSubtitle.isEmpty {
-                        Text(store.currentStageSubtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Divider()
-                    Button("中止当前打包") {
-                        store.cancelActiveBuild()
-                    }
-                } else if let last = store.buildHistory.first {
-                    Text("最近构建：\(last.projectName)")
-                        .font(.headline)
-                    Text("\(last.status.title) · v\(last.version) (\(last.buildNumber)) · \(last.formattedFileSize)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if let link = last.primaryDownloadURL {
-                        Button("复制最新分发链接") {
-                            ClipboardHelper.copy(link)
-                        }
-                    }
-                    if let ipa = last.ipaPath, store.fileAvailability.exists(atPath: ipa) {
-                        Button("在 Finder 中显示最新 IPA") {
-                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: ipa)])
-                        }
-                    }
-                } else {
-                    Text("IPA Builder · 就绪")
-                        .font(.headline)
-                }
-
-                Divider()
-
-                Button("打开主窗口") {
-                    NSApp?.activate(ignoringOtherApps: true)
-                    NSApp?.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
-                }
-                Button("打开沙盒产物目录") {
-                    store.openManagedVaultFolder()
-                }
-                Divider()
-                Button("退出 IPA Builder") {
-                    NSApp?.terminate(nil)
-                }
-            }
+        // macOS 顶部菜单栏液态玻璃微型控制台：切回 Xcode 写代码时也能实时看阶段进度、一键开打或快捷拷贝链接
+        MenuBarExtra(isInserted: $store.showMenuBarExtra) {
+            MenuBarConsoleView(store: store)
         } label: {
             if store.isBuilding {
-                Label("\(Int(store.buildProgress * 100))%", systemImage: "shippingbox.fill")
+                Label("\(Int(store.buildProgress * 100))% · \(store.currentBuildStage.title)", systemImage: "shippingbox.fill")
             } else {
                 Image(systemName: "shippingbox.fill")
             }
         }
+        .menuBarExtraStyle(.window)
 
         Settings {
             SettingsView(store: store)

@@ -36,6 +36,16 @@
    - 删除分发渠道、删除群机器人、清空历史记录、Stash 暂存切换分支、智能清理旧产物，均需 `.confirmationDialog` 或带精确释放空间预览的确认弹窗。
 9. **字体层级统一使用 `AppFont`**
    - 杜绝 10pt 及以下难以阅读的微小字号，保持清晰的字重与明暗对比。
+10. **开关（`Toggle(.switch)`）与分组偏好排版铁律（macOS 系统设置规范）**
+    - **严禁将多个 `Toggle("不同字数标题", ...)` 与说明文字横向拼在左侧**，否则多个开关会呈锯齿状错位，显得极度突兀。
+    - **唯一正确规范**：使用统一组件 `SettingsToggleRow`（定义于 `DesignComponents.swift`），置于 `ElevatedInnerWellBackground` 分组容器内并以细 `Divider()` 分隔：**左侧「图标 + 标题 + 副标题上下排布」 + `Spacer()` + 右侧「无标签 `.switch` 开关严格垂直右对齐」**。
+    - 仅单行表单表格内（如 `GridRow`）或紧凑工具栏内的内联勾选项可使用 `.toggleStyle(.checkbox)`。
+11. **下拉选择器（`Picker`）左对齐铁律**
+    - 表单行内的菜单式 `Picker` **必须**显式指定 `.labelsHidden().pickerStyle(.menu).frame(maxWidth: .infinity, alignment: .leading)`（或 `.fixedSize()`）；**严禁**只写 `.frame(maxWidth: .infinity)` 而不给 `alignment: .leading`，否则 macOS 会把下拉框居中悬空在表单正中间。
+12. **液态玻璃暗色对比度与动态强调色双角色铁律（防“蓝底蓝字”融色）**
+    - **严禁在窗口或弹窗根节点注入全局 `.tint(accentColor)`**：macOS 26/27 活跃窗口（Key Window）会将全局 `.tint` 继承到所有 `.buttonStyle(.bordered)` 次级按钮，导致全站次级按钮文字被染成暗蓝色、在深海/极光毛玻璃上几乎隐身。根节点只注入 `.accentColor(...)` 与 `.environment(\.appAccentPalette, ...)`，仅在主 CTA（`.borderedProminent`）、`ProgressView` 与 `Toggle(.switch)` 上按需使用 `.tint(store.accentPalette.color)`。
+    - **强调色双光学角色**：主按钮填充使用 `palette.color`（暗色 `L ≤ 0.30`，保证白字清晰）；暗色毛玻璃上的图标、指示条、链接与 `StatusPill` **必须**使用 `palette.readableForeground(for: colorScheme)`（暗色自动抬升至 `L ≈ 0.44～0.66` 高光通透色）。
+    - **暗色毛玻璃选中项与说明文字底线**：夜间侧边栏/胶囊选中项文字使用亮白 `.primary`（仅图标与指示条用高光强调色）；承载真实信息的副标题/UUID/提示文案统一用 `.secondary`，**严禁**在透底深色毛玻璃上对可读信息滥用 `.tertiary`。
 
 ---
 

@@ -1,4 +1,27 @@
 import Foundation
+import ImageIO
+
+nonisolated enum IPAAuditSeverity: String, Sendable, Hashable {
+    case pass
+    case warning
+    case blocker
+
+    var title: String {
+        switch self {
+        case .pass: return "通过"
+        case .warning: return "建议关注"
+        case .blocker: return "提审风险"
+        }
+    }
+}
+
+nonisolated struct IPAAuditFinding: Identifiable, Sendable, Hashable {
+    var id: String { ruleKey }
+    var ruleKey: String
+    var severity: IPAAuditSeverity
+    var title: String
+    var detail: String
+}
 
 nonisolated struct IPASizeSegment: Identifiable, Sendable, Hashable {
     var id: String { name }
@@ -44,6 +67,7 @@ nonisolated struct IPAInspectionResult: Sendable, Hashable {
     var privacyPermissions: [String]
     var topSizeSegments: [IPASizeSegment]
     var allSizeSegments: [IPASizeSegment] = []
+    var auditFindings: [IPAAuditFinding] = []
 
     var formattedIPASize: String {
         ByteCountFormatter.string(fromByteCount: ipaFileSizeBytes, countStyle: .file)
@@ -220,11 +244,8 @@ nonisolated enum IPAInspectorService {
         var entitlements: [String] = []
 
         let embeddedProfile = appURL.appendingPathComponent("embedded.mobileprovision").path
-        if fm.fileExists(atPath: embeddedProfile) {
-            let cms = await ShellRunner.run(executable: "/usr/bin/security", arguments: ["cms", "-D", "-i", embeddedProfile])
-            if cms.succeeded,
-               let data = cms.stdout.data(using: .utf8),
-               let profPlist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+        if fm.fileExists(atPath: embeddedProfile),
+           let profPlist = await ProjectScanner.decodeProvisioningProfilePlist(at: embeddedProfile) {
                 profileName = profPlist["Name"] as? String
                 profileUUID = profPlist["UUID"] as? String
                 teamName = profPlist["TeamName"] as? String
@@ -258,7 +279,6 @@ nonisolated enum IPAInspectorService {
                         entitlements.append("Apple Pay")
                     }
                 }
-            }
         }
 
         // URL Schemes & 隐私权限
@@ -296,6 +316,18 @@ nonisolated enum IPAInspectorService {
         // 包体积 Top 分布分析（主二进制、Frameworks、PlugIns、资源文件等）
         let (uncompressedBytes, segments, allSegments) = analyzeBundleSizeBreakdown(appURL: appURL, executableName: executableName)
 
+        // App Store 提审防拒前置审计
+        let hasPrivacyManifest = fm.fileExists(atPath: appURL.appendingPathComponent("PrivacyInfo.xcprivacy").path)
+        let iconHasAlpha = iconData.map { detectPNGAlphaChannel(in: $0) } ?? false
+        let auditFindings = evaluateAppStoreAudit(
+            infoPlist: plist,
+            architectures: archs,
+            hasPrivacyManifest: hasPrivacyManifest,
+            profileExpirationDate: expirationDate,
+            iconHasAlphaChannel: iconHasAlpha,
+            allSizeSegments: allSegments
+        )
+
         return IPAInspectionResult(
             ipaPath: ipaPath,
             fileName: fileURL.lastPathComponent,
@@ -322,8 +354,177 @@ nonisolated enum IPAInspectorService {
             urlSchemes: urlSchemes,
             privacyPermissions: perms,
             topSizeSegments: segments,
-            allSizeSegments: allSegments
+            allSizeSegments: allSegments,
+            auditFindings: auditFindings
         )
+    }
+
+    /// 纯函数 App Store 提审防拒规则引擎（零猜测，基于真实二进制与 Info.plist 事实）
+    static func evaluateAppStoreAudit(
+        infoPlist: [String: Any],
+        architectures: [String],
+        hasPrivacyManifest: Bool,
+        profileExpirationDate: Date?,
+        iconHasAlphaChannel: Bool,
+        allSizeSegments: [IPASizeSegment]
+    ) -> [IPAAuditFinding] {
+        var findings: [IPAAuditFinding] = []
+
+        // 1. 模拟器架构残留检查（直接拒审项）
+        let simArchs = architectures.filter { $0 == "x86_64" || $0 == "i386" }
+        if !simArchs.isEmpty {
+            findings.append(IPAAuditFinding(
+                ruleKey: "arch-sim",
+                severity: .blocker,
+                title: "主二进制包含模拟器架构（\(simArchs.joined(separator: ", "))）",
+                detail: "App Store Connect 会直接拒绝含 x86_64/i386 切片的包，请确认归档目标为 Any iOS Device (arm64)。"
+            ))
+        } else if !architectures.isEmpty {
+            findings.append(IPAAuditFinding(
+                ruleKey: "arch-ok",
+                severity: .pass,
+                title: "真机二进制架构合规（\(architectures.joined(separator: " / "))）",
+                detail: "未检测到模拟器切片残留。"
+            ))
+        }
+
+        // 2. 隐私清单 PrivacyInfo.xcprivacy
+        if hasPrivacyManifest {
+            findings.append(IPAAuditFinding(
+                ruleKey: "privacy-manifest",
+                severity: .pass,
+                title: "已包含 PrivacyInfo.xcprivacy 隐私清单",
+                detail: "满足苹果 2024+ 隐私 API 声明规范。"
+            ))
+        } else {
+            findings.append(IPAAuditFinding(
+                ruleKey: "privacy-manifest",
+                severity: .warning,
+                title: "主包根目录未检测到 PrivacyInfo.xcprivacy",
+                detail: "若项目使用了 UserDefaults、文件时间戳、系统启动时间等受限 API，提审前建议补充隐私清单。"
+            ))
+        }
+
+        // 3. 出口加密合规键 ITSAppUsesNonExemptEncryption
+        if infoPlist["ITSAppUsesNonExemptEncryption"] != nil {
+            findings.append(IPAAuditFinding(
+                ruleKey: "export-compliance",
+                severity: .pass,
+                title: "已声明出口加密合规（ITSAppUsesNonExemptEncryption）",
+                detail: "上传 TestFlight 时可免去人工勾选出口合规问卷。"
+            ))
+        } else {
+            findings.append(IPAAuditFinding(
+                ruleKey: "export-compliance",
+                severity: .warning,
+                title: "未声明 ITSAppUsesNonExemptEncryption",
+                detail: "常规 HTTPS 应用可在 Info.plist 添加 ITSAppUsesNonExemptEncryption = NO，免去每次提审手动确认。"
+            ))
+        }
+
+        // 4. 权限说明文案完整性（5.1.1 审核高频拒审项）
+        let usageKeys = infoPlist.keys.filter { $0.hasSuffix("UsageDescription") }.sorted()
+        let emptyOrShortKeys = usageKeys.filter { key in
+            let text = (infoPlist[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.count < 4
+        }
+        if !emptyOrShortKeys.isEmpty {
+            findings.append(IPAAuditFinding(
+                ruleKey: "usage-desc",
+                severity: .blocker,
+                title: "存在 \(emptyOrShortKeys.count) 项权限说明文案为空或过短",
+                detail: "涉及 \(emptyOrShortKeys.prefix(3).joined(separator: "、"))，请补充具体使用场景说明，避免触发 5.1.1 拒审。"
+            ))
+        } else if !usageKeys.isEmpty {
+            findings.append(IPAAuditFinding(
+                ruleKey: "usage-desc",
+                severity: .pass,
+                title: "全部 \(usageKeys.count) 项系统权限说明文案完整",
+                detail: "未检测到空串或过短占位描述。"
+            ))
+        }
+
+        // 5. ATS 明文传输配置
+        if let ats = infoPlist["NSAppTransportSecurity"] as? [String: Any],
+           let allowAll = ats["NSAllowsArbitraryLoads"] as? Bool, allowAll {
+            findings.append(IPAAuditFinding(
+                ruleKey: "ats-arbitrary",
+                severity: .warning,
+                title: "ATS 已开启全局 HTTP 明文放行（NSAllowsArbitraryLoads）",
+                detail: "建议收敛为 NSExceptionDomains 指定域名白名单，提升审核通过率与通信安全。"
+            ))
+        }
+
+        // 6. AppIcon Alpha 透明通道检查（ITMS-90717）
+        if iconHasAlphaChannel {
+            findings.append(IPAAuditFinding(
+                ruleKey: "icon-alpha",
+                severity: .blocker,
+                title: "检测到应用图标含 Alpha 透明通道",
+                detail: "App Store 禁止主图标携带透明像素（ITMS-90717），请在设计稿中关闭透明通道重新导出。"
+            ))
+        }
+
+        // 7. 描述文件有效期检查
+        if let exp = profileExpirationDate {
+            let days = Calendar.current.dateComponents([.day], from: Date(), to: exp).day ?? 0
+            if exp < Date() {
+                findings.append(IPAAuditFinding(
+                    ruleKey: "profile-exp",
+                    severity: .blocker,
+                    title: "内嵌描述文件已过期",
+                    detail: "当前安装包无法在真机安装启动，可直接在顶部切换至「IPA 深度重签」5 秒替换有效描述文件。"
+                ))
+            } else if days <= 14 {
+                findings.append(IPAAuditFinding(
+                    ruleKey: "profile-exp",
+                    severity: .warning,
+                    title: "内嵌描述文件将在 \(days) 天内过期",
+                    detail: "建议提前在 Apple Developer 后台续签描述文件。"
+                ))
+            }
+        }
+
+        // 8. 单项超大非二进制资源提示（> 15 MB）
+        let hugeAssets = allSizeSegments.filter {
+            $0.category != "可执行文件" && $0.category != "Frameworks" && $0.bytes > 15 * 1024 * 1024
+        }
+        if let topHuge = hugeAssets.first {
+            findings.append(IPAAuditFinding(
+                ruleKey: "huge-asset",
+                severity: .warning,
+                title: "存在超大资源项：\(topHuge.name)（\(topHuge.formattedSize)）",
+                detail: "单项资源超过 15 MB，建议检查是否有未压缩媒体文件或重复素材以优化下载转化率。"
+            ))
+        }
+
+        // 按严重度排序：blocker -> warning -> pass
+        return findings.sorted { lhs, rhs in
+            let order: (IPAAuditSeverity) -> Int = {
+                switch $0 {
+                case .blocker: return 0
+                case .warning: return 1
+                case .pass: return 2
+                }
+            }
+            return order(lhs.severity) < order(rhs.severity)
+        }
+    }
+
+    private static func detectPNGAlphaChannel(in data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return false
+        }
+        switch cgImage.alphaInfo {
+        case .first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly:
+            // 仅当真正存在非不透明 Alpha 信息时标记
+            return true
+        case .none, .noneSkipFirst, .noneSkipLast:
+            return false
+        @unknown default:
+            return false
+        }
     }
 
     /// 对比两版 IPA 的体积增减、模块变化、权限与签名差异（baseline -> current）

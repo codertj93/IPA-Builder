@@ -5,6 +5,7 @@ struct SettingsView: View {
     @Bindable var store: AppStore
     @State private var redactSecretsOnExport = true
     @State private var showPruneSheet = false
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ScrollView {
@@ -89,21 +90,42 @@ struct SettingsView: View {
                                 customBackdropCard
                             }
 
-                            if store.backdropStyle.usesGlassSurface && store.backdropStyle != .customImage {
-                                HStack(spacing: 12) {
-                                    Toggle("动态流光动画", isOn: $store.animateBackdrop)
-                                        .toggleStyle(.switch)
-                                        .controlSize(.small)
-                                        .font(AppFont.caption)
-                                        .fixedSize()
-                                    Text("60fps Metal 流体光影，通透毛玻璃默认自动融合")
-                                        .font(AppFont.captionRegular)
-                                        .foregroundStyle(.tertiary)
-                                        .lineLimit(1)
-                                    Spacer()
+                            VStack(spacing: 0) {
+                                if store.backdropStyle.usesGlassSurface && store.backdropStyle != .customImage {
+                                    SettingsToggleRow(
+                                        icon: "sparkles",
+                                        title: "动态流光动画",
+                                        subtitle: "60fps Metal 流体光影，切至后台自动休眠 0% GPU",
+                                        isOn: $store.animateBackdrop
+                                    )
+                                    Divider()
+                                        .padding(.horizontal, 12)
                                 }
-                                .padding(.top, 2)
+
+                                SettingsToggleRow(
+                                    icon: "menubar.rectangle",
+                                    title: "顶部菜单栏微型控制台",
+                                    subtitle: "切回 Xcode 时在系统菜单栏实时查看构建阶段、快捷开打与拷贝产物",
+                                    isOn: $store.showMenuBarExtra
+                                )
                             }
+                            .background(
+                                ElevatedInnerWellBackground(
+                                    cornerRadius: AppRadius.innerCard,
+                                    isSelected: false,
+                                    accent: store.accentPalette.color
+                                )
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                                    .strokeBorder(
+                                        colorScheme == .light
+                                            ? Color(red: 0.08, green: 0.15, blue: 0.30).opacity(0.10)
+                                            : Color.white.opacity(0.10),
+                                        lineWidth: AppStroke.hairline
+                                    )
+                            )
+                            .padding(.top, 4)
                         }
                     }
                 }
@@ -121,8 +143,10 @@ struct SettingsView: View {
                                     showPruneSheet = true
                                 } label: {
                                     Label("智能清理", systemImage: "sparkles.rectangle.stack")
+                                        .foregroundStyle(.primary)
                                 }
                                 .buttonStyle(.bordered)
+                                .tint(nil)
                                 .controlSize(.small)
                                 .disabled(store.buildHistory.isEmpty && store.toolchainInfo.managedVaultSizeBytes == 0)
 
@@ -130,8 +154,10 @@ struct SettingsView: View {
                                     store.openManagedVaultFolder()
                                 } label: {
                                     Label("在 Finder 中打开", systemImage: "folder")
+                                        .foregroundStyle(.primary)
                                 }
                                 .buttonStyle(.bordered)
+                                .tint(nil)
                                 .controlSize(.small)
                             }
                         }
@@ -171,10 +197,12 @@ struct SettingsView: View {
                                 store.exportTeamConfig(redactSecrets: redactSecretsOnExport)
                             } label: {
                                 Label("导出团队配置", systemImage: "square.and.arrow.up")
+                                    .foregroundStyle(.primary)
                             }
                             .buttonStyle(.bordered)
+                            .tint(nil)
                             .controlSize(.small)
-                            .disabled(store.distributionProfiles.isEmpty && store.botConfigs.isEmpty && store.emailConfigs.isEmpty)
+                            .disabled(store.distributionProfiles.isEmpty && store.botConfigs.isEmpty && store.emailConfigs.isEmpty && store.dsymUploadConfigs.isEmpty)
 
                             Button {
                                 store.importTeamConfig()
@@ -182,6 +210,7 @@ struct SettingsView: View {
                                 Label("导入团队配置", systemImage: "square.and.arrow.down")
                             }
                             .buttonStyle(.borderedProminent)
+                            .tint(store.accentPalette.color)
                             .controlSize(.small)
                         }
                     }
@@ -196,15 +225,17 @@ struct SettingsView: View {
                             icon: "stethoscope"
                         ) {
                             Button {
-                                Task { await store.refreshToolchain() }
+                                Task { await store.refreshToolchain(forceRefresh: true) }
                             } label: {
                                 if store.isRefreshingToolchain {
                                     ProgressView().controlSize(.mini)
                                 } else {
                                     Label("重新检测", systemImage: "arrow.clockwise")
+                                        .foregroundStyle(.primary)
                                 }
                             }
                             .buttonStyle(.bordered)
+                            .tint(nil)
                             .controlSize(.small)
                             .disabled(store.isRefreshingToolchain)
                         }
@@ -259,7 +290,7 @@ struct SettingsView: View {
                             HStack(spacing: 8) {
                                 Text("IPA Builder · 开源 macOS iOS 打包与分发工作台")
                                     .font(AppFont.sectionTitle)
-                                StatusPill(text: appVersionLabel, tint: .accentColor)
+                                StatusPill(text: appVersionLabel, tint: store.accentPalette.readableForeground(for: colorScheme))
                                 if let latest = store.latestAvailableRelease {
                                     Button {
                                         store.showUpdateSheet = true
@@ -281,9 +312,11 @@ struct SettingsView: View {
                                 ProgressView().controlSize(.mini)
                             } else {
                                 Label("检查更新", systemImage: "arrow.down.circle")
+                                    .foregroundStyle(.primary)
                             }
                         }
                         .buttonStyle(.bordered)
+                        .tint(nil)
                         .controlSize(.small)
                         .disabled(store.isCheckingUpdate)
                         .fixedSize()
@@ -561,8 +594,8 @@ struct SettingsView: View {
     }
 
     private var appVersionLabel: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.6"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.7"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "8"
         return "v\(short) (\(build))"
     }
 

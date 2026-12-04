@@ -357,7 +357,7 @@ struct SigningAssetsView: View {
                 HStack(spacing: 8) {
                     Text("UUID: \(profile.uuid)")
                         .font(AppFont.code(11))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
 

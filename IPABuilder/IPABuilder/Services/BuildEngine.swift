@@ -4,19 +4,33 @@ nonisolated struct BuildEngineCallbacks: Sendable {
     var onStageChange: @Sendable (BuildStage, String) -> Void
     var onProgress: @Sendable (Double) -> Void
     var onLog: @Sendable (BuildLogLevel, String) -> Void
+    var onStageTimings: (@Sendable ([BuildStageTiming]) -> Void)? = nil
 }
 
 nonisolated enum BuildEngine {
-    /// 执行完整的 5 阶段 iOS 打包流水线（支持混编前置校验、自动/手动证书签名、沙盒归档与实时进度反馈）
+    /// 执行完整的 5 阶段 iOS 打包流水线（支持混编前置校验、自动/手动证书签名、沙盒归档、分阶段耗时与结构化诊断）
     static func execute(
         request: BuildRequest,
         cancellationBox: ProcessCancellationBox,
-        callbacks: BuildEngineCallbacks
+        callbacks rawCallbacks: BuildEngineCallbacks
     ) async -> BuildRecord {
         let startedAt = Date()
         var effectiveBuildNumber = request.buildNumber
         let collectedErrors = ErrorCollector()
         let logSnippetCollector = SnippetCollector()
+        let stageTracker = StageTimingTracker()
+
+        let callbacks = BuildEngineCallbacks(
+            onStageChange: { stage, subtitle in
+                if let snapshot = stageTracker.enter(stage) {
+                    rawCallbacks.onStageTimings?(snapshot)
+                }
+                rawCallbacks.onStageChange(stage, subtitle)
+            },
+            onProgress: rawCallbacks.onProgress,
+            onLog: rawCallbacks.onLog,
+            onStageTimings: rawCallbacks.onStageTimings
+        )
 
         let emit: @Sendable (BuildLogLevel, String) -> Void = { level, text in
             if level == .error {
@@ -32,12 +46,29 @@ nonisolated enum BuildEngine {
             ipaSize: Int64? = nil,
             dsymZipPath: String? = nil,
             dsymSize: Int64? = nil,
+            dsymUUIDs: [String] = [],
             errorSummary: String? = nil,
             distOutcomes: [DistributionOutcome] = [],
             botOutcomes: [BotNotificationOutcome] = [],
-            emailOutcomes: [EmailNotificationOutcome] = []
+            emailOutcomes: [EmailNotificationOutcome] = [],
+            dsymUploadOutcomes: [DSYMUploadOutcome] = []
         ) -> BuildRecord {
-            BuildRecord(
+            let finalTimings = stageTracker.finish(finalStatus: status)
+            rawCallbacks.onStageTimings?(finalTimings)
+            let fullSnapshot = logSnippetCollector.snapshot()
+            let shouldAnalyze = status == .failed
+                || distOutcomes.contains(where: { !$0.succeeded })
+                || dsymUploadOutcomes.contains(where: { !$0.succeeded })
+            let persistedSnippet = shouldAnalyze ? fullSnapshot : logSnippetCollector.tailSnapshot(maxLines: 60)
+            let diagnostics = shouldAnalyze
+                ? BuildDiagnosticService.analyze(
+                    errorSummary: errorSummary,
+                    logText: fullSnapshot,
+                    failedStage: stageTracker.currentStage
+                )
+                : []
+
+            return BuildRecord(
                 projectID: request.projectID,
                 projectName: request.appDisplayName,
                 bundleIdentifier: request.bundleIdentifier,
@@ -59,7 +90,11 @@ nonisolated enum BuildEngine {
                 distributionOutcomes: distOutcomes,
                 botOutcomes: botOutcomes,
                 emailOutcomes: emailOutcomes,
-                logSnippet: logSnippetCollector.snapshot()
+                logSnippet: persistedSnippet,
+                stageTimings: finalTimings,
+                diagnostics: diagnostics,
+                dsymUUIDs: dsymUUIDs,
+                dsymUploadOutcomes: dsymUploadOutcomes
             )
         }
 
@@ -267,6 +302,14 @@ nonisolated enum BuildEngine {
             archiveArgs.append(token)
         }
 
+        // 若勾选了 dSYM 自动上传，确保 Debug/自定义 Configuration 也强制生成 .dSYM 符号表
+        let enabledDSYMUploads = request.dsymUploadConfigs.filter { $0.isEnabled && $0.isConfigured }
+        if (request.forceDwarfWithDSYM || !enabledDSYMUploads.isEmpty),
+           !archiveArgs.contains(where: { $0.hasPrefix("DEBUG_INFORMATION_FORMAT=") }) {
+            archiveArgs.append("DEBUG_INFORMATION_FORMAT=dwarf-with-dsym")
+            emit(.info, "🧩 已启用 dSYM 自动上传：本次编译自动注入 DEBUG_INFORMATION_FORMAT=dwarf-with-dsym")
+        }
+
         if request.cleanBeforeBuild || didRepairPods {
             archiveArgs.append("clean")
         }
@@ -466,12 +509,14 @@ nonisolated enum BuildEngine {
         let formattedSize = ByteCountFormatter.string(fromByteCount: ipaSize, countStyle: .file)
         emit(.success, "🎉 IPA 已归档至软件沙盒目录：\(finalIPAPath) (\(formattedSize))")
 
-        // 自动归档 .dSYM 符号表（与 IPA 同目录成对存放，方便线上崩溃符号化排查）
+        // 自动归档 .dSYM 符号表（与 IPA 同目录成对存放，并同步提取 DWARF UUID 供崩溃日志自动匹配符号化）
         var archivedDSYMPath: String? = nil
         var archivedDSYMSize: Int64? = nil
+        var archivedDSYMUUIDs: [String] = []
         let dsymsDir = URL(fileURLWithPath: archivePath).appendingPathComponent("dSYMs")
         if let dsymEntries = try? fm.contentsOfDirectory(atPath: dsymsDir.path),
            dsymEntries.contains(where: { $0.hasSuffix(".dSYM") }) {
+            archivedDSYMUUIDs = await BuildDiagnosticService.extractDSYMUUIDs(in: dsymsDir.path)
             let ipaStem = URL(fileURLWithPath: finalIPAPath).deletingPathExtension().lastPathComponent
             let targetDSYMZip = URL(fileURLWithPath: request.managedVaultDirectory)
                 .appendingPathComponent("\(ipaStem).dSYM.zip").path
@@ -485,7 +530,8 @@ nonisolated enum BuildEngine {
                 archivedDSYMPath = targetDSYMZip
                 archivedDSYMSize = (try? fm.attributesOfItem(atPath: targetDSYMZip)[.size] as? Int64) ?? 0
                 let dsymSizeStr = ByteCountFormatter.string(fromByteCount: archivedDSYMSize ?? 0, countStyle: .file)
-                emit(.success, "🧩 dSYM 符号表已同步归档：\(URL(fileURLWithPath: targetDSYMZip).lastPathComponent) (\(dsymSizeStr))")
+                let uuidHint = archivedDSYMUUIDs.first.map { " · UUID \($0.prefix(8))..." } ?? ""
+                emit(.success, "🧩 dSYM 符号表已同步归档：\(URL(fileURLWithPath: targetDSYMZip).lastPathComponent) (\(dsymSizeStr)\(uuidHint))")
             }
         }
 
@@ -513,14 +559,19 @@ nonisolated enum BuildEngine {
             }
         }
 
-        // MARK: - Stage 4: 云端分发上传
-        callbacks.onStageChange(.distribute, "正在上传安装包至云端分发平台...")
+        // MARK: - Stage 4: 云端分发与符号表上传
         var distOutcomes: [DistributionOutcome] = []
         let enabledDists = request.distributions.filter { $0.isEnabled && $0.isConfigured }
 
         if enabledDists.isEmpty {
+            if !enabledDSYMUploads.isEmpty {
+                callbacks.onStageChange(.distribute, "正在上传 dSYM 符号表...")
+            } else {
+                callbacks.onStageChange(.distribute, "仅本地归档，跳过云端分发")
+            }
             emit(.info, "📁 未勾选云端分发渠道，IPA 已安全保存在软件产物库中（支持随时导出）")
         } else {
+            callbacks.onStageChange(.distribute, "正在上传安装包至云端分发平台...")
             for (idx, dist) in enabledDists.enumerated() {
                 if cancellationBox.isCancelled { break }
                 callbacks.onStageChange(.distribute, "正在上传至 \(dist.name) (\(idx + 1)/\(enabledDists.count))...")
@@ -537,6 +588,49 @@ nonisolated enum BuildEngine {
                 distOutcomes.append(outcome)
                 if !outcome.succeeded {
                     emit(.error, "❌ [\(dist.name)] 分发失败：\(outcome.message)")
+                }
+            }
+        }
+        callbacks.onProgress(0.89)
+
+        // MARK: - Stage 4.5: dSYM 符号表自动上传（与 IPA 云端分发完全解耦，上传失败绝不丢弃本地 IPA 与 dSYM）
+        var dsymUploadOutcomes: [DSYMUploadOutcome] = []
+        if !enabledDSYMUploads.isEmpty && !cancellationBox.isCancelled {
+            if let dsymZipPath = archivedDSYMPath {
+                let dsymContext = DSYMUploadContext(
+                    dsymZipPath: dsymZipPath,
+                    unzippedDSYMsDir: fm.fileExists(atPath: dsymsDir.path) ? dsymsDir.path : nil,
+                    bundleID: request.bundleIdentifier,
+                    version: request.marketingVersion,
+                    buildNumber: effectiveBuildNumber,
+                    dsymUUIDs: archivedDSYMUUIDs,
+                    discoveredGoogleServicePlistPath: request.discoveredGoogleServicePlistPath,
+                    discoveredFirebaseUploadSymbolsPath: request.discoveredFirebaseUploadSymbolsPath
+                )
+                for (idx, dsymConfig) in enabledDSYMUploads.enumerated() {
+                    if cancellationBox.isCancelled { break }
+                    callbacks.onStageChange(.distribute, "正在上传 dSYM 至 \(dsymConfig.name) (\(idx + 1)/\(enabledDSYMUploads.count))...")
+                    let outcome = await DSYMUploadService.upload(
+                        config: dsymConfig,
+                        context: dsymContext,
+                        onLog: emit
+                    )
+                    dsymUploadOutcomes.append(outcome)
+                    if outcome.succeeded {
+                        emit(.success, "✅ [\(dsymConfig.name)] \(outcome.message)")
+                    } else {
+                        emit(.warning, "⚠️ [\(dsymConfig.name)] dSYM 上传失败：\(outcome.message)（IPA 与本地 .dSYM.zip 已保留，可在历史中一键补传）")
+                    }
+                }
+            } else {
+                emit(.warning, "⚠️ 本次 Archive 未产出 .dSYM 符号表，已跳过 \(enabledDSYMUploads.count) 项符号表上传")
+                for dsymConfig in enabledDSYMUploads {
+                    dsymUploadOutcomes.append(DSYMUploadOutcome(
+                        configName: dsymConfig.name,
+                        platform: dsymConfig.platform,
+                        succeeded: false,
+                        message: "本次 Archive 未产出 .dSYM 文件，请确认工程未禁用 DWARF with dSYM File"
+                    ))
                 }
             }
         }
@@ -599,7 +693,21 @@ nonisolated enum BuildEngine {
 
         callbacks.onProgress(1.0)
         let anyDistFailed = distOutcomes.contains(where: { !$0.succeeded })
-        emit(anyDistFailed ? .warning : .success, anyDistFailed ? "⚠️ IPA 已生成，但部分分发渠道上传失败" : "✨ 全部打包与分发流程已顺利完成！")
+        let anyDSYMFailed = dsymUploadOutcomes.contains(where: { !$0.succeeded })
+        let finalErrorSummary: String? = {
+            if anyDistFailed && anyDSYMFailed {
+                return "IPA 已生成，但部分分发与 dSYM 符号表上传失败"
+            } else if anyDistFailed {
+                return "IPA 已生成，但部分分发上传失败"
+            } else if anyDSYMFailed {
+                return "IPA 已生成，但部分 dSYM 符号表上传失败（可在产物历史中一键补传）"
+            }
+            return nil
+        }()
+        emit(
+            finalErrorSummary != nil ? .warning : .success,
+            finalErrorSummary.map { "⚠️ \($0)" } ?? "✨ 全部打包与分发流程已顺利完成！"
+        )
 
         return finishRecord(
             status: .succeeded,
@@ -607,10 +715,12 @@ nonisolated enum BuildEngine {
             ipaSize: ipaSize,
             dsymZipPath: archivedDSYMPath,
             dsymSize: archivedDSYMSize,
-            errorSummary: anyDistFailed ? "IPA 已生成，但部分分发上传失败" : nil,
+            dsymUUIDs: archivedDSYMUUIDs,
+            errorSummary: finalErrorSummary,
             distOutcomes: distOutcomes,
             botOutcomes: botOutcomes,
-            emailOutcomes: emailOutcomes
+            emailOutcomes: emailOutcomes,
+            dsymUploadOutcomes: dsymUploadOutcomes
         )
     }
 
@@ -795,7 +905,7 @@ nonisolated private final class ErrorCollector: @unchecked Sendable {
 nonisolated private final class SnippetCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [String] = []
-    private let maxLines = 180
+    private let maxLines = 240
 
     func append(_ line: String) {
         lock.lock()
@@ -808,5 +918,67 @@ nonisolated private final class SnippetCollector: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return lines.joined(separator: "\n")
+    }
+
+    func tailSnapshot(maxLines limit: Int) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard lines.count > limit else { return lines.joined(separator: "\n") }
+        return lines.suffix(limit).joined(separator: "\n")
+    }
+}
+
+/// 线程安全记录 5 个打包阶段的起止耗时（毫秒级精度）
+nonisolated private final class StageTimingTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeStage: BuildStage? = nil
+    private var activeStartedAt: Date? = nil
+    private var completed: [BuildStageTiming] = []
+
+    var currentStage: BuildStage? {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeStage
+    }
+
+    /// 切换阶段时结算上一阶段耗时，若仍处于同一阶段则忽略
+    func enter(_ stage: BuildStage) -> [BuildStageTiming]? {
+        lock.lock()
+        defer { lock.unlock() }
+        if activeStage == stage { return nil }
+        let now = Date()
+        if let prev = activeStage, let prevStart = activeStartedAt {
+            let elapsed = max(0, now.timeIntervalSince(prevStart))
+            upsertLocked(BuildStageTiming(stage: prev, durationSeconds: elapsed, succeeded: true))
+        }
+        activeStage = stage
+        activeStartedAt = now
+        return completed.sorted { $0.stage.rawValue < $1.stage.rawValue }
+    }
+
+    func finish(finalStatus: BuildStatus) -> [BuildStageTiming] {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        if let active = activeStage, let start = activeStartedAt {
+            let elapsed = max(0, now.timeIntervalSince(start))
+            upsertLocked(BuildStageTiming(
+                stage: active,
+                durationSeconds: elapsed,
+                succeeded: finalStatus == .succeeded
+            ))
+            activeStage = nil
+            activeStartedAt = nil
+        }
+        return completed.sorted { $0.stage.rawValue < $1.stage.rawValue }
+    }
+
+    private func upsertLocked(_ item: BuildStageTiming) {
+        if let idx = completed.firstIndex(where: { $0.stage == item.stage }) {
+            completed[idx].durationSeconds += item.durationSeconds
+            completed[idx].succeeded = item.succeeded
+        } else {
+            completed.append(item)
+        }
     }
 }

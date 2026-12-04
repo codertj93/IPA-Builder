@@ -5,6 +5,7 @@ struct SidebarView: View {
     @Bindable var store: AppStore
     @Namespace private var sidebarAnimNS
     @Environment(\.colorScheme) private var colorScheme
+    @State private var isHoveringImportButton = false
 
     var body: some View {
         ScrollView {
@@ -27,22 +28,14 @@ struct SidebarView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    Spacer(minLength: 4)
-                    Button {
-                        store.presentAddProjectPanel()
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 13, weight: .semibold))
-                            .frame(width: 26, height: 26)
-                    }
-                    .buttonStyle(.bordered)
-                    .help("导入 iOS 工程 (⌘O)")
+                    Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 6)
                 .padding(.top, 4)
 
-                // 2. 已导入工程（以工程为核心入口，逻辑更自然）
+                // 2. 已导入工程（单一明确的导入入口，与工程列表语义强绑定）
                 VStack(alignment: .leading, spacing: 7) {
+                    let accentFg = store.accentPalette.readableForeground(for: colorScheme)
                     HStack {
                         Text("iOS 工程 (\(store.projects.count))")
                             .font(AppFont.caption)
@@ -51,10 +44,32 @@ struct SidebarView: View {
                         Button {
                             store.presentAddProjectPanel()
                         } label: {
-                            Text("+ 导入")
-                                .font(AppFont.caption)
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text("导入")
+                                    .font(AppFont.ui(11.5, weight: .semibold))
+                            }
+                            .foregroundStyle(accentFg)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                Capsule()
+                                    .fill(accentFg.opacity(isHoveringImportButton ? (colorScheme == .dark ? 0.22 : 0.16) : (colorScheme == .dark ? 0.13 : 0.09)))
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(accentFg.opacity(isHoveringImportButton ? 0.42 : 0.24), lineWidth: AppStroke.hairline)
+                            )
+                            .contentShape(Capsule())
                         }
-                        .buttonStyle(.link)
+                        .buttonStyle(.plain)
+                        .onHover { hovering in
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                isHoveringImportButton = hovering
+                            }
+                        }
+                        .help("导入 iOS 工程 (⌘O)")
                     }
                     .padding(.horizontal, 8)
 
@@ -170,8 +185,10 @@ struct SidebarView: View {
                             HStack(spacing: 5) {
                                 Image(systemName: mode.iconName)
                                     .font(.system(size: 12))
+                                    .foregroundStyle(active ? store.accentPalette.readableForeground(for: colorScheme) : Color.secondary)
                                 Text(mode.shortTitle)
                                     .font(AppFont.ui(12.5, weight: active ? .semibold : .medium))
+                                    .foregroundStyle(active ? (colorScheme == .dark ? Color.primary : store.accentPalette.readableForeground(for: colorScheme)) : Color.secondary)
                                     .lineLimit(1)
                             }
                             .frame(maxWidth: .infinity)
@@ -179,21 +196,18 @@ struct SidebarView: View {
                             .background {
                                 if active {
                                     ZStack {
-                                        if colorScheme == .light {
-                                            RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
-                                                .fill(Color.white.opacity(0.90))
-                                        }
+                                        RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                                            .fill(colorScheme == .light ? Color.white.opacity(0.90) : Color.white.opacity(0.11))
                                         RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
                                             .fill(store.accentPalette.color.opacity(colorScheme == .light ? 0.12 : 0.16))
                                     }
                                     .overlay(
                                         RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
-                                            .strokeBorder(store.accentPalette.color.opacity(colorScheme == .light ? 0.38 : 0.28), lineWidth: AppStroke.hairline)
+                                            .strokeBorder(store.accentPalette.color.opacity(colorScheme == .light ? 0.38 : 0.36), lineWidth: AppStroke.hairline)
                                     )
                                     .matchedGeometryEffect(id: "themePillHighlight", in: sidebarAnimNS)
                                 }
                             }
-                            .foregroundStyle(active ? store.accentPalette.color : Color.secondary)
                         }
                         .buttonStyle(.plain)
                     }
@@ -244,7 +258,7 @@ struct SidebarView: View {
                 ZStack {
                     if isSelected {
                         RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(store.accentPalette.color)
+                            .fill(store.accentPalette.readableForeground(for: colorScheme))
                             .frame(width: 3.2, height: 17)
                             .matchedGeometryEffect(id: "sidebarActiveBar", in: sidebarAnimNS)
                     }
@@ -253,10 +267,16 @@ struct SidebarView: View {
 
                 Image(systemName: tab.iconName)
                     .font(.system(size: 14.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? store.accentPalette.readableForeground(for: colorScheme) : (isMuted ? Color.secondary : Color.primary))
                     .frame(width: 20)
 
                 Text(tab.title)
                     .font(isSelected ? AppFont.navItemActive : AppFont.navItem)
+                    .foregroundStyle(
+                        isSelected
+                            ? (colorScheme == .dark ? Color.primary : store.accentPalette.readableForeground(for: colorScheme))
+                            : (isMuted ? Color.secondary : Color.primary)
+                    )
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
@@ -313,12 +333,26 @@ struct SidebarView: View {
             .padding(.trailing, 10)
             .padding(.vertical, 8.5)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .foregroundStyle(isSelected ? store.accentPalette.color : (isMuted ? Color.secondary : Color.primary))
             .background {
                 if isSelected {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(store.accentPalette.color.opacity(0.13))
-                        .matchedGeometryEffect(id: "sidebarActiveBg", in: sidebarAnimNS)
+                    ZStack {
+                        if colorScheme == .dark {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color.white.opacity(0.09))
+                        }
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(store.accentPalette.color.opacity(colorScheme == .dark ? 0.18 : 0.13))
+                    }
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(
+                                colorScheme == .dark
+                                    ? Color.white.opacity(0.14)
+                                    : store.accentPalette.color.opacity(0.24),
+                                lineWidth: AppStroke.hairline
+                            )
+                    )
+                    .matchedGeometryEffect(id: "sidebarActiveBg", in: sidebarAnimNS)
                 }
             }
             .hoverHighlight(cornerRadius: 9, isSelected: false, accent: store.accentPalette.color)

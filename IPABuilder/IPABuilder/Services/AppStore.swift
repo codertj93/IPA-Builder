@@ -53,6 +53,7 @@ nonisolated private struct PersistedState: Codable, Sendable {
     var distributionProfiles: [DistributionProfile] = []
     var botConfigs: [BotConfig] = []
     var emailConfigs: [EmailNotificationConfig] = []
+    var dsymUploadConfigs: [DSYMUploadConfig] = []
     var buildHistory: [BuildRecord] = []
     var themeMode: AppThemeMode = .system
     var accentPalette: AppAccentPalette = .oceanBlue
@@ -60,10 +61,11 @@ nonisolated private struct PersistedState: Codable, Sendable {
     var glassIntensity: AppGlassIntensity = .airy
     var customBackdropPath: String? = nil
     var animateBackdrop: Bool = true
+    var showMenuBarExtra: Bool = true
 
     enum CodingKeys: String, CodingKey {
-        case projects, distributionProfiles, botConfigs, emailConfigs, buildHistory, themeMode, accentPalette
-        case backdropStyle, glassIntensity, customBackdropPath, animateBackdrop
+        case projects, distributionProfiles, botConfigs, emailConfigs, dsymUploadConfigs, buildHistory, themeMode, accentPalette
+        case backdropStyle, glassIntensity, customBackdropPath, animateBackdrop, showMenuBarExtra
     }
 
     init(
@@ -71,18 +73,21 @@ nonisolated private struct PersistedState: Codable, Sendable {
         distributionProfiles: [DistributionProfile] = [],
         botConfigs: [BotConfig] = [],
         emailConfigs: [EmailNotificationConfig] = [],
+        dsymUploadConfigs: [DSYMUploadConfig] = [],
         buildHistory: [BuildRecord] = [],
         themeMode: AppThemeMode = .system,
         accentPalette: AppAccentPalette = .oceanBlue,
         backdropStyle: AppBackdropStyle = .auroraGlass,
         glassIntensity: AppGlassIntensity = .airy,
         customBackdropPath: String? = nil,
-        animateBackdrop: Bool = true
+        animateBackdrop: Bool = true,
+        showMenuBarExtra: Bool = true
     ) {
         self.projects = projects
         self.distributionProfiles = distributionProfiles
         self.botConfigs = botConfigs
         self.emailConfigs = emailConfigs
+        self.dsymUploadConfigs = dsymUploadConfigs
         self.buildHistory = buildHistory
         self.themeMode = themeMode
         self.accentPalette = accentPalette
@@ -90,6 +95,7 @@ nonisolated private struct PersistedState: Codable, Sendable {
         self.glassIntensity = glassIntensity
         self.customBackdropPath = customBackdropPath
         self.animateBackdrop = animateBackdrop
+        self.showMenuBarExtra = showMenuBarExtra
     }
 
     init(from decoder: Decoder) throws {
@@ -98,6 +104,7 @@ nonisolated private struct PersistedState: Codable, Sendable {
         distributionProfiles = try c.decodeIfPresent([DistributionProfile].self, forKey: .distributionProfiles) ?? []
         botConfigs = try c.decodeIfPresent([BotConfig].self, forKey: .botConfigs) ?? []
         emailConfigs = try c.decodeIfPresent([EmailNotificationConfig].self, forKey: .emailConfigs) ?? []
+        dsymUploadConfigs = try c.decodeIfPresent([DSYMUploadConfig].self, forKey: .dsymUploadConfigs) ?? []
         buildHistory = try c.decodeIfPresent([BuildRecord].self, forKey: .buildHistory) ?? []
         themeMode = try c.decodeIfPresent(AppThemeMode.self, forKey: .themeMode) ?? .system
         accentPalette = try c.decodeIfPresent(AppAccentPalette.self, forKey: .accentPalette) ?? .oceanBlue
@@ -105,6 +112,7 @@ nonisolated private struct PersistedState: Codable, Sendable {
         glassIntensity = try c.decodeIfPresent(AppGlassIntensity.self, forKey: .glassIntensity) ?? .airy
         customBackdropPath = try c.decodeIfPresent(String.self, forKey: .customBackdropPath)
         animateBackdrop = try c.decodeIfPresent(Bool.self, forKey: .animateBackdrop) ?? true
+        showMenuBarExtra = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarExtra) ?? true
     }
 }
 
@@ -146,6 +154,7 @@ final class AppStore {
     var distributionProfiles: [DistributionProfile] = []
     var botConfigs: [BotConfig] = []
     var emailConfigs: [EmailNotificationConfig] = []
+    var dsymUploadConfigs: [DSYMUploadConfig] = []
     var buildHistory: [BuildRecord] = []
 
     var themeMode: AppThemeMode = .system {
@@ -185,6 +194,20 @@ final class AppStore {
         }
     }
 
+    var showMenuBarExtra: Bool = true {
+        didSet {
+            persist()
+        }
+    }
+
+    // v1.0.7: IPA 工具箱分段切换（0 体检与审计 / 1 双版本 Diff / 2 深度重签）与 dSYM 崩溃符号化/上传弹窗
+    var ipaToolboxSection: Int = 0
+    var pendingResignIPAPath: String? = nil
+    var showCrashSymbolicatorSheet: Bool = false
+    var pendingCrashSymbolicatorDSYMPath: String? = nil
+    var pendingDSYMFocusID: UUID? = nil
+    var isReuploadingDSYM: Bool = false
+
     // v1.0.6: 多任务批量打包队列 + 签名与证书资产管家
     var buildQueue: [BuildQueueItem] = []
     var activeQueueItemID: UUID? = nil
@@ -208,6 +231,8 @@ final class AppStore {
     var lastBuildProjectID: UUID?
     var currentBuildStage: BuildStage = .prepare
     var currentStageSubtitle: String = ""
+    var currentStageTimings: [BuildStageTiming] = []
+    var activeStageStartedAt: Date? = nil
     var buildProgress: Double = 0
     var buildStartedAt: Date?
     var buildStatus: BuildStatus = .idle
@@ -216,6 +241,7 @@ final class AppStore {
         set { logStore.replaceAll(newValue) }
     }
     var latestBuildError: String?
+    var latestBuildDiagnostics: [BuildDiagnosticItem] = []
     var latestBuildRecord: BuildRecord?
 
     // 记忆化缓存：避免 SidebarView / ProjectOverviewView / BuildWorkbenchView 在 body 渲染期重复执行就绪度与打包能力推导
@@ -297,6 +323,10 @@ final class AppStore {
     private let isCustomStorageDirectory: Bool
     private let inMemoryOnly: Bool
     private var isLoadingPersistedState: Bool = false
+    @ObservationIgnored private static let persistQueue = DispatchQueue(label: "com.ipabuilder.mac.persist", qos: .utility)
+    @ObservationIgnored private var pendingPersistWorkItem: DispatchWorkItem?
+    @ObservationIgnored private var pendingPersistState: PersistedState?
+    @ObservationIgnored private var willTerminateObserver: NSObjectProtocol?
 
     init(inMemoryOnly: Bool = false, storageDirectory: URL? = nil) {
         self.inMemoryOnly = inMemoryOnly
@@ -321,6 +351,16 @@ final class AppStore {
             themeMode.applyToApplication()
             if storageDirectory == nil {
                 NotificationService.requestAuthorizationIfNeeded()
+                willTerminateObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.willTerminateNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    let weakStore = self
+                    Task { @MainActor in
+                        weakStore?.flushPendingPersist()
+                    }
+                }
 
                 Task {
                     await refreshToolchain()
@@ -424,6 +464,21 @@ final class AppStore {
         showToast("已恢复「\(record.scheme) · \(record.packagingType.title)」配置，可直接点击开始打包")
     }
 
+    /// 一键打开 IPA 深度重签工作台（可选带入指定 .ipa 文件）
+    func openResignWorkbench(forIPAPath ipaPath: String? = nil) {
+        if let ipaPath, !ipaPath.isEmpty {
+            pendingResignIPAPath = ipaPath
+        }
+        ipaToolboxSection = 2
+        navigate(to: .ipaInspector)
+    }
+
+    /// 一键打开 dSYM 崩溃日志符号化工具弹窗（可选预绑定指定历史 .dSYM.zip）
+    func openCrashSymbolicator(preferredDSYMPath dsymPath: String? = nil) {
+        pendingCrashSymbolicatorDSYMPath = dsymPath
+        showCrashSymbolicatorSheet = true
+    }
+
     /// 查找指定构建记录之前最近一次同工程成功且 IPA 仍存在于磁盘的记录（用于一键对比 Diff）
     func previousSucceededRecord(before record: BuildRecord) -> BuildRecord? {
         let fm = FileManager.default
@@ -448,6 +503,7 @@ final class AppStore {
             return
         }
 
+        ipaToolboxSection = 1
         navigate(to: .ipaInspector)
         isInspectingIPA = true
         isComparingIPA = true
@@ -477,6 +533,31 @@ final class AppStore {
     func cleanAndRetryBuild(for projectID: UUID) {
         updateProject(projectID) { $0.cleanBeforeBuild = true }
         requestStartBuild(for: projectID)
+    }
+
+    /// 递增 Build 号并重新发起打包（用于 TestFlight 重复上传 ITMS-90189 一键恢复）
+    func incrementBuildAndRetry(for projectID: UUID) {
+        updateProject(projectID) { $0.autoIncrementBuild = true }
+        requestStartBuild(for: projectID)
+    }
+
+    /// 使用 Xcode CLI `xed` 直接打开报错源码文件并定位到指定行号
+    func openSourceFileInXcode(path: String, line: Int?) {
+        guard FileManager.default.fileExists(atPath: path) else {
+            showToast("源文件不存在：\(URL(fileURLWithPath: path).lastPathComponent)", isError: true)
+            return
+        }
+        Task {
+            var args: [String] = []
+            if let line, line > 0 {
+                args.append(contentsOf: ["--line", "\(line)"])
+            }
+            args.append(path)
+            let res = await ShellRunner.run(executable: "/usr/bin/xed", arguments: args)
+            if !res.succeeded {
+                NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            }
+        }
     }
 
     /// 智能增量生成 Git 更新说明（优先按上次成功打包 Commit / 近期 Tag / 最近活跃窗口提炼，自动去重、过滤杂项并去噪）
@@ -673,6 +754,88 @@ final class AppStore {
             return []
         }
         return emailConfigs.filter { project.selectedEmailIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
+    }
+
+    /// 返回与指定 Bundle ID 兼容的已启用 dSYM 符号表上传配置（严格按 Bundle ID 隔离，绝不展示其他应用的符号表配置）
+    func compatibleDSYMUploadConfigs(for bundleID: String) -> [DSYMUploadConfig] {
+        dsymUploadConfigs.filter { $0.isEnabled && $0.matches(bundleID: bundleID) }
+    }
+
+    /// 返回当前工程实际生效的 dSYM 符号表上传方案（与云端 IPA 分发解耦，但严格受当前 Scheme 生效的 Bundle ID 隔离保护）
+    func effectiveSelectedDSYMUploads(for project: IOSProjectRecord) -> [DSYMUploadConfig] {
+        let bundleID = project.lastScan?.bundleIdentifier ?? ""
+        return dsymUploadConfigs.filter {
+            project.selectedDSYMUploadIDs.contains($0.id)
+                && $0.isEnabled
+                && $0.isConfigured
+                && $0.matches(bundleID: bundleID)
+        }
+    }
+
+    /// 清理工程中不再匹配当前 Bundle ID 的 dSYM 符号表勾选（如切换分支 / 多 Flavor Scheme 导致 Bundle ID 变化时）
+    private func sanitizeDSYMSelection(for project: inout IOSProjectRecord) {
+        let bundleID = project.lastScan?.bundleIdentifier ?? ""
+        project.selectedDSYMUploadIDs.removeAll { id in
+            guard let cfg = dsymUploadConfigs.first(where: { $0.id == id }) else { return true }
+            return !cfg.isEnabled || !cfg.matches(bundleID: bundleID)
+        }
+    }
+
+    /// 查找同一工程（或同一 Bundle ID / 全局槽位）下是否已存在相同平台的符号表配置（同工程同平台唯一性约束）
+    func existingDSYMUploadConfig(
+        platform: DSYMUploadPlatform,
+        projectID: UUID?,
+        bundleID: String,
+        excludingID: UUID? = nil
+    ) -> DSYMUploadConfig? {
+        let probe = DSYMUploadConfig(
+            name: "",
+            platform: platform,
+            boundProjectID: projectID,
+            boundBundleID: bundleID
+        )
+        return dsymUploadConfigs.first { cfg in
+            cfg.id != excludingID && cfg.occupiesSamePlatformSlot(as: probe)
+        }
+    }
+
+    func hasDuplicateDSYMUploadConfig(for config: DSYMUploadConfig) -> DSYMUploadConfig? {
+        dsymUploadConfigs.first { cfg in
+            cfg.id != config.id && cfg.occupiesSamePlatformSlot(as: config)
+        }
+    }
+
+    /// 一键跳转到「分发与通知 -> 符号表上传」并聚焦或为当前应用新建绑定对应工程与 Bundle ID 的平台配置
+    func navigateToConfigureDSYMUpload(
+        platform: DSYMUploadPlatform,
+        projectID: UUID? = nil,
+        bundleID: String? = nil,
+        appDisplayName: String? = nil
+    ) {
+        let resolvedProject = projectID.flatMap { pid in projects.first(where: { $0.id == pid }) } ?? selectedProject
+        let targetProjectID = resolvedProject?.id
+        let targetBundleID = (bundleID ?? resolvedProject?.lastScan?.bundleIdentifier ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetAppName = appDisplayName ?? resolvedProject?.displayTitle
+
+        if let existing = existingDSYMUploadConfig(
+            platform: platform,
+            projectID: targetProjectID,
+            bundleID: targetBundleID
+        ) ?? dsymUploadConfigs.first(where: {
+            $0.platform == platform && !targetBundleID.isEmpty && $0.matches(bundleID: targetBundleID)
+        }) {
+            pendingDSYMFocusID = existing.id
+        } else {
+            let created = addDSYMUploadConfig(
+                platform: platform,
+                projectID: targetProjectID,
+                boundBundleID: targetBundleID,
+                appDisplayName: targetAppName
+            )
+            pendingDSYMFocusID = created.id
+        }
+        navigate(to: .distribute)
     }
 
     /// 返回当前打包类型允许展示的分发渠道（严格按打包类型过滤：TestFlight 仅展示 TestFlight，内测/企业仅展示内测渠道）
@@ -908,6 +1071,9 @@ final class AppStore {
             return
         }
         projects.removeAll { $0.id == id }
+        for i in dsymUploadConfigs.indices where dsymUploadConfigs[i].boundProjectID == id {
+            dsymUploadConfigs[i].boundProjectID = nil
+        }
         buildQueue.removeAll { $0.projectID == id && $0.status == .queued }
         packagingAvailCache.removeValue(forKey: id)
         readinessCache.removeValue(forKey: id)
@@ -978,8 +1144,16 @@ final class AppStore {
                 autoMatchExtensionProfiles(for: &projects[freshIdx])
             }
 
-            // 5. 重校验分发渠道合法性（防止旧配置与新分支打包类型不兼容）
+            // 5. 重校验分发渠道与 dSYM 符号表合法性（防止旧配置与新分支打包类型 / 新 Bundle ID 不匹配），并自动回填同 Bundle ID 的工程关联
+            if !result.bundleIdentifier.isEmpty {
+                for i in dsymUploadConfigs.indices where dsymUploadConfigs[i].boundProjectID == nil {
+                    if dsymUploadConfigs[i].normalizedBoundBundleID.caseInsensitiveCompare(result.bundleIdentifier) == .orderedSame {
+                        dsymUploadConfigs[i].boundProjectID = id
+                    }
+                }
+            }
             sanitizeDistributionSelection(for: &projects[freshIdx])
+            sanitizeDSYMSelection(for: &projects[freshIdx])
 
             // 6. 切换分支后清空旧分支遗留的更新说明草稿与历史报错横幅，避免错发旧分支变更说明
             if afterBranchChange && selectedProjectID == id {
@@ -1067,6 +1241,7 @@ final class AppStore {
             autoMatchExtensionProfiles(for: &projects[freshIdx])
         }
         sanitizeDistributionSelection(for: &projects[freshIdx])
+        sanitizeDSYMSelection(for: &projects[freshIdx])
         persist()
     }
 
@@ -1164,7 +1339,8 @@ final class AppStore {
             namingRule: proj.namingRule,
             selectedDistributionID: proj.selectedDistributionID,
             selectedBotIDs: proj.selectedBotIDs,
-            selectedEmailIDs: proj.selectedEmailIDs
+            selectedEmailIDs: proj.selectedEmailIDs,
+            selectedDSYMUploadIDs: proj.selectedDSYMUploadIDs
         )
         updateProject(projectID) { p in
             p.presets.removeAll { $0.name == trimmed }
@@ -1205,6 +1381,9 @@ final class AppStore {
             p.selectedEmailIDs = preset.selectedEmailIDs.filter { id in
                 emailConfigs.contains(where: { $0.id == id })
             }
+            p.selectedDSYMUploadIDs = preset.selectedDSYMUploadIDs.filter { id in
+                dsymUploadConfigs.contains(where: { $0.id == id })
+            }
         }
         if contextChanged && !inMemoryOnly {
             Task { await refreshBuildContext(for: projectID) }
@@ -1233,6 +1412,7 @@ final class AppStore {
     }
 
     func inspectIPA(at path: String) {
+        ipaToolboxSection = 0
         navigate(to: .ipaInspector)
         isInspectingIPA = true
         ipaInspectionError = nil
@@ -1609,6 +1789,8 @@ final class AppStore {
         // 群机器人与邮件通知强依赖云端分发通道（推送的是在线安装链接而非原始 .ipa 文件）；仅本地打包时不触发通知
         let selectedBots = effectiveSelectedBots(for: proj)
         let selectedEmails = effectiveSelectedEmails(for: proj)
+        // dSYM 符号表上传与 IPA 云端分发完全解耦，只要勾选即可在打包后自动上传并注入 dwarf-with-dsym
+        let selectedDSYMs = effectiveSelectedDSYMUploads(for: proj)
 
         let managedVaultDir = ProjectScanner.managedProjectArchiveDirectory(projectName: scan.projectName)
 
@@ -1649,7 +1831,11 @@ final class AppStore {
             changelog: effectiveChangelog(for: proj.id),
             distributions: selectedDists,
             bots: selectedBots,
-            emails: selectedEmails
+            emails: selectedEmails,
+            dsymUploadConfigs: selectedDSYMs,
+            discoveredGoogleServicePlistPath: scan.discoveredGoogleServicePlistPath,
+            discoveredFirebaseUploadSymbolsPath: scan.discoveredFirebaseUploadSymbolsPath,
+            forceDwarfWithDSYM: !selectedDSYMs.isEmpty
         )
 
         let cancelBox = ProcessCancellationBox()
@@ -1658,11 +1844,14 @@ final class AppStore {
         lastBuildProjectID = projectID
         currentBuildStage = .prepare
         currentStageSubtitle = "正在初始化构建环境..."
+        currentStageTimings = []
+        activeStageStartedAt = Date()
         buildProgress = 0.03
         buildStartedAt = Date()
         buildStatus = .running
         logStore.clear()
         latestBuildError = nil
+        latestBuildDiagnostics = []
         latestBuildRecord = nil
 
         let targetLogStore = logStore
@@ -1670,6 +1859,9 @@ final class AppStore {
             onStageChange: { [weak self] stage, subtitle in
                 let weakStore = self
                 Task { @MainActor in
+                    if weakStore?.currentBuildStage != stage {
+                        weakStore?.activeStageStartedAt = Date()
+                    }
                     weakStore?.currentBuildStage = stage
                     weakStore?.currentStageSubtitle = subtitle
                 }
@@ -1682,6 +1874,12 @@ final class AppStore {
             },
             onLog: { level, text in
                 targetLogStore.enqueueFromBackground(level: level, text: text)
+            },
+            onStageTimings: { [weak self] timings in
+                let weakStore = self
+                Task { @MainActor in
+                    weakStore?.currentStageTimings = timings
+                }
             }
         )
 
@@ -1694,8 +1892,11 @@ final class AppStore {
             self.logStore.flushBufferedLines()
             self.activeCancellationBox = nil
             self.activeBuildProjectID = nil
+            self.activeStageStartedAt = nil
             self.buildStatus = record.status
             self.latestBuildError = record.errorSummary
+            self.latestBuildDiagnostics = record.diagnostics
+            self.currentStageTimings = record.stageTimings
             self.latestBuildRecord = record
             self.buildProgress = record.status == .succeeded ? 1.0 : self.buildProgress
             if let ipa = record.ipaPath {
@@ -1710,7 +1911,7 @@ final class AppStore {
             }
             self.persist()
 
-            await self.refreshToolchain()
+            await self.refreshManagedVaultSize()
             NotificationService.notifyBuildFinished(record: record)
 
             switch record.status {
@@ -1867,6 +2068,7 @@ final class AppStore {
                 autoMatchManualSigning(for: &proj)
             }
             sanitizeDistributionSelection(for: &proj)
+            sanitizeDSYMSelection(for: &proj)
         }
 
         buildQueue[idx].status = .running
@@ -2386,6 +2588,7 @@ final class AppStore {
             distributions: distributionProfiles,
             bots: botConfigs,
             emails: emailConfigs,
+            dsymConfigs: dsymUploadConfigs,
             redactSecrets: redactSecrets
         )
         let encoder = JSONEncoder()
@@ -2402,7 +2605,7 @@ final class AppStore {
         if panel.runModal() == .OK, let dest = panel.url {
             do {
                 try data.write(to: dest, options: .atomic)
-                showToast("已导出团队配置（\(bundle.distributionProfiles.count) 个渠道、\(bundle.botConfigs.count) 个机器人、\(bundle.emailConfigs.count) 个邮箱）")
+                showToast("已导出团队配置（\(bundle.distributionProfiles.count) 渠道、\(bundle.botConfigs.count) 机器人、\(bundle.emailConfigs.count) 邮箱、\(bundle.dsymUploadConfigs.count) 符号表）")
                 NSWorkspace.shared.activateFileViewerSelecting([dest])
             } catch {
                 showToast("导出失败：\(error.localizedDescription)", isError: true)
@@ -2422,17 +2625,18 @@ final class AppStore {
             let data = try Data(contentsOf: url)
             let imported = try JSONDecoder().decode(TeamConfigBundle.self, from: data)
             let stats = mergeTeamConfig(imported)
-            showToast("导入完成：新增 \(stats.addedDists) 个渠道、\(stats.addedBots) 个机器人、\(stats.addedEmails) 个邮箱")
+            showToast("导入完成：新增 \(stats.addedDists) 渠道、\(stats.addedBots) 机器人、\(stats.addedEmails) 邮箱、\(stats.addedDSYMs) 符号表")
         } catch {
             showToast("导入失败，请确认是有效的 IPA Builder 配置 JSON：\(error.localizedDescription)", isError: true)
         }
     }
 
     @discardableResult
-    func mergeTeamConfig(_ bundle: TeamConfigBundle) -> (addedDists: Int, addedBots: Int, addedEmails: Int) {
+    func mergeTeamConfig(_ bundle: TeamConfigBundle) -> (addedDists: Int, addedBots: Int, addedEmails: Int, addedDSYMs: Int) {
         var addedDists = 0
         var addedBots = 0
         var addedEmails = 0
+        var addedDSYMs = 0
 
         for dist in bundle.distributionProfiles {
             let duplicate = distributionProfiles.contains { $0.name == dist.name && $0.platform == dist.platform }
@@ -2461,10 +2665,29 @@ final class AppStore {
                 addedEmails += 1
             }
         }
-        if addedDists > 0 || addedBots > 0 || addedEmails > 0 {
+        for dsym in bundle.dsymUploadConfigs {
+            var copy = dsym
+            copy.id = UUID()
+            // 按 Bundle ID 自动关联本机已导入工程（无对应本地工程时保持 nil，保留 boundBundleID 供未来导入后自动接管）
+            if !copy.normalizedBoundBundleID.isEmpty,
+               let matchedProject = projects.first(where: {
+                   ($0.lastScan?.bundleIdentifier ?? "").caseInsensitiveCompare(copy.normalizedBoundBundleID) == .orderedSame
+               }) {
+                copy.boundProjectID = matchedProject.id
+            } else {
+                copy.boundProjectID = nil
+            }
+            // 同工程/同 Bundle ID 下同一种平台严格唯一，绝不重复导入
+            let duplicate = dsymUploadConfigs.contains { $0.occupiesSamePlatformSlot(as: copy) }
+            if !duplicate {
+                dsymUploadConfigs.append(copy)
+                addedDSYMs += 1
+            }
+        }
+        if addedDists > 0 || addedBots > 0 || addedEmails > 0 || addedDSYMs > 0 {
             persist()
         }
-        return (addedDists, addedBots, addedEmails)
+        return (addedDists, addedBots, addedEmails, addedDSYMs)
     }
 
     // MARK: - Distribution & Bots CRUD
@@ -2579,6 +2802,162 @@ final class AppStore {
         return outcome
     }
 
+    // MARK: - dSYM 符号表上传配置 CRUD 与历史补传（同工程同平台严格唯一）
+
+    @discardableResult
+    func addDSYMUploadConfig(
+        platform: DSYMUploadPlatform,
+        projectID: UUID? = nil,
+        boundBundleID: String? = nil,
+        appDisplayName: String? = nil,
+        forceGlobalScope: Bool = false
+    ) -> DSYMUploadConfig {
+        let resolvedProject: IOSProjectRecord? = {
+            if forceGlobalScope { return nil }
+            if let pid = projectID {
+                return projects.first(where: { $0.id == pid })
+            }
+            if let bid = boundBundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !bid.isEmpty {
+                return projects.first(where: { ($0.lastScan?.bundleIdentifier ?? "").caseInsensitiveCompare(bid) == .orderedSame })
+            }
+            return selectedProject ?? projects.first
+        }()
+
+        // Firebase 与 Custom HTTP 允许全局作用域；单应用平台（Bugly / Sentry / 友盟）强制归属具体工程
+        let effectiveProjectID: UUID?
+        let effectiveBoundID: String
+        if forceGlobalScope && (platform == .firebase || platform == .customHTTP) {
+            effectiveProjectID = nil
+            effectiveBoundID = ""
+        } else if let explicitBid = boundBundleID {
+            effectiveProjectID = resolvedProject?.id
+            effectiveBoundID = explicitBid.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            switch platform {
+            case .bugly, .sentry, .umeng:
+                effectiveProjectID = resolvedProject?.id
+                effectiveBoundID = resolvedProject?.lastScan?.bundleIdentifier ?? ""
+            case .firebase, .customHTTP:
+                if let pid = projectID, let proj = projects.first(where: { $0.id == pid }) {
+                    effectiveProjectID = proj.id
+                    effectiveBoundID = proj.lastScan?.bundleIdentifier ?? ""
+                } else {
+                    effectiveProjectID = nil
+                    effectiveBoundID = ""
+                }
+            }
+        }
+
+        // 唯一性硬门禁：同一工程（或同一 Bundle ID / 全局槽位）下，同一平台严禁创建多份
+        if let existing = existingDSYMUploadConfig(
+            platform: platform,
+            projectID: effectiveProjectID,
+            bundleID: effectiveBoundID
+        ) {
+            let scopeLabel = resolvedProject?.displayTitle ?? (effectiveBoundID.isEmpty ? "全局" : effectiveBoundID)
+            showToast("「\(scopeLabel)」已存在 \(platform.title) 配置（同工程同平台仅限 1 份），已自动定位")
+            return existing
+        }
+
+        let appLabel = (appDisplayName ?? resolvedProject?.displayTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let name: String = (!effectiveBoundID.isEmpty && !appLabel.isEmpty)
+            ? "\(platform.shortTitle) · \(appLabel)"
+            : platform.title
+
+        let config = DSYMUploadConfig(
+            name: name,
+            platform: platform,
+            boundProjectID: effectiveProjectID,
+            boundBundleID: effectiveBoundID
+        )
+        dsymUploadConfigs.append(config)
+        persist()
+        return config
+    }
+
+    @discardableResult
+    func updateDSYMUploadConfig(_ config: DSYMUploadConfig) -> Bool {
+        if let conflict = hasDuplicateDSYMUploadConfig(for: config) {
+            showToast("保存失败：与现有配置「\(conflict.name)」重复（同一工程下 \(config.platform.title) 仅允许配置 1 份）", isError: true)
+            return false
+        }
+        if let idx = dsymUploadConfigs.firstIndex(where: { $0.id == config.id }) {
+            dsymUploadConfigs[idx] = config
+            for i in projects.indices {
+                sanitizeDSYMSelection(for: &projects[i])
+            }
+            persist()
+            return true
+        }
+        return false
+    }
+
+    func deleteDSYMUploadConfig(id: UUID) {
+        dsymUploadConfigs.removeAll { $0.id == id }
+        for i in projects.indices {
+            projects[i].selectedDSYMUploadIDs.removeAll { $0 == id }
+        }
+        persist()
+    }
+
+    /// 针对历史产物的一键「补传 dSYM」（严格校验 Bundle ID 匹配，绝不允许跨应用补传；补传结果按平台覆写更新不留残余旧错标）
+    @discardableResult
+    func reuploadDSYM(for record: BuildRecord, configIDs: [UUID]) async -> [DSYMUploadOutcome] {
+        guard let dsymPath = record.dsymZipPath, FileManager.default.fileExists(atPath: dsymPath) else {
+            showToast("该历史产物缺少本地 .dSYM.zip 文件，无法补传", isError: true)
+            return []
+        }
+        let targets = dsymUploadConfigs.filter {
+            configIDs.contains($0.id) && $0.isEnabled && $0.isConfigured && $0.matches(bundleID: record.bundleIdentifier)
+        }
+        guard !targets.isEmpty else {
+            showToast("请至少选择一个绑定于 \(record.bundleIdentifier) 且配置就绪的符号表平台", isError: true)
+            return []
+        }
+
+        isReuploadingDSYM = true
+        defer { isReuploadingDSYM = false }
+
+        let projScan = projects.first(where: { $0.id == record.projectID })?.lastScan
+        let context = DSYMUploadContext(
+            dsymZipPath: dsymPath,
+            unzippedDSYMsDir: nil,
+            bundleID: record.bundleIdentifier,
+            version: record.version,
+            buildNumber: record.buildNumber,
+            dsymUUIDs: record.dsymUUIDs,
+            discoveredGoogleServicePlistPath: projScan?.discoveredGoogleServicePlistPath,
+            discoveredFirebaseUploadSymbolsPath: projScan?.discoveredFirebaseUploadSymbolsPath
+        )
+
+        var outcomes: [DSYMUploadOutcome] = []
+        for cfg in targets {
+            let outcome = await DSYMUploadService.upload(config: cfg, context: context) { _, _ in }
+            outcomes.append(outcome)
+        }
+
+        if let freshIdx = buildHistory.firstIndex(where: { $0.id == record.id }) {
+            for outcome in outcomes {
+                if let existingIdx = buildHistory[freshIdx].dsymUploadOutcomes.firstIndex(where: {
+                    $0.platform == outcome.platform && $0.configName == outcome.configName
+                }) {
+                    buildHistory[freshIdx].dsymUploadOutcomes[existingIdx] = outcome
+                } else {
+                    buildHistory[freshIdx].dsymUploadOutcomes.append(outcome)
+                }
+            }
+            persist()
+        }
+
+        let okCount = outcomes.filter(\.succeeded).count
+        if okCount == outcomes.count {
+            showToast("✅ 已成功补传 dSYM 至 \(okCount) 个平台")
+        } else if let firstFail = outcomes.first(where: { !$0.succeeded }) {
+            showToast("⚠️ 补传完成 (\(okCount)/\(outcomes.count))：\(firstFail.configName) \(firstFail.message)", isError: true)
+        }
+        return outcomes
+    }
+
     func resendBotNotifications(for record: BuildRecord) async {
         let hasCloudLink = record.primaryDownloadURL != nil
             || record.distributionOutcomes.contains(where: { $0.platform == .testFlight && $0.succeeded })
@@ -2688,10 +3067,20 @@ final class AppStore {
         }
     }
 
-    func refreshToolchain() async {
+    func refreshToolchain(forceRefresh: Bool = false) async {
         isRefreshingToolchain = true
         defer { isRefreshingToolchain = false }
-        toolchainInfo = await ProjectScanner.inspectToolchainEnvironment()
+        toolchainInfo = await ProjectScanner.inspectToolchainEnvironment(forceRefresh: forceRefresh)
+    }
+
+    /// 极速刷新沙盒产物库体积（仅 2ms，避免每次打包后重复拉起 Ruby/Flutter 进程检查工具链版本）
+    func refreshManagedVaultSize() async {
+        let vaultPath = ProjectScanner.managedArchivesRootDirectory()
+        let size: Int64 = await Task.detached(priority: .utility) {
+            ProjectScanner.computeDirectorySize(atPath: vaultPath)
+        }.value
+        toolchainInfo.managedVaultPath = vaultPath
+        toolchainInfo.managedVaultSizeBytes = size
     }
 
     // MARK: - 自定义窗口背景图管理（安全拷贝至软件专属目录，防止原图被删失效）
@@ -2834,15 +3223,18 @@ final class AppStore {
                 distributions: state.distributionProfiles,
                 bots: state.botConfigs,
                 emails: state.emailConfigs,
+                dsymConfigs: state.dsymUploadConfigs,
                 secrets: secrets
             )
             self.distributionProfiles = hydrated.dists
             self.botConfigs = hydrated.bots
             self.emailConfigs = hydrated.emails
+            self.dsymUploadConfigs = hydrated.dsymConfigs
         } else {
             self.distributionProfiles = state.distributionProfiles
             self.botConfigs = state.botConfigs
             self.emailConfigs = state.emailConfigs
+            self.dsymUploadConfigs = state.dsymUploadConfigs
         }
         for i in self.projects.indices {
             sanitizeDistributionSelection(for: &self.projects[i])
@@ -2853,6 +3245,7 @@ final class AppStore {
         self.glassIntensity = state.glassIntensity
         self.customBackdropPath = state.customBackdropPath
         self.animateBackdrop = state.animateBackdrop
+        self.showMenuBarExtra = state.showMenuBarExtra
         // 若此前选了自定义壁纸但文件已丢失，自动安全回退为默认「极光流云」门面背景
         if state.backdropStyle == .customImage,
            let path = state.customBackdropPath,
@@ -2863,15 +3256,72 @@ final class AppStore {
         }
     }
 
-    func persist() {
+    func persist(immediately: Bool = false) {
         guard !inMemoryOnly, !isLoadingPersistedState else { return }
 
-        // 优先将敏感 API Key / Token / 加签密钥 / SMTP 授权码加密写入本地 AES-256-GCM 独立保险箱 (.secrets.vault)，state.json 仅留脱敏结构；
-        // 当所有敏感配置均被清空时同步移除保险箱文件，确保已删凭证不留残留
-        let (cleanDists, cleanBots, cleanEmails, secrets) = KeychainService.extractAndRedact(
-            distributions: distributionProfiles,
-            bots: botConfigs,
-            emails: emailConfigs
+        let snapshot = PersistedState(
+            projects: projects,
+            distributionProfiles: distributionProfiles,
+            botConfigs: botConfigs,
+            emailConfigs: emailConfigs,
+            dsymUploadConfigs: dsymUploadConfigs,
+            buildHistory: buildHistory,
+            themeMode: themeMode,
+            accentPalette: accentPalette,
+            backdropStyle: backdropStyle,
+            glassIntensity: glassIntensity,
+            customBackdropPath: customBackdropPath,
+            animateBackdrop: animateBackdrop,
+            showMenuBarExtra: showMenuBarExtra
+        )
+        let targetStorageURL = storageURL
+        let targetVaultURL = vaultURL
+
+        // 单元测试隔离目录或显式立即落盘场景：同步原子写入，保证立即可读
+        if immediately || isCustomStorageDirectory {
+            pendingPersistWorkItem?.cancel()
+            pendingPersistWorkItem = nil
+            pendingPersistState = nil
+            Self.writePersistedSnapshot(snapshot, storageURL: targetStorageURL, vaultURL: targetVaultURL)
+            return
+        }
+
+        // 真实运行态：180ms 防抖合并并投递至后台串行队列加密落盘，彻底消除主线程掉帧
+        pendingPersistState = snapshot
+        pendingPersistWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            Self.writePersistedSnapshot(snapshot, storageURL: targetStorageURL, vaultURL: targetVaultURL)
+            Task { @MainActor [weak self] in
+                self?.pendingPersistState = nil
+            }
+        }
+        pendingPersistWorkItem = workItem
+        Self.persistQueue.asyncAfter(deadline: .now() + 0.18, execute: workItem)
+    }
+
+    /// 退出前立即同步落盘所有尚未写入的防抖快照，确保 0 丢数据
+    func flushPendingPersist() {
+        guard !inMemoryOnly, let snapshot = pendingPersistState else { return }
+        pendingPersistWorkItem?.cancel()
+        pendingPersistWorkItem = nil
+        pendingPersistState = nil
+        let targetStorageURL = storageURL
+        let targetVaultURL = vaultURL
+        Self.persistQueue.sync {
+            Self.writePersistedSnapshot(snapshot, storageURL: targetStorageURL, vaultURL: targetVaultURL)
+        }
+    }
+
+    nonisolated private static func writePersistedSnapshot(
+        _ raw: PersistedState,
+        storageURL: URL,
+        vaultURL: URL
+    ) {
+        let (cleanDists, cleanBots, cleanEmails, cleanDSYMs, secrets) = KeychainService.extractAndRedact(
+            distributions: raw.distributionProfiles,
+            bots: raw.botConfigs,
+            emails: raw.emailConfigs,
+            dsymConfigs: raw.dsymUploadConfigs
         )
         let savedToVault: Bool
         if secrets.isEmpty {
@@ -2881,20 +3331,14 @@ final class AppStore {
             savedToVault = KeychainService.saveSecretsMap(secrets, vaultURL: vaultURL)
         }
 
-        let state = PersistedState(
-            projects: projects,
-            distributionProfiles: savedToVault ? cleanDists : distributionProfiles,
-            botConfigs: savedToVault ? cleanBots : botConfigs,
-            emailConfigs: savedToVault ? cleanEmails : emailConfigs,
-            buildHistory: buildHistory,
-            themeMode: themeMode,
-            accentPalette: accentPalette,
-            backdropStyle: backdropStyle,
-            glassIntensity: glassIntensity,
-            customBackdropPath: customBackdropPath,
-            animateBackdrop: animateBackdrop
-        )
-        if let data = try? JSONEncoder().encode(state) {
+        var stateToWrite = raw
+        if savedToVault {
+            stateToWrite.distributionProfiles = cleanDists
+            stateToWrite.botConfigs = cleanBots
+            stateToWrite.emailConfigs = cleanEmails
+            stateToWrite.dsymUploadConfigs = cleanDSYMs
+        }
+        if let data = try? JSONEncoder().encode(stateToWrite) {
             try? data.write(to: storageURL, options: .atomic)
         }
     }

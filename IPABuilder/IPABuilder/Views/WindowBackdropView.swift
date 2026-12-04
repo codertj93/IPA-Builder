@@ -92,11 +92,14 @@ struct WindowBackdropView: View {
     }
 }
 
-/// 60fps Metal 异步流体光影画布（准周期无理数涡旋场 + 傅里叶行波丝绸光幕 + 柔光微粒）
+/// 60fps Metal 异步流体光影画布（准周期无理数涡旋场 + 傅里叶行波丝绸光幕 + 柔光微粒 + 后台自动休眠 0% GPU）
 private struct FluidAuroraCanvasView: View {
     let style: AppBackdropStyle
     let isDark: Bool
     let accent: AppAccentPalette
+
+    @State private var isAppActive: Bool = NSApp?.isActive ?? true
+    @State private var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     // 无理数频率常量：保证多谐波叠加轨迹永不机械重复
     private static let phi: Double = 1.6180339887
@@ -112,8 +115,9 @@ private struct FluidAuroraCanvasView: View {
             default: return 0.64
             }
         }()
+        let frameInterval: Double = isLowPowerMode ? (1.0 / 30.0) : (1.0 / 60.0)
 
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+        TimelineView(.animation(minimumInterval: frameInterval, paused: !isAppActive)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate * speed
 
             Canvas(opaque: false, colorMode: .linear, rendersAsynchronously: true) { ctx, size in
@@ -171,6 +175,15 @@ private struct FluidAuroraCanvasView: View {
                 // 阶段 C：10 颗柔和上浮微光散景（极克制余弦呼吸，赋予空间纵深感）
                 drawFloatingBokehMotes(ctx: &ctx, w: w, h: h, t: t, color: palette.moteColor)
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            isAppActive = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            isAppActive = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name.NSProcessInfoPowerStateDidChange)) { _ in
+            isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
         }
     }
 

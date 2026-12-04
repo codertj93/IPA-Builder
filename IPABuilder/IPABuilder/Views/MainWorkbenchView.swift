@@ -110,6 +110,7 @@ struct MainWorkbenchView: View {
         }
         .environment(\.isGlassBackdropEnabled, store.backdropStyle.usesGlassSurface)
         .environment(\.appGlassIntensity, store.glassIntensity)
+        .environment(\.appAccentPalette, store.accentPalette)
         .font(AppFont.body)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .toolbar {
@@ -239,7 +240,8 @@ struct MainWorkbenchView: View {
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: store.toastMessage)
         .animation(.spring(response: 0.32, dampingFraction: 0.84), value: shouldShowFloatingMiniBuildBar)
-        .tint(store.accentPalette.color)
+        // 仅注入 .accentColor 供主按钮、开关与选中态读取，严禁在窗口根节点注入全局 .tint，
+        // 避免 macOS 26/27 活跃窗口将全站所有 .buttonStyle(.bordered) 次级按钮染成低对比度深色文字
         .accentColor(store.accentPalette.color)
         .preferredColorScheme(store.themeMode.preferredColorScheme)
         .sheet(item: $store.pendingPreBuildGitAlert) { context in
@@ -250,6 +252,9 @@ struct MainWorkbenchView: View {
         }
         .sheet(isPresented: $store.showBuildQueueSheet) {
             BuildQueueSheet(store: store)
+        }
+        .sheet(isPresented: $store.showCrashSymbolicatorSheet) {
+            CrashSymbolicatorSheet(store: store)
         }
         .sheet(isPresented: $store.showUpdateSheet) {
             if let release = store.latestAvailableRelease {

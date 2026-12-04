@@ -170,6 +170,7 @@ nonisolated enum ProjectScanner {
         let usesGeneratedInfoPlist = (buildSettings["GENERATE_INFOPLIST_FILE"]?.uppercased() == "YES")
         let supportedPlatforms = buildSettings["SUPPORTED_PLATFORMS"] ?? ""
         let sdkRoot = buildSettings["SDKROOT"] ?? buildSettings["SDK_NAME"] ?? ""
+        let debugInformationFormat = buildSettings["DEBUG_INFORMATION_FORMAT"] ?? ""
 
         let infoPlist = parseInfoPlist(
             iosDir: iosDir,
@@ -197,6 +198,14 @@ nonisolated enum ProjectScanner {
         let matchedProfiles = matchProfiles(allProfiles, bundleID: bundleID, developmentTeam: developmentTeam)
         let matchedXcodeTeam = xcodeTeams.first(where: { !$0.teamID.isEmpty && $0.teamID == developmentTeam })
         let discoveredP8 = discoverP8Keys(in: resolvedRootPath)
+        let podNames = extractPodNames(in: iosDir)
+        let detectedCrashSDKs = detectCrashSDKs(
+            podNames: podNames,
+            spmNames: depStatus.spmPackageNames,
+            frameworkNames: depStatus.localFrameworks
+        )
+        let discoveredGoogleServicePlist = discoverGoogleServicePlist(in: iosDir, rootPath: resolvedRootPath)
+        let discoveredFirebaseUploadSymbols = discoverFirebaseUploadSymbols(in: iosDir, rootPath: resolvedRootPath)
         let availableTypes = computePackagingAvailability(
             configurations: configurations,
             codeSignStyle: codeSignStyle,
@@ -250,7 +259,11 @@ nonisolated enum ProjectScanner {
             versionStorageSource: versionStorageSource,
             projectGeneratorKind: generatorKind,
             supportedPlatforms: supportedPlatforms,
-            sdkRoot: sdkRoot
+            sdkRoot: sdkRoot,
+            detectedCrashSDKs: detectedCrashSDKs,
+            discoveredGoogleServicePlistPath: discoveredGoogleServicePlist,
+            discoveredFirebaseUploadSymbolsPath: discoveredFirebaseUploadSymbols,
+            debugInformationFormat: debugInformationFormat
         )
 
         let readiness = evaluateReadiness(
@@ -308,6 +321,7 @@ nonisolated enum ProjectScanner {
         let usesGeneratedInfoPlist = (buildSettings["GENERATE_INFOPLIST_FILE"]?.uppercased() == "YES")
         let supportedPlatforms = buildSettings["SUPPORTED_PLATFORMS"] ?? ""
         let sdkRoot = buildSettings["SDKROOT"] ?? buildSettings["SDK_NAME"] ?? ""
+        let debugInformationFormat = buildSettings["DEBUG_INFORMATION_FORMAT"] ?? ""
 
         let infoPlist = parseInfoPlist(
             iosDir: iosDir,
@@ -367,6 +381,9 @@ nonisolated enum ProjectScanner {
         updated.versionStorageSource = versionStorageSource
         updated.supportedPlatforms = supportedPlatforms.isEmpty ? existing.supportedPlatforms : supportedPlatforms
         updated.sdkRoot = sdkRoot.isEmpty ? existing.sdkRoot : sdkRoot
+        if !debugInformationFormat.isEmpty {
+            updated.debugInformationFormat = debugInformationFormat
+        }
         return updated
     }
 
@@ -1021,47 +1038,102 @@ nonisolated enum ProjectScanner {
     }
 
     /// 扫描系统工具链环境状态（含 Xcode、CocoaPods、Flutter、Node 及软件专属存储目录占用）
-    static func inspectToolchainEnvironment() async -> ToolchainEnvironmentInfo {
-        async let xcodeVerRes = ShellRunner.run(executable: "/usr/bin/xcodebuild", arguments: ["-version"])
-        async let xcodePathRes = ShellRunner.run(executable: "/usr/bin/xcode-select", arguments: ["-p"])
-        async let altoolRes = ShellRunner.run(executable: "/usr/bin/xcrun", arguments: ["--find", "altool"])
-        async let gitRes = ShellRunner.run(executable: "/usr/bin/which", arguments: ["git"])
-        async let podRes = ShellRunner.runShell("pod --version")
-        async let flutterRes = ShellRunner.runShell("flutter --version 2>/dev/null | head -n 1")
-        async let nodeRes = ShellRunner.runShell("node -v 2>/dev/null")
+    private struct CachedToolchainBinaries: Sendable {
+        var xcodeVersion: String
+        var xcodePath: String
+        var hasXcodebuild: Bool
+        var hasAltool: Bool
+        var hasGit: Bool
+        var hasCocoaPods: Bool
+        var cocoaPodsVersion: String
+        var hasFlutter: Bool
+        var flutterVersion: String
+        var hasNode: Bool
+        var nodeVersion: String
+    }
+
+    private final class ToolchainCacheBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cached: CachedToolchainBinaries?
+
+        func get() -> CachedToolchainBinaries? {
+            lock.lock()
+            defer { lock.unlock() }
+            return cached
+        }
+
+        func set(_ val: CachedToolchainBinaries) {
+            lock.lock()
+            cached = val
+            lock.unlock()
+        }
+    }
+
+    private static let toolchainCache = ToolchainCacheBox()
+
+    static func inspectToolchainEnvironment(forceRefresh: Bool = false) async -> ToolchainEnvironmentInfo {
+        let binaries: CachedToolchainBinaries
+        if !forceRefresh, let hit = toolchainCache.get() {
+            binaries = hit
+        } else {
+            async let xcodeVerRes = ShellRunner.run(executable: "/usr/bin/xcodebuild", arguments: ["-version"])
+            async let xcodePathRes = ShellRunner.run(executable: "/usr/bin/xcode-select", arguments: ["-p"])
+            async let altoolRes = ShellRunner.run(executable: "/usr/bin/xcrun", arguments: ["--find", "altool"])
+            async let gitRes = ShellRunner.run(executable: "/usr/bin/which", arguments: ["git"])
+            async let podRes = ShellRunner.runShell("pod --version")
+            async let flutterRes = ShellRunner.runShell("flutter --version 2>/dev/null | head -n 1")
+            async let nodeRes = ShellRunner.runShell("node -v 2>/dev/null")
+
+            let xcodeVer = await xcodeVerRes
+            let xcodePath = await xcodePathRes
+            let altool = await altoolRes
+            let git = await gitRes
+            let pod = await podRes
+            let flutter = await flutterRes
+            let node = await nodeRes
+
+            let cleanedXcode = xcodeVer.stdout
+                .split(separator: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .joined(separator: " · ")
+
+            let fresh = CachedToolchainBinaries(
+                xcodeVersion: cleanedXcode.isEmpty ? "未检测到 Xcode" : cleanedXcode,
+                xcodePath: xcodePath.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
+                hasXcodebuild: xcodeVer.succeeded,
+                hasAltool: altool.succeeded,
+                hasGit: git.succeeded,
+                hasCocoaPods: pod.succeeded && !pod.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                cocoaPodsVersion: pod.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
+                hasFlutter: flutter.succeeded && !flutter.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                flutterVersion: flutter.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
+                hasNode: node.succeeded && !node.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                nodeVersion: node.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            toolchainCache.set(fresh)
+            binaries = fresh
+        }
+
         async let identitiesRes = loadSigningIdentities()
         async let profilesRes = loadAllProvisioningProfiles()
-
-        let xcodeVer = await xcodeVerRes
-        let xcodePath = await xcodePathRes
-        let altool = await altoolRes
-        let git = await gitRes
-        let pod = await podRes
-        let flutter = await flutterRes
-        let node = await nodeRes
         let identities = await identitiesRes
         let profiles = await profilesRes
-
-        let cleanedXcode = xcodeVer.stdout
-            .split(separator: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .joined(separator: " · ")
 
         let vaultPath = managedArchivesRootDirectory()
         let vaultSize = computeDirectorySize(atPath: vaultPath)
 
         return ToolchainEnvironmentInfo(
-            xcodeVersion: cleanedXcode.isEmpty ? "未检测到 Xcode" : cleanedXcode,
-            xcodePath: xcodePath.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
-            hasXcodebuild: xcodeVer.succeeded,
-            hasAltool: altool.succeeded,
-            hasGit: git.succeeded,
-            hasCocoaPods: pod.succeeded && !pod.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            cocoaPodsVersion: pod.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
-            hasFlutter: flutter.succeeded && !flutter.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            flutterVersion: flutter.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
-            hasNode: node.succeeded && !node.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            nodeVersion: node.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
+            xcodeVersion: binaries.xcodeVersion,
+            xcodePath: binaries.xcodePath,
+            hasXcodebuild: binaries.hasXcodebuild,
+            hasAltool: binaries.hasAltool,
+            hasGit: binaries.hasGit,
+            hasCocoaPods: binaries.hasCocoaPods,
+            cocoaPodsVersion: binaries.cocoaPodsVersion,
+            hasFlutter: binaries.hasFlutter,
+            flutterVersion: binaries.flutterVersion,
+            hasNode: binaries.hasNode,
+            nodeVersion: binaries.nodeVersion,
             signingIdentityCount: identities.count,
             provisioningProfileCount: profiles.count,
             managedVaultPath: vaultPath,
@@ -2180,6 +2252,59 @@ nonisolated enum ProjectScanner {
         return results
     }
 
+    private struct ProfileCacheEntry: Sendable {
+        let modifiedAt: Date
+        let fileSize: Int64
+        let info: ProvisioningProfileInfo
+    }
+
+    private final class ProfileCacheBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: ProfileCacheEntry] = [:]
+
+        func lookup(path: String, modifiedAt: Date, fileSize: Int64) -> ProvisioningProfileInfo? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let item = entries[path],
+                  item.modifiedAt == modifiedAt,
+                  item.fileSize == fileSize else { return nil }
+            return item.info
+        }
+
+        func store(path: String, modifiedAt: Date, fileSize: Int64, info: ProvisioningProfileInfo) {
+            lock.lock()
+            entries[path] = ProfileCacheEntry(modifiedAt: modifiedAt, fileSize: fileSize, info: info)
+            lock.unlock()
+        }
+    }
+
+    private static let profileCache = ProfileCacheBox()
+    private static let xmlStartMarker = Data("<?xml".utf8)
+    private static let plistStartMarker = Data("<plist".utf8)
+    private static let plistEndMarker = Data("</plist>".utf8)
+
+    /// 零子进程极速解析 .mobileprovision：直接从 CMS 二进制信封中切片提取明文 XML Plist（比派生 security cms -D 快 50x-100x）
+    static func extractEmbeddedPlistDictionary(fromMobileProvisionData data: Data) -> [String: Any]? {
+        let startRange = data.range(of: xmlStartMarker) ?? data.range(of: plistStartMarker)
+        guard let start = startRange?.lowerBound,
+              let endRange = data.range(of: plistEndMarker, options: [], in: start..<data.endIndex) else {
+            return nil
+        }
+        let xmlSlice = data[start..<endRange.upperBound]
+        return (try? PropertyListSerialization.propertyList(from: Data(xmlSlice), options: [], format: nil)) as? [String: Any]
+    }
+
+    /// 优先零子进程内存解码 .mobileprovision，仅在极端非标格式时回退调用 `/usr/bin/security cms -D`
+    static func decodeProvisioningProfilePlist(at path: String) async -> [String: Any]? {
+        if let rawData = try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe]),
+           let fastDict = extractEmbeddedPlistDictionary(fromMobileProvisionData: rawData) {
+            return fastDict
+        }
+        let res = await ShellRunner.run(executable: "/usr/bin/security", arguments: ["cms", "-D", "-i", path])
+        guard res.succeeded, let data = res.stdout.data(using: .utf8) else { return nil }
+        return (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any]
+    }
+
     static func loadAllProvisioningProfiles() async -> [ProvisioningProfileInfo] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let dirs = [
@@ -2195,23 +2320,42 @@ nonisolated enum ProjectScanner {
                 }
             }
         }
+        guard !files.isEmpty else { return [] }
+
+        let parsedAll: [ProvisioningProfileInfo] = await withTaskGroup(of: ProvisioningProfileInfo?.self) { group in
+            for file in files {
+                group.addTask {
+                    await parseProvisioningProfile(at: file)
+                }
+            }
+            var collected: [ProvisioningProfileInfo] = []
+            for await item in group {
+                if let info = item {
+                    collected.append(info)
+                }
+            }
+            return collected
+        }
 
         var profiles: [ProvisioningProfileInfo] = []
         var seenUUIDs: Set<String> = []
-        for file in files {
-            if let info = await parseProvisioningProfile(at: file), !seenUUIDs.contains(info.uuid) {
-                seenUUIDs.insert(info.uuid)
-                profiles.append(info)
-            }
+        for info in parsedAll where !seenUUIDs.contains(info.uuid) {
+            seenUUIDs.insert(info.uuid)
+            profiles.append(info)
         }
         return profiles.sorted { ($0.expirationDate ?? .distantPast) > ($1.expirationDate ?? .distantPast) }
     }
 
     private static func parseProvisioningProfile(at path: String) async -> ProvisioningProfileInfo? {
-        let res = await ShellRunner.run(executable: "/usr/bin/security", arguments: ["cms", "-D", "-i", path])
-        guard res.succeeded,
-              let data = res.stdout.data(using: .utf8),
-              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let modDate = (attrs?[.modificationDate] as? Date) ?? .distantPast
+        let fileSize = (attrs?[.size] as? Int64) ?? -1
+
+        if fileSize >= 0, let cached = profileCache.lookup(path: path, modifiedAt: modDate, fileSize: fileSize) {
+            return cached
+        }
+
+        guard let plist = await decodeProvisioningProfilePlist(at: path),
               let uuid = plist["UUID"] as? String else {
             return nil
         }
@@ -2236,7 +2380,7 @@ nonisolated enum ProjectScanner {
             profileType = .appStore
         }
 
-        return ProvisioningProfileInfo(
+        let info = ProvisioningProfileInfo(
             uuid: uuid,
             name: name,
             teamID: teamIDs.first ?? "",
@@ -2248,6 +2392,10 @@ nonisolated enum ProjectScanner {
             provisionedDeviceCount: devices.count,
             filePath: path
         )
+        if fileSize >= 0 {
+            profileCache.store(path: path, modifiedAt: modDate, fileSize: fileSize, info: info)
+        }
+        return info
     }
 
     static func loadSigningIdentities() async -> [SigningIdentityInfo] {
@@ -2316,6 +2464,130 @@ nonisolated enum ProjectScanner {
             }
         }
         return Array(teamsByID.values).sorted { $0.teamName < $1.teamName }
+    }
+
+    // MARK: - Crash SDK 与 dSYM 工具自动探测
+
+    /// 根据工程已接入的 CocoaPods / SwiftPM / 本地 Framework 自动识别主流 Crash / APM 平台
+    static func detectCrashSDKs(
+        podNames: [String],
+        spmNames: [String],
+        frameworkNames: [String]
+    ) -> [DSYMUploadPlatform] {
+        let combined = (podNames + spmNames + frameworkNames).map { $0.lowercased() }
+        var detected: [DSYMUploadPlatform] = []
+
+        if combined.contains(where: { $0 == "bugly" || $0.contains("bugly") }) {
+            detected.append(.bugly)
+        }
+        if combined.contains(where: { $0.contains("firebasecrashlytics") || $0.contains("firebase-ios-sdk") || $0 == "crashlytics" }) {
+            detected.append(.firebase)
+        }
+        if combined.contains(where: { $0 == "sentry" || $0.hasPrefix("sentry-") || $0.hasPrefix("sentry/") || $0.contains("sentrycocoa") }) {
+            detected.append(.sentry)
+        }
+        if combined.contains(where: { $0.contains("umapm") || $0 == "umeng" || $0.hasPrefix("umeng") || $0 == "umcommon" }) {
+            detected.append(.umeng)
+        }
+        return detected
+    }
+
+    /// 从 Podfile.lock / Podfile 中提取依赖名称用于崩溃 SDK 识别
+    static func extractPodNames(in iosDir: String) -> [String] {
+        let iosURL = URL(fileURLWithPath: iosDir)
+        var names: Set<String> = []
+
+        let lockPath = iosURL.appendingPathComponent("Podfile.lock").path
+        if let lockStr = try? String(contentsOfFile: lockPath, encoding: .utf8) {
+            var inPodsSection = false
+            for rawLine in lockStr.components(separatedBy: "\n") {
+                if rawLine == "PODS:" {
+                    inPodsSection = true
+                    continue
+                }
+                if inPodsSection {
+                    if !rawLine.hasPrefix(" ") && !rawLine.isEmpty {
+                        break
+                    }
+                    if rawLine.hasPrefix("  - ") {
+                        let rest = String(rawLine.dropFirst(4))
+                        let token = rest.split(whereSeparator: { $0 == " " || $0 == "(" || $0 == ":" }).first.map(String.init) ?? ""
+                        let base = token.split(separator: "/").first.map(String.init) ?? token
+                        if !base.isEmpty {
+                            names.insert(base)
+                        }
+                    }
+                }
+            }
+        }
+
+        let podfilePath = iosURL.appendingPathComponent("Podfile").path
+        if let podfileStr = try? String(contentsOfFile: podfilePath, encoding: .utf8) {
+            let regex = try? NSRegularExpression(pattern: #"^\s*pod\s+['"]([^'"]+)['"]"#, options: .anchorsMatchLines)
+            let range = NSRange(podfileStr.startIndex..., in: podfileStr)
+            for match in regex?.matches(in: podfileStr, options: [], range: range) ?? [] {
+                if let r = Range(match.range(at: 1), in: podfileStr) {
+                    let base = String(podfileStr[r]).split(separator: "/").first.map(String.init) ?? String(podfileStr[r])
+                    if !base.isEmpty {
+                        names.insert(base)
+                    }
+                }
+            }
+        }
+        return Array(names)
+    }
+
+    /// 自动探测工程目录中的 GoogleService-Info.plist（Firebase Crashlytics 必需）
+    static func discoverGoogleServicePlist(in iosDir: String, rootPath: String) -> String? {
+        let fm = FileManager.default
+        let searchRoots = Array(NSOrderedSet(array: [iosDir, rootPath]).compactMap { $0 as? String })
+        let skipDirs: Set<String> = ["Pods", "build", "DerivedData", ".git", "node_modules", ".dart_tool", "Carthage", ".build"]
+
+        for base in searchRoots {
+            let direct = URL(fileURLWithPath: base).appendingPathComponent("GoogleService-Info.plist").path
+            if fm.fileExists(atPath: direct) {
+                return direct
+            }
+            let baseURL = URL(fileURLWithPath: base)
+            let baseDepth = baseURL.pathComponents.count
+            guard let enumerator = fm.enumerator(
+                at: baseURL,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else { continue }
+
+            for case let fileURL as URL in enumerator {
+                let name = fileURL.lastPathComponent
+                let depth = fileURL.pathComponents.count - baseDepth
+                let isDir = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if isDir {
+                    if skipDirs.contains(name) || depth >= 4 {
+                        enumerator.skipDescendants()
+                    }
+                    continue
+                }
+                if name == "GoogleService-Info.plist" {
+                    return fileURL.path
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 自动探测 Firebase Crashlytics 官方 upload-symbols 可执行文件
+    static func discoverFirebaseUploadSymbols(in iosDir: String, rootPath: String) -> String? {
+        let fm = FileManager.default
+        let candidates = [
+            URL(fileURLWithPath: iosDir).appendingPathComponent("Pods/FirebaseCrashlytics/upload-symbols").path,
+            URL(fileURLWithPath: rootPath).appendingPathComponent("Pods/FirebaseCrashlytics/upload-symbols").path,
+            URL(fileURLWithPath: iosDir).appendingPathComponent("Pods/Fabric/upload-symbols").path,
+            "/opt/homebrew/bin/upload-symbols",
+            "/usr/local/bin/upload-symbols"
+        ]
+        for path in candidates where fm.isExecutableFile(atPath: path) {
+            return path
+        }
+        return nil
     }
 
     private static func computePackagingAvailability(

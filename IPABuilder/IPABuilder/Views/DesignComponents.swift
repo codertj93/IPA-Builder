@@ -314,14 +314,33 @@ struct ShimmerProgressBar: View {
     }
 }
 
-/// 状态徽章胶囊（升级为清晰可读的 12pt 字号与舒适内边距；白天模式配瓷釉细描边提升对比度）
+/// 状态徽章胶囊（升级为清晰可读的 12pt 字号与舒适内边距；白天瓷釉细描边 + 夜间自动高光前景防融色）
 struct StatusPill: View {
     var text: String
     var icon: String? = nil
     var tint: Color = .accentColor
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.appAccentPalette) private var appAccentPalette
+
+    private var resolvedForegroundTint: Color {
+        guard colorScheme == .dark else { return tint }
+        if tint == .accentColor {
+            return appAccentPalette.readableForeground(for: .dark)
+        }
+        if tint == .blue {
+            return Color(red: 0.48, green: 0.80, blue: 1.00)
+        }
+        if tint == .indigo {
+            return Color(red: 0.68, green: 0.66, blue: 1.00)
+        }
+        if tint == .purple {
+            return Color(red: 0.80, green: 0.64, blue: 1.00)
+        }
+        return tint
+    }
 
     var body: some View {
+        let fg = resolvedForegroundTint
         HStack(spacing: 5) {
             if let icon {
                 Image(systemName: icon)
@@ -333,7 +352,7 @@ struct StatusPill: View {
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
-        .foregroundStyle(tint)
+        .foregroundStyle(fg)
         .background {
             if colorScheme == .light {
                 ZStack {
@@ -341,14 +360,216 @@ struct StatusPill: View {
                     Capsule(style: .continuous).fill(tint.opacity(0.13))
                 }
             } else {
-                Capsule(style: .continuous).fill(tint.opacity(0.13))
+                ZStack {
+                    Capsule(style: .continuous).fill(Color.black.opacity(0.32))
+                    Capsule(style: .continuous).fill(fg.opacity(0.16))
+                }
             }
         }
         .overlay {
-            if colorScheme == .light {
-                Capsule(style: .continuous)
-                    .strokeBorder(tint.opacity(0.24), lineWidth: AppStroke.hairline)
+            Capsule(style: .continuous)
+                .strokeBorder(
+                    fg.opacity(colorScheme == .light ? 0.24 : 0.42),
+                    lineWidth: AppStroke.hairline
+                )
+        }
+    }
+}
+
+/// 统一 macOS 系统设置级开关行组件：左图标 + 标题/说明上下排布 + 右侧开关严格垂线对齐
+struct SettingsToggleRow: View {
+    var icon: String? = nil
+    var title: String
+    var subtitle: String? = nil
+    @Binding var isOn: Bool
+    var compact: Bool = false
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.appAccentPalette) private var appAccentPalette
+
+    var body: some View {
+        let fgAccent = appAccentPalette.readableForeground(for: colorScheme)
+        HStack(spacing: compact ? 9 : 11) {
+            if let icon {
+                ZStack {
+                    RoundedRectangle(cornerRadius: compact ? 6 : 7, style: .continuous)
+                        .fill(fgAccent.opacity(colorScheme == .light ? 0.12 : 0.16))
+                        .frame(width: compact ? 24 : 28, height: compact ? 24 : 28)
+                    Image(systemName: icon)
+                        .font(.system(size: compact ? 11.5 : 13, weight: .semibold))
+                        .foregroundStyle(fgAccent)
+                }
             }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(compact ? AppFont.caption : AppFont.bodyMedium)
+                    .foregroundStyle(.primary)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(AppFont.captionRegular)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 12)
+
+            Toggle("", isOn: $isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(appAccentPalette.color)
+                .fixedSize()
+        }
+        .padding(.horizontal, compact ? 10 : 12)
+        .padding(.vertical, compact ? 7.5 : 10)
+    }
+}
+
+/// 等宽液态玻璃下拉选择器：彻底解决 macOS 原生 NSPopUpButton 宽度随菜单文案跳动与留白割裂问题
+struct GlassMenuPicker<Item: Hashable>: View {
+    let items: [Item]
+    @Binding var selection: Item
+    let title: (Item) -> String
+    var placeholder: String = "请选择..."
+
+    @State private var isHovering = false
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.appAccentPalette) private var appAccentPalette
+
+    private var displayTitle: String {
+        if items.contains(selection) {
+            return title(selection)
+        }
+        let fallback = title(selection)
+        return fallback.isEmpty ? placeholder : fallback
+    }
+
+    var body: some View {
+        Menu {
+            ForEach(items, id: \.self) { item in
+                Button {
+                    selection = item
+                } label: {
+                    if item == selection {
+                        Label(title(item), systemImage: "checkmark")
+                    } else {
+                        Text(title(item))
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Text(displayTitle)
+                    .font(AppFont.bodyMedium)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 6)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 11)
+            .frame(maxWidth: .infinity)
+            .frame(height: 30)
+            .background {
+                RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                    .fill(
+                        colorScheme == .light
+                            ? Color.white.opacity(isHovering ? 0.90 : 0.74)
+                            : Color.white.opacity(isHovering ? 0.11 : 0.07)
+                    )
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                    .strokeBorder(
+                        isHovering
+                            ? appAccentPalette.readableForeground(for: colorScheme).opacity(0.45)
+                            : (colorScheme == .light ? Color.black.opacity(0.11) : Color.white.opacity(0.14)),
+                        lineWidth: AppStroke.hairline
+                    )
+            }
+            .contentShape(RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovering = hovering
+            }
+        }
+    }
+}
+
+/// 等宽液态玻璃分段选择器：所有选项均分父容器宽度，与 GlassMenuPicker 严格共享同一左右边界与 30pt 高度
+struct GlassSegmentedControl<Item: Hashable>: View {
+    let items: [Item]
+    @Binding var selection: Item
+    let title: (Item) -> String
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.appAccentPalette) private var appAccentPalette
+
+    var body: some View {
+        let fgAccent = appAccentPalette.readableForeground(for: colorScheme)
+        HStack(spacing: 3) {
+            ForEach(items, id: \.self) { item in
+                let active = item == selection
+                Button {
+                    withAnimation(.snappy(duration: 0.16, extraBounce: 0)) {
+                        selection = item
+                    }
+                } label: {
+                    Text(title(item))
+                        .font(AppFont.ui(12, weight: active ? .semibold : .medium))
+                        .foregroundStyle(
+                            active
+                                ? (colorScheme == .dark ? Color.primary : fgAccent)
+                                : Color.secondary
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 24)
+                        .background {
+                            if active {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                        .fill(colorScheme == .light ? Color.white.opacity(0.94) : Color.white.opacity(0.13))
+                                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                        .fill(appAccentPalette.color.opacity(colorScheme == .light ? 0.12 : 0.22))
+                                }
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                        .strokeBorder(
+                                            fgAccent.opacity(colorScheme == .light ? 0.34 : 0.44),
+                                            lineWidth: AppStroke.hairline
+                                        )
+                                }
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .frame(maxWidth: .infinity)
+        .frame(height: 30)
+        .background {
+            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                .fill(colorScheme == .light ? Color.black.opacity(0.05) : Color.black.opacity(0.24))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                .strokeBorder(
+                    colorScheme == .light ? Color.black.opacity(0.09) : Color.white.opacity(0.11),
+                    lineWidth: AppStroke.hairline
+                )
         }
     }
 }
@@ -360,6 +581,7 @@ struct SectionHeaderRow<Trailing: View>: View {
     var icon: String
     @ViewBuilder var trailing: Trailing
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.appAccentPalette) private var appAccentPalette
 
     init(title: String, subtitle: String? = nil, icon: String, @ViewBuilder trailing: () -> Trailing = { EmptyView() }) {
         self.title = title
@@ -369,24 +591,25 @@ struct SectionHeaderRow<Trailing: View>: View {
     }
 
     var body: some View {
+        let fgAccent = appAccentPalette.readableForeground(for: colorScheme)
         HStack(alignment: .center, spacing: 11) {
             Image(systemName: icon)
                 .font(.system(size: 14.5, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(fgAccent)
                 .frame(width: 30, height: 30)
                 .background {
                     if colorScheme == .light {
                         ZStack {
                             RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.75))
-                            RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.accentColor.opacity(0.13))
+                            RoundedRectangle(cornerRadius: 8, style: .continuous).fill(fgAccent.opacity(0.13))
                         }
                     } else {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.accentColor.opacity(0.12))
+                        RoundedRectangle(cornerRadius: 8, style: .continuous).fill(fgAccent.opacity(0.16))
                     }
                 }
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.accentColor.opacity(colorScheme == .light ? 0.24 : 0.14), lineWidth: AppStroke.hairline)
+                        .strokeBorder(fgAccent.opacity(colorScheme == .light ? 0.24 : 0.28), lineWidth: AppStroke.hairline)
                 )
 
             VStack(alignment: .leading, spacing: 2) {

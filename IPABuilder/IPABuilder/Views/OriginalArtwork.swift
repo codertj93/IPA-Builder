@@ -304,6 +304,46 @@ struct EmailProviderBadge: View {
     }
 }
 
+/// 100% 原创矢量徽章：主流 Crash / APM dSYM 符号表上传平台
+struct DSYMPlatformBadge: View {
+    let platform: DSYMUploadPlatform
+    var size: CGFloat = 28
+
+    private var gradientColors: [Color] {
+        switch platform {
+        case .bugly:
+            return [Color(red: 0.14, green: 0.68, blue: 0.96), Color(red: 0.12, green: 0.40, blue: 0.88)]
+        case .firebase:
+            return [Color(red: 1.0, green: 0.66, blue: 0.14), Color(red: 0.94, green: 0.34, blue: 0.12)]
+        case .sentry:
+            return [Color(red: 0.56, green: 0.34, blue: 0.96), Color(red: 0.34, green: 0.18, blue: 0.72)]
+        case .umeng:
+            return [Color(red: 0.12, green: 0.74, blue: 0.66), Color(red: 0.08, green: 0.48, blue: 0.78)]
+        case .customHTTP:
+            return [Color(red: 0.40, green: 0.46, blue: 0.62), Color(red: 0.24, green: 0.28, blue: 0.42)]
+        }
+    }
+
+    private var symbolName: String {
+        switch platform {
+        case .bugly: return "ant.fill"
+        case .firebase: return "flame.fill"
+        case .sentry: return "shield.lefthalf.filled"
+        case .umeng: return "waveform.path.ecg"
+        case .customHTTP: return "arrow.up.doc.fill"
+        }
+    }
+
+    var body: some View {
+        OriginalVectorBadge(gradientColors: gradientColors, size: size) {
+            Image(systemName: symbolName)
+                .resizable()
+                .scaledToFit()
+                .foregroundStyle(.white)
+        }
+    }
+}
+
 struct TechStackBadge: View {
     let stack: ProjectTechStack
     var size: CGFloat = 24

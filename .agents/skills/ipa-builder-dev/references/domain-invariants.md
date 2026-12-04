@@ -61,3 +61,22 @@
 - **真机安装**：基于 Xcode 原生 `xcrun devicectl`（同时兼容 Xcode 27+ `properties.{hardware,device,connection}` 与 Xcode 15–26 旧版 JSON 字段）；对 App Store / TestFlight 签名包主动警告并禁止侧载安装。
 - **沙盒产物归档**：IPA 与同名 `.dSYM.zip` 统一归档在 `~/Library/Application Support/IPABuilder/Archives/<Project>/`，绝不污染业务源码仓库；删除记录并清理文件或执行智能清理（`VaultPrunePolicy`）时同步清理 `.ipa` 与 `.dSYM.zip`。
 - **自定义脚本钩子**：`preBuildScript` 失败中止编译；`postBuildScript` 在 IPA 与 dSYM 归档后执行（注入 `$IPA_BUILDER_IPA_PATH`、`$IPA_BUILDER_DSYM_PATH` 等环境变量），后置脚本失败仅警告，**绝不丢弃已成功归档的 IPA 与 dSYM**。
+
+---
+
+## 4. dSYM 符号表上传：严格 Bundle ID 应用级隔离不变量
+
+与账号级分发渠道（蒲公英 / TestFlight）或团队级机器人不同，主流崩溃监控 SDK（Bugly App ID / Sentry Project / 友盟 AppKey / Firebase `GoogleService-Info.plist`）均与**单个 iOS App 的 `Bundle ID` 一一绑定**，绝不允许将 A 应用的 `.dSYM` 上传到 B 应用的符号表通道：
+
+1. **配置层强约束与同工程同平台唯一性（`DSYMUploadConfig`）**：
+   - 严禁让用户手打 `Bundle ID`：配置页必须通过**直接关联已导入的 iOS 工程**自动锁定 `boundProjectID` 与 `boundBundleID`（`bugly` / `sentry` / `umeng` 及指定 plist 的 `firebase` 均强制要求关联工程）。
+   - **同工程同平台唯一性**：同一个工程（或同一 `Bundle ID` / 全局槽位）下，同一种符号表上传平台（如腾讯 Bugly）**最多只能存在 1 份配置**；在新建菜单、下拉切换、`AppStore.addDSYMUploadConfig`/`updateDSYMUploadConfig` 以及团队配置合并全链路强制去重，绝不允许同一工程出现多份 Bugly 配置。
+   - 仅「自动探测当前工程 plist 的 `firebase`」与「按 `bundleId` 路由的 `customHTTP`」允许选择全局通用模式；Firebase 选择本地 plist 文件时自动解析其中 `BUNDLE_ID` 并关联对应工程。
+2. **UI 与状态层严格过滤（`AppStore.compatibleDSYMUploadConfigs(for:)`）**：
+   - 打包工作台 Step 3 与历史页「补传 dSYM」**只展示与当前工程/历史产物 `bundleIdentifier` 匹配的配置**，自动屏蔽其他应用的符号表配置并明确提示已隔离数量。
+   - 切换 Git 分支、切换多 Flavor Scheme/Configuration 导致生效 `bundleIdentifier` 变化时，`sanitizeDSYMSelection(for:)` 自动清理不再匹配的旧勾选。
+3. **执行层硬性纵深拦截（`DSYMUploadService.upload`）**：
+   - 发起任何网络请求或 CLI 调用前，强制校验 `config.matches(bundleID: context.bundleID)`，不匹配立即安全拦截并返回错误。
+   - Firebase 通道额外实时解析最终使用的 `GoogleService-Info.plist` 内 `BUNDLE_ID` 字段，与产物 `context.bundleID` 不一致时直接中止上传。
+4. **与 IPA 云端分发完全解耦**：
+   - 即使选择「仅本地打包（不上传）」，已勾选且匹配当前 `Bundle ID` 的 dSYM 上传通道依然生效，并在编译阶段自动注入 `DEBUG_INFORMATION_FORMAT=dwarf-with-dsym`；上传失败仅告警，绝不丢弃已归档的本地 IPA 与 `.dSYM.zip`。

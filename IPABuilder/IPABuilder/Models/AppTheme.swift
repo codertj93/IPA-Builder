@@ -90,34 +90,79 @@ nonisolated enum AppAccentPalette: String, CaseIterable, Identifiable, Codable, 
         }
     }
 
-    var color: Color {
+    /// 白天模式沉稳高对比 RGB（瓷白毛玻璃与主按钮均达 WCAG AA+ 对比度）
+    var lightComponents: (r: Double, g: Double, b: Double) {
         switch self {
-        case .oceanBlue:
-            return Color(red: 0.16, green: 0.46, blue: 0.96)
-        case .auroraPurple:
-            return Color(red: 0.49, green: 0.30, blue: 0.94)
-        case .emeraldMint:
-            return Color(red: 0.06, green: 0.65, blue: 0.48)
-        case .amberGold:
-            return Color(red: 0.92, green: 0.42, blue: 0.10)
-        case .crimsonRose:
-            return Color(red: 0.88, green: 0.18, blue: 0.36)
+        case .oceanBlue:    return (0.10, 0.44, 0.94)
+        case .auroraPurple: return (0.46, 0.26, 0.90)
+        case .emeraldMint:  return (0.04, 0.56, 0.40)
+        case .amberGold:    return (0.84, 0.36, 0.06)
+        case .crimsonRose:  return (0.82, 0.14, 0.32)
         }
     }
 
-    var secondaryGradientColor: Color {
+    /// 夜间模式控件填充与 `.tint` RGB（保证白色主按钮文案清晰可读，同时较浅色更明亮通透）
+    var darkComponents: (r: Double, g: Double, b: Double) {
         switch self {
-        case .oceanBlue:
-            return Color(red: 0.10, green: 0.72, blue: 0.94)
-        case .auroraPurple:
-            return Color(red: 0.72, green: 0.34, blue: 0.96)
-        case .emeraldMint:
-            return Color(red: 0.12, green: 0.80, blue: 0.68)
-        case .amberGold:
-            return Color(red: 0.98, green: 0.66, blue: 0.18)
-        case .crimsonRose:
-            return Color(red: 0.96, green: 0.38, blue: 0.52)
+        case .oceanBlue:    return (0.15, 0.56, 1.00)
+        case .auroraPurple: return (0.58, 0.40, 1.00)
+        case .emeraldMint:  return (0.10, 0.68, 0.50)
+        case .amberGold:    return (0.90, 0.48, 0.12)
+        case .crimsonRose:  return (0.94, 0.28, 0.46)
         }
+    }
+
+    /// 夜间模式透底前景高光 RGB（用于深海/极光毛玻璃上的图标、指示条与文字，L≈0.44-0.66，绝不与深色背景糊成一团）
+    var darkForegroundComponents: (r: Double, g: Double, b: Double) {
+        switch self {
+        case .oceanBlue:    return (0.48, 0.80, 1.00)
+        case .auroraPurple: return (0.78, 0.64, 1.00)
+        case .emeraldMint:  return (0.36, 0.92, 0.74)
+        case .amberGold:    return (1.00, 0.74, 0.36)
+        case .crimsonRose:  return (1.00, 0.54, 0.68)
+        }
+    }
+
+    /// 按浅色/深色自动返回透底高可读前景色（适用于侧边栏图标、指示条、徽章文本）
+    func readableForeground(for colorScheme: ColorScheme) -> Color {
+        let c = colorScheme == .dark ? darkForegroundComponents : lightComponents
+        return Color(red: c.r, green: c.g, blue: c.b)
+    }
+
+    /// 动态双态系统级强调色：随当前窗口浅色/深色外观自动切换明度，确保任何背景与控件下均清晰锐利
+    var color: Color {
+        let light = lightComponents
+        let dark = darkComponents
+        return Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = isDark ? dark : light
+            return NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: 1.0)
+        })
+    }
+
+    var secondaryGradientColor: Color {
+        let (light, dark): ((Double, Double, Double), (Double, Double, Double)) = {
+            switch self {
+            case .oceanBlue:    return ((0.08, 0.68, 0.92), (0.34, 0.90, 1.00))
+            case .auroraPurple: return ((0.68, 0.32, 0.94), (0.86, 0.62, 1.00))
+            case .emeraldMint:  return ((0.10, 0.74, 0.62), (0.42, 0.96, 0.84))
+            case .amberGold:    return ((0.96, 0.62, 0.16), (1.00, 0.82, 0.44))
+            case .crimsonRose:  return ((0.94, 0.34, 0.50), (1.00, 0.64, 0.74))
+            }
+        }()
+        return Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = isDark ? dark : light
+            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: 1.0)
+        })
+    }
+
+    /// 相对亮度（WCAG 2.1 线性化亮度，用于单测与对比度守卫）
+    static func relativeLuminance(r: Double, g: Double, b: Double) -> Double {
+        func linearize(_ v: Double) -> Double {
+            v <= 0.03928 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
     }
 }
 
@@ -214,6 +259,10 @@ private struct GlassIntensityKey: EnvironmentKey {
     static let defaultValue: AppGlassIntensity = .airy
 }
 
+private struct AppAccentPaletteKey: EnvironmentKey {
+    static let defaultValue: AppAccentPalette = .oceanBlue
+}
+
 extension EnvironmentValues {
     var isGlassBackdropEnabled: Bool {
         get { self[GlassBackdropEnabledKey.self] }
@@ -223,5 +272,10 @@ extension EnvironmentValues {
     var appGlassIntensity: AppGlassIntensity {
         get { self[GlassIntensityKey.self] }
         set { self[GlassIntensityKey.self] = newValue }
+    }
+
+    var appAccentPalette: AppAccentPalette {
+        get { self[AppAccentPaletteKey.self] }
+        set { self[AppAccentPaletteKey.self] = newValue }
     }
 }

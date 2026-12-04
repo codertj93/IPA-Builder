@@ -136,8 +136,9 @@ nonisolated enum KeychainService {
     static func extractAndRedact(
         distributions: [DistributionProfile],
         bots: [BotConfig],
-        emails: [EmailNotificationConfig] = []
-    ) -> (redactedDists: [DistributionProfile], redactedBots: [BotConfig], redactedEmails: [EmailNotificationConfig], secrets: [String: String]) {
+        emails: [EmailNotificationConfig] = [],
+        dsymConfigs: [DSYMUploadConfig] = []
+    ) -> (redactedDists: [DistributionProfile], redactedBots: [BotConfig], redactedEmails: [EmailNotificationConfig], redactedDSYMs: [DSYMUploadConfig], secrets: [String: String]) {
         var secrets: [String: String] = [:]
 
         let cleanDists: [DistributionProfile] = distributions.map { item in
@@ -182,15 +183,38 @@ nonisolated enum KeychainService {
             return copy
         }
 
-        return (cleanDists, cleanBots, cleanEmails, secrets)
+        let cleanDSYMs: [DSYMUploadConfig] = dsymConfigs.map { item in
+            var copy = item
+            let prefix = "dsym.\(item.id.uuidString)"
+            if !copy.buglyAppKey.isEmpty {
+                secrets["\(prefix).buglyAppKey"] = copy.buglyAppKey
+                copy.buglyAppKey = ""
+            }
+            if !copy.sentryAuthToken.isEmpty {
+                secrets["\(prefix).sentryAuthToken"] = copy.sentryAuthToken
+                copy.sentryAuthToken = ""
+            }
+            if !copy.umengOpenAPISecret.isEmpty {
+                secrets["\(prefix).umengOpenAPISecret"] = copy.umengOpenAPISecret
+                copy.umengOpenAPISecret = ""
+            }
+            if !copy.customAuthHeaderValue.isEmpty {
+                secrets["\(prefix).customAuthHeaderValue"] = copy.customAuthHeaderValue
+                copy.customAuthHeaderValue = ""
+            }
+            return copy
+        }
+
+        return (cleanDists, cleanBots, cleanEmails, cleanDSYMs, secrets)
     }
 
     static func hydrate(
         distributions: [DistributionProfile],
         bots: [BotConfig],
         emails: [EmailNotificationConfig] = [],
+        dsymConfigs: [DSYMUploadConfig] = [],
         secrets: [String: String]
-    ) -> (dists: [DistributionProfile], bots: [BotConfig], emails: [EmailNotificationConfig]) {
+    ) -> (dists: [DistributionProfile], bots: [BotConfig], emails: [EmailNotificationConfig], dsymConfigs: [DSYMUploadConfig]) {
         let hydratedDists: [DistributionProfile] = distributions.map { item in
             var copy = item
             let prefix = "dist.\(item.id.uuidString)"
@@ -215,43 +239,65 @@ nonisolated enum KeychainService {
             return copy
         }
 
-        return (hydratedDists, hydratedBots, hydratedEmails)
+        let hydratedDSYMs: [DSYMUploadConfig] = dsymConfigs.map { item in
+            var copy = item
+            let prefix = "dsym.\(item.id.uuidString)"
+            if copy.buglyAppKey.isEmpty, let v = secrets["\(prefix).buglyAppKey"] { copy.buglyAppKey = v }
+            if copy.sentryAuthToken.isEmpty, let v = secrets["\(prefix).sentryAuthToken"] { copy.sentryAuthToken = v }
+            if copy.umengOpenAPISecret.isEmpty, let v = secrets["\(prefix).umengOpenAPISecret"] { copy.umengOpenAPISecret = v }
+            if copy.customAuthHeaderValue.isEmpty, let v = secrets["\(prefix).customAuthHeaderValue"] { copy.customAuthHeaderValue = v }
+            return copy
+        }
+
+        return (hydratedDists, hydratedBots, hydratedEmails, hydratedDSYMs)
     }
 
-    /// 生成可安全分享给团队成员的配置包（默认脱敏所有私钥、Token、Webhook Secret 与 SMTP 授权码）
+    /// 生成可安全分享给团队成员的配置包（默认脱敏所有私钥、Token、Webhook Secret、SMTP 授权码与符号表上传密钥）
     static func makeTeamConfigBundle(
         distributions: [DistributionProfile],
         bots: [BotConfig],
         emails: [EmailNotificationConfig] = [],
+        dsymConfigs: [DSYMUploadConfig] = [],
         redactSecrets: Bool
     ) -> TeamConfigBundle {
         if redactSecrets {
-            let (cleanDists, cleanBots, cleanEmails, _) = extractAndRedact(
+            let (cleanDists, cleanBots, cleanEmails, cleanDSYMs, _) = extractAndRedact(
                 distributions: distributions,
                 bots: bots,
-                emails: emails
+                emails: emails,
+                dsymConfigs: dsymConfigs
             )
             let safeDists = cleanDists.map { d -> DistributionProfile in
                 var copy = d
                 copy.ascP8FilePath = "" // 脱敏本机私密 .p8 路径
                 return copy
             }
+            let safeDSYMs = cleanDSYMs.map { c -> DSYMUploadConfig in
+                var copy = c
+                copy.boundProjectID = nil // 剥离本机工程 UUID，团队成员导入时按 boundBundleID 自动关联本地工程
+                copy.buglyJarPath = ""
+                copy.firebaseGoogleServicePlistPath = ""
+                copy.firebaseUploadSymbolsPath = ""
+                return copy
+            }
             return TeamConfigBundle(
-                schemaVersion: 2,
+                schemaVersion: 3,
                 exportedAt: Date(),
                 redactedSecrets: true,
                 distributionProfiles: safeDists,
                 botConfigs: cleanBots,
-                emailConfigs: cleanEmails
+                emailConfigs: cleanEmails,
+                dsymUploadConfigs: safeDSYMs
             )
         }
         return TeamConfigBundle(
-            schemaVersion: 2,
+            schemaVersion: 3,
             exportedAt: Date(),
             redactedSecrets: false,
             distributionProfiles: distributions,
             botConfigs: bots,
-            emailConfigs: emails
+            emailConfigs: emails,
+            dsymUploadConfigs: dsymConfigs
         )
     }
 }

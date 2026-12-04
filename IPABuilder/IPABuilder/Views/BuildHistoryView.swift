@@ -19,6 +19,8 @@ struct BuildHistoryView: View {
     @State private var selectedRedistBotIDs: Set<UUID> = []
     @State private var selectedRedistEmailIDs: Set<UUID> = []
     @State private var redistChangelog: String = ""
+    @State private var reuploadingDSYMRecord: BuildRecord?
+    @State private var selectedReuploadDSYMIDs: Set<UUID> = []
 
     private var records: [BuildRecord] {
         let base = (project != nil && !scopeAllProjects) ? store.historyForSelectedProject() : store.buildHistory
@@ -52,6 +54,15 @@ struct BuildHistoryView: View {
                 Spacer(minLength: 10)
 
                 HStack(spacing: 8) {
+                    Button {
+                        store.openCrashSymbolicator()
+                    } label: {
+                        Label("崩溃符号化", systemImage: "ladybug")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("拖入 .ips / .crash 日志自动匹配沙盒 .dSYM.zip 并还原源码行号")
+
                     Button {
                         showPruneSheet = true
                     } label: {
@@ -238,6 +249,9 @@ struct BuildHistoryView: View {
         .sheet(item: $redistributingRecord) { rec in
             redistributeSheet(record: rec)
         }
+        .sheet(item: $reuploadingDSYMRecord) { rec in
+            reuploadDSYMSheet(record: rec)
+        }
         .sheet(isPresented: $showPruneSheet) {
             VaultPruneSheet(store: store)
         }
@@ -332,14 +346,38 @@ struct BuildHistoryView: View {
                         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
                 }
 
-                if let err = record.errorSummary, !err.isEmpty {
+                if !record.stageTimings.isEmpty {
+                    BuildStageTimelineBar(timings: record.stageTimings, compact: true)
+                }
+
+                if !record.diagnostics.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(record.diagnostics.prefix(2)) { diag in
+                            HStack(spacing: 6) {
+                                StatusPill(text: diag.category.title, icon: diag.category.iconName, tint: .red)
+                                Text(diag.title)
+                                    .font(AppFont.caption)
+                                    .foregroundStyle(.red)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if let path = diag.sourceFilePath, !path.isEmpty {
+                                    Button(diag.sourceLocationLabel ?? "定位源码") {
+                                        store.openSourceFileInXcode(path: path, line: diag.sourceLine)
+                                    }
+                                    .buttonStyle(.link)
+                                    .font(AppFont.code(10.5, weight: .medium))
+                                }
+                            }
+                        }
+                    }
+                } else if let err = record.errorSummary, !err.isEmpty {
                     Text(err)
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(.red)
                         .lineLimit(3)
                 }
 
-                if !record.distributionOutcomes.isEmpty || !record.botOutcomes.isEmpty || !record.emailOutcomes.isEmpty {
+                if !record.distributionOutcomes.isEmpty || !record.botOutcomes.isEmpty || !record.emailOutcomes.isEmpty || !record.dsymUploadOutcomes.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         if !record.distributionOutcomes.isEmpty {
                             HStack(spacing: 8) {
@@ -405,6 +443,26 @@ struct BuildHistoryView: View {
                                 }
                             }
                         }
+
+                        if !record.dsymUploadOutcomes.isEmpty {
+                            FlowLayout(spacing: 6) {
+                                ForEach(record.dsymUploadOutcomes) { dsymOut in
+                                    HStack(spacing: 4) {
+                                        Image(systemName: dsymOut.succeeded ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                                            .foregroundStyle(dsymOut.succeeded ? .teal : .orange)
+                                        Text(dsymOut.succeeded
+                                             ? "dSYM · \(dsymOut.configName) 已上传 (\(String(format: "%.1fs", dsymOut.durationSeconds)))"
+                                             : "dSYM · \(dsymOut.configName)：\(dsymOut.message)")
+                                            .lineLimit(2)
+                                    }
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(dsymOut.succeeded ? Color.secondary : Color.orange)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background((dsymOut.succeeded ? Color.teal : Color.orange).opacity(0.08), in: RoundedRectangle(cornerRadius: AppRadius.badge, style: .continuous))
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -449,6 +507,24 @@ struct BuildHistoryView: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
+
+                                Button {
+                                    store.openCrashSymbolicator(preferredDSYMPath: dsym)
+                                } label: {
+                                    Label("符号化", systemImage: "ladybug")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help(record.dsymUUIDs.first.map { "使用本构建 dSYM (UUID: \($0)) 还原崩溃堆栈" } ?? "使用本构建 dSYM 还原崩溃堆栈")
+
+                                Button {
+                                    prepareReuploadDSYM(for: record)
+                                } label: {
+                                    Label("补传 dSYM", systemImage: "arrow.up.doc")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("将本次归档的 .dSYM.zip 一键补传至 Bugly / Firebase / Sentry / 友盟等崩溃分析平台")
                             }
 
                             Button {
@@ -458,6 +534,15 @@ struct BuildHistoryView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+
+                            Button {
+                                store.openResignWorkbench(forIPAPath: ipa)
+                            } label: {
+                                Label("重签", systemImage: "signature")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("带入 IPA 深度重签工作台，5 秒更换证书与描述文件免重编")
 
                             if store.previousSucceededRecord(before: record) != nil {
                                 Button {
@@ -737,5 +822,176 @@ struct BuildHistoryView: View {
         }
         .padding(22)
         .frame(width: 500)
+    }
+
+    // MARK: - 历史构建一键补传 dSYM Sheet（严格按历史记录 Bundle ID 过滤，杜绝跨应用误传）
+
+    private func prepareReuploadDSYM(for record: BuildRecord) {
+        let readyConfigs = store.compatibleDSYMUploadConfigs(for: record.bundleIdentifier).filter(\.isConfigured)
+        let alreadySucceeded = Set(record.dsymUploadOutcomes.filter(\.succeeded).map(\.configName))
+        let notYetUploaded = readyConfigs.filter { !alreadySucceeded.contains($0.name) }
+
+        if let proj = store.projects.first(where: { $0.id == record.projectID }) {
+            let projPending = proj.selectedDSYMUploadIDs.filter { id in
+                notYetUploaded.contains(where: { $0.id == id })
+            }
+            if !projPending.isEmpty {
+                selectedReuploadDSYMIDs = Set(projPending)
+            } else if let firstPending = notYetUploaded.first {
+                selectedReuploadDSYMIDs = [firstPending.id]
+            } else {
+                // 若全部平台均已成功上传，默认不预勾选，避免无意重复上传（用户仍可手动勾选强制重传）
+                selectedReuploadDSYMIDs = []
+            }
+        } else {
+            selectedReuploadDSYMIDs = notYetUploaded.first.map { [$0.id] } ?? []
+        }
+        reuploadingDSYMRecord = record
+    }
+
+    private func reuploadDSYMSheet(record: BuildRecord) -> some View {
+        let readyConfigs = store.compatibleDSYMUploadConfigs(for: record.bundleIdentifier).filter(\.isConfigured)
+        let isolatedOtherCount = store.dsymUploadConfigs.filter {
+            $0.isEnabled && $0.isConfigured && !$0.matches(bundleID: record.bundleIdentifier)
+        }.count
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.up.doc.fill")
+                    .font(.system(size: 20))
+                    .foregroundStyle(.teal)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("补传 dSYM 符号表")
+                        .font(AppFont.sectionTitle)
+                    Text("\(record.projectName) · \(record.bundleIdentifier) · v\(record.version) (\(record.buildNumber))")
+                        .font(AppFont.secondary)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+            }
+
+            if let dsymPath = record.dsymZipPath {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(URL(fileURLWithPath: dsymPath).lastPathComponent)
+                        .font(AppFont.monoSmall)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if !record.dsymUUIDs.isEmpty {
+                        Text("DWARF UUID：\(record.dsymUUIDs.joined(separator: ", "))")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+            }
+
+            if readyConfigs.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(
+                        isolatedOtherCount > 0
+                            ? "未找到绑定于 \(record.bundleIdentifier) 的符号表平台（已自动屏蔽其他应用的 \(isolatedOtherCount) 项配置以防错传）。"
+                            : "尚未配置绑定于 \(record.bundleIdentifier) 的 dSYM 符号表上传平台。"
+                    )
+                    .font(AppFont.body)
+                    .foregroundStyle(.secondary)
+                    Button("为 \(record.bundleIdentifier) 新建符号表配置 →") {
+                        reuploadingDSYMRecord = nil
+                        store.navigateToConfigureDSYMUpload(
+                            platform: .bugly,
+                            projectID: record.projectID,
+                            bundleID: record.bundleIdentifier,
+                            appDisplayName: record.projectName
+                        )
+                    }
+                    .buttonStyle(.link)
+                }
+                .padding(.vertical, 8)
+            } else {
+                let alreadySucceededNames = Set(record.dsymUploadOutcomes.filter(\.succeeded).map(\.configName))
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("选择目标崩溃分析平台（仅展示匹配 \(record.bundleIdentifier) 的配置，可多选）")
+                        .font(AppFont.bodySemibold)
+                    FlowLayout(spacing: 8) {
+                        ForEach(readyConfigs) { cfg in
+                            let selected = selectedReuploadDSYMIDs.contains(cfg.id)
+                            let alreadyDone = alreadySucceededNames.contains(cfg.name)
+                            Button {
+                                if selected {
+                                    selectedReuploadDSYMIDs.remove(cfg.id)
+                                } else {
+                                    selectedReuploadDSYMIDs.insert(cfg.id)
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: selected ? "checkmark.square.fill" : "square")
+                                        .font(.system(size: 12))
+                                    DSYMPlatformBadge(platform: cfg.platform, size: 18)
+                                    Text(cfg.name)
+                                        .font(AppFont.bodyMedium)
+                                    if alreadyDone {
+                                        Text("已上传")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background(Color.green.opacity(0.14), in: Capsule(style: .continuous))
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(selected ? Color.teal.opacity(0.16) : Color.primary.opacity(0.05))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(selected ? Color.teal.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: AppStroke.hairline)
+                                )
+                                .foregroundStyle(selected ? Color.teal : Color.primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            if store.isReuploadingDSYM {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在上传 dSYM 符号表，请稍候...")
+                        .font(AppFont.secondary)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button("取消") { reuploadingDSYMRecord = nil }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(store.isReuploadingDSYM)
+                Button {
+                    let ids = Array(selectedReuploadDSYMIDs)
+                    Task {
+                        let outcomes = await store.reuploadDSYM(for: record, configIDs: ids)
+                        if !outcomes.isEmpty && outcomes.allSatisfy(\.succeeded) {
+                            reuploadingDSYMRecord = nil
+                        }
+                    }
+                } label: {
+                    Label(store.isReuploadingDSYM ? "正在上传..." : "立即补传 dSYM", systemImage: "arrow.up.doc.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(selectedReuploadDSYMIDs.isEmpty || store.isReuploadingDSYM)
+            }
+        }
+        .padding(22)
+        .frame(width: 480)
     }
 }

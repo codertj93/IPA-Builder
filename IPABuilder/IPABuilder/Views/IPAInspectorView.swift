@@ -12,57 +12,14 @@ struct IPAInspectorView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                if store.isInspectingIPA {
-                    SurfaceCard(padding: 44) {
-                        VStack(spacing: 14) {
-                            ProgressView().controlSize(.large)
-                            Text("正在深度解包并体检 IPA 安装包...")
-                                .font(AppFont.sectionTitle)
-                            Text("正在解析签名证书、内嵌描述文件、测试设备 UDID 与包体积分布")
-                                .font(AppFont.secondary)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                } else if let result = store.ipaInspection {
-                    inspectionHeaderCard(result: result)
+                toolboxSectionBar
 
-                    if store.isComparingIPA {
-                        SurfaceCard(padding: 18) {
-                            HStack(spacing: 12) {
-                                ProgressView().controlSize(.small)
-                                Text("正在解包基线 IPA 并计算双版本体积与配置差异...")
-                                    .font(AppFont.bodyMedium)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                            }
-                        }
-                    } else if let diff = store.ipaDiffReport {
-                        ipaDiffReportCard(diff: diff)
-                    }
-
-                    LazyVGrid(
-                        columns: [
-                            GridItem(.flexible(), spacing: 18, alignment: .top),
-                            GridItem(.flexible(), spacing: 18, alignment: .top)
-                        ],
-                        spacing: 18
-                    ) {
-                        signingAndProfileCard(result: result)
-                        sizeBreakdownCard(result: result)
-                    }
-
-                    // 测试设备 UDID 检索器（仅当内嵌描述文件含设备白名单时展示）
-                    if !result.provisionedUDIDs.isEmpty {
-                        udidVerifierCard(result: result)
-                    }
-
-                    // 权限与能力（有就展示，没有就不展示）
-                    if !result.entitlements.isEmpty || !result.privacyPermissions.isEmpty || !result.urlSchemes.isEmpty {
-                        capabilitiesCard(result: result)
-                    }
+                if store.ipaToolboxSection == 2 {
+                    IPAResignWorkbenchView(store: store, installTarget: $installTarget)
+                } else if store.ipaToolboxSection == 1 {
+                    diffWorkspaceContent
                 } else {
-                    emptyDropCard
+                    inspectWorkspaceContent
                 }
             }
             .padding(22)
@@ -76,6 +33,227 @@ struct IPAInspectorView: View {
         }
         .sheet(item: $installTarget) { target in
             DeviceInstallSheet(store: store, target: target)
+        }
+    }
+
+    private var toolboxSectionBar: some View {
+        HStack(spacing: 12) {
+            Picker("", selection: $store.ipaToolboxSection) {
+                Text("体检与提审审计").tag(0)
+                Text("双版本 Diff").tag(1)
+                Text("IPA 深度重签").tag(2)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .fixedSize()
+
+            Spacer(minLength: 8)
+
+            if store.ipaToolboxSection == 0, let result = store.ipaInspection {
+                Button {
+                    store.openResignWorkbench(forIPAPath: result.ipaPath)
+                } label: {
+                    Label("重签此 IPA", systemImage: "signature")
+                        .font(AppFont.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var inspectWorkspaceContent: some View {
+        if store.isInspectingIPA {
+            SurfaceCard(padding: 44) {
+                VStack(spacing: 14) {
+                    ProgressView().controlSize(.large)
+                    Text("正在深度解包并体检 IPA 安装包...")
+                        .font(AppFont.sectionTitle)
+                    Text("正在解析签名证书、内嵌描述文件、提审合规项、测试设备 UDID 与包体积分布")
+                        .font(AppFont.secondary)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+            }
+        } else if let result = store.ipaInspection {
+            inspectionHeaderCard(result: result)
+
+            if !result.auditFindings.isEmpty {
+                appStoreAuditCard(result: result)
+            }
+
+            if store.isComparingIPA {
+                SurfaceCard(padding: 18) {
+                    HStack(spacing: 12) {
+                        ProgressView().controlSize(.small)
+                        Text("正在解包基线 IPA 并计算双版本体积与配置差异...")
+                            .font(AppFont.bodyMedium)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                }
+            } else if let diff = store.ipaDiffReport {
+                ipaDiffReportCard(diff: diff)
+            }
+
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: 18, alignment: .top),
+                    GridItem(.flexible(), spacing: 18, alignment: .top)
+                ],
+                spacing: 18
+            ) {
+                signingAndProfileCard(result: result)
+                sizeBreakdownCard(result: result)
+            }
+
+            // 测试设备 UDID 检索器（仅当内嵌描述文件含设备白名单时展示）
+            if !result.provisionedUDIDs.isEmpty {
+                udidVerifierCard(result: result)
+            }
+
+            // 权限与能力（有就展示，没有就不展示）
+            if !result.entitlements.isEmpty || !result.privacyPermissions.isEmpty || !result.urlSchemes.isEmpty {
+                capabilitiesCard(result: result)
+            }
+        } else {
+            emptyDropCard
+        }
+    }
+
+    private func appStoreAuditCard(result: IPAInspectionResult) -> some View {
+        let blockers = result.auditFindings.filter { $0.severity == .blocker }.count
+        let warnings = result.auditFindings.filter { $0.severity == .warning }.count
+        let passes = result.auditFindings.filter { $0.severity == .pass }.count
+
+        return SurfaceCard(padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                SectionHeaderRow(
+                    title: "App Store 提审与合规前置体检",
+                    subtitle: "基于包内真实二进制架构、Info.plist、图标通道与描述文件自动核查拒审雷区",
+                    icon: "checkmark.shield.fill"
+                ) {
+                    HStack(spacing: 6) {
+                        if blockers > 0 {
+                            StatusPill(text: "\(blockers) 项风险", icon: "xmark.octagon.fill", tint: .red)
+                        }
+                        if warnings > 0 {
+                            StatusPill(text: "\(warnings) 项建议", icon: "exclamationmark.triangle.fill", tint: .orange)
+                        }
+                        if passes > 0 {
+                            StatusPill(text: "\(passes) 项通过", icon: "checkmark.circle.fill", tint: .green)
+                        }
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 7) {
+                    ForEach(result.auditFindings) { item in
+                        let tint: Color = {
+                            switch item.severity {
+                            case .blocker: return .red
+                            case .warning: return .orange
+                            case .pass: return .green
+                            }
+                        }()
+                        let icon: String = {
+                            switch item.severity {
+                            case .blocker: return "xmark.octagon.fill"
+                            case .warning: return "exclamationmark.triangle.fill"
+                            case .pass: return "checkmark.circle.fill"
+                            }
+                        }()
+                        HStack(alignment: .top, spacing: 9) {
+                            Image(systemName: icon)
+                                .font(.system(size: 13))
+                                .foregroundStyle(tint)
+                                .padding(.top, 1.5)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title)
+                                    .font(AppFont.bodyMedium)
+                                    .foregroundStyle(.primary)
+                                Text(item.detail)
+                                    .font(AppFont.captionRegular)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 4)
+                            StatusPill(text: item.severity.title, tint: tint)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(tint.opacity(0.06), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                                .strokeBorder(tint.opacity(0.18), lineWidth: AppStroke.hairline)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var diffWorkspaceContent: some View {
+        if store.isInspectingIPA || store.isComparingIPA {
+            SurfaceCard(padding: 36) {
+                HStack(spacing: 12) {
+                    ProgressView().controlSize(.small)
+                    Text("正在解包对比两个 IPA 的包体分布、权限与签名差异...")
+                        .font(AppFont.bodyMedium)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+            }
+        } else if let diff = store.ipaDiffReport {
+            ipaDiffReportCard(diff: diff)
+        } else if let result = store.ipaInspection {
+            SurfaceCard(padding: 26) {
+                VStack(alignment: .leading, spacing: 14) {
+                    SectionHeaderRow(
+                        title: "双版本 IPA 差异对比",
+                        subtitle: "当前主包：\(result.fileName)（v\(result.version) · \(result.formattedIPASize)），请选择更早的基线版本进行体积与权限 Diff",
+                        icon: "arrow.left.arrow.right"
+                    ) {
+                        Button {
+                            store.presentCompareIPAPanel()
+                        } label: {
+                            Label("选择本地基线 IPA", systemImage: "doc.badge.plus")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+
+                    let comparableHistory = store.buildHistory.filter { rec in
+                        guard let p = rec.ipaPath, p != result.ipaPath else { return false }
+                        return store.fileAvailability.exists(atPath: p)
+                    }
+                    if !comparableHistory.isEmpty {
+                        Divider()
+                        Text("或从沙盒历史产物一键选择基线：")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        FlowLayout(spacing: 8) {
+                            ForEach(comparableHistory.prefix(6)) { rec in
+                                if let p = rec.ipaPath {
+                                    Button {
+                                        store.compareCurrentIPA(withBaselineAt: p)
+                                    } label: {
+                                        Label("\(rec.ipaFileName) (\(rec.formattedFileSize))", systemImage: "clock.arrow.circlepath")
+                                            .font(AppFont.caption)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            emptyDropCard
         }
     }
 

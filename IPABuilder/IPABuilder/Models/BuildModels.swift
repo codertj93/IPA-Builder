@@ -138,6 +138,86 @@ nonisolated enum BuildStatus: String, Codable, Sendable, Hashable {
     }
 }
 
+// MARK: - v1.0.7 分阶段耗时与结构化编译诊断模型
+
+nonisolated struct BuildStageTiming: Identifiable, Codable, Sendable, Hashable {
+    var id: Int { stage.rawValue }
+    var stage: BuildStage
+    var durationSeconds: Double
+    var succeeded: Bool
+
+    var formattedDuration: String {
+        let secs = max(0, durationSeconds)
+        if secs < 1.0 {
+            return "<1s"
+        }
+        let total = Int(secs.rounded())
+        let mins = total / 60
+        let rem = total % 60
+        return mins > 0 ? "\(mins)m\(rem)s" : "\(total)s"
+    }
+}
+
+nonisolated enum BuildDiagnosticCategory: String, Codable, Sendable, Hashable {
+    case signing
+    case sandbox
+    case compiler
+    case linker
+    case dependency
+    case distribution
+    case environment
+    case general
+
+    var title: String {
+        switch self {
+        case .signing: return "证书与签名"
+        case .sandbox: return "脚本沙盒"
+        case .compiler: return "源码编译"
+        case .linker: return "链接与架构"
+        case .dependency: return "依赖环境"
+        case .distribution: return "上传分发"
+        case .environment: return "系统环境"
+        case .general: return "构建异常"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .signing: return "checkmark.seal.fill"
+        case .sandbox: return "lock.shield.fill"
+        case .compiler: return "chevron.left.forwardslash.chevron.right"
+        case .linker: return "link"
+        case .dependency: return "shippingbox.fill"
+        case .distribution: return "icloud.slash.fill"
+        case .environment: return "wrench.and.screwdriver.fill"
+        case .general: return "exclamationmark.triangle.fill"
+        }
+    }
+}
+
+nonisolated struct BuildDiagnosticItem: Identifiable, Codable, Sendable, Hashable {
+    var id: UUID = UUID()
+    var category: BuildDiagnosticCategory
+    var title: String
+    var suggestion: String
+    var rawDetail: String = ""
+    var sourceFilePath: String? = nil
+    var sourceLine: Int? = nil
+    var quickAction: ReadinessQuickAction? = nil
+    var suggestCleanRetry: Bool = false
+    var suggestIncrementBuildRetry: Bool = false
+    var suggestOpenSigningAssets: Bool = false
+
+    var sourceLocationLabel: String? {
+        guard let path = sourceFilePath, !path.isEmpty else { return nil }
+        let file = URL(fileURLWithPath: path).lastPathComponent
+        if let line = sourceLine, line > 0 {
+            return "\(file):\(line)"
+        }
+        return file
+    }
+}
+
 nonisolated struct BuildRequest: Sendable {
     var projectID: UUID
     var projectRootPath: String
@@ -181,6 +261,10 @@ nonisolated struct BuildRequest: Sendable {
     var distributions: [DistributionProfile]
     var bots: [BotConfig]
     var emails: [EmailNotificationConfig] = []
+    var dsymUploadConfigs: [DSYMUploadConfig] = []
+    var discoveredGoogleServicePlistPath: String? = nil
+    var discoveredFirebaseUploadSymbolsPath: String? = nil
+    var forceDwarfWithDSYM: Bool = false
 }
 
 nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
@@ -207,6 +291,10 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
     var botOutcomes: [BotNotificationOutcome] = []
     var emailOutcomes: [EmailNotificationOutcome] = []
     var logSnippet: String = ""
+    var stageTimings: [BuildStageTiming] = []
+    var diagnostics: [BuildDiagnosticItem] = []
+    var dsymUUIDs: [String] = []
+    var dsymUploadOutcomes: [DSYMUploadOutcome] = []
 
     enum CodingKeys: String, CodingKey {
         case id, projectID, projectName, bundleIdentifier, scheme, configuration
@@ -214,6 +302,7 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         case startedAt, finishedAt, status, ipaPath, ipaSizeBytes
         case dsymZipPath, dsymSizeBytes, errorSummary
         case distributionOutcomes, botOutcomes, emailOutcomes, logSnippet
+        case stageTimings, diagnostics, dsymUUIDs, dsymUploadOutcomes
     }
 
     init(
@@ -239,7 +328,11 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         distributionOutcomes: [DistributionOutcome] = [],
         botOutcomes: [BotNotificationOutcome] = [],
         emailOutcomes: [EmailNotificationOutcome] = [],
-        logSnippet: String = ""
+        logSnippet: String = "",
+        stageTimings: [BuildStageTiming] = [],
+        diagnostics: [BuildDiagnosticItem] = [],
+        dsymUUIDs: [String] = [],
+        dsymUploadOutcomes: [DSYMUploadOutcome] = []
     ) {
         self.id = id
         self.projectID = projectID
@@ -264,6 +357,10 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         self.botOutcomes = botOutcomes
         self.emailOutcomes = emailOutcomes
         self.logSnippet = logSnippet
+        self.stageTimings = stageTimings
+        self.diagnostics = diagnostics
+        self.dsymUUIDs = dsymUUIDs
+        self.dsymUploadOutcomes = dsymUploadOutcomes
     }
 
     init(from decoder: Decoder) throws {
@@ -291,6 +388,10 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         botOutcomes = try c.decodeIfPresent([BotNotificationOutcome].self, forKey: .botOutcomes) ?? []
         emailOutcomes = try c.decodeIfPresent([EmailNotificationOutcome].self, forKey: .emailOutcomes) ?? []
         logSnippet = try c.decodeIfPresent(String.self, forKey: .logSnippet) ?? ""
+        stageTimings = try c.decodeIfPresent([BuildStageTiming].self, forKey: .stageTimings) ?? []
+        diagnostics = try c.decodeIfPresent([BuildDiagnosticItem].self, forKey: .diagnostics) ?? []
+        dsymUUIDs = try c.decodeIfPresent([String].self, forKey: .dsymUUIDs) ?? []
+        dsymUploadOutcomes = try c.decodeIfPresent([DSYMUploadOutcome].self, forKey: .dsymUploadOutcomes) ?? []
     }
 
     var formattedDSYMSize: String {

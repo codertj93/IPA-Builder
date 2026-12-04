@@ -671,64 +671,112 @@ struct BuildWorkbenchView: View {
     }
 
     private var coreBuildAndSigningCard: some View {
-        SurfaceCard(padding: 16) {
+        let schemes = showAllSchemesInPicker ? (scan?.allSchemes ?? []) : (scan?.primarySchemes ?? [])
+        let effectiveSchemes = schemes.isEmpty ? [project.selectedScheme] : schemes
+        let hasExtraPodSchemes = (scan?.allSchemes.count ?? 0) > (scan?.primarySchemes.count ?? 0)
+        let configs = scan?.configurations ?? ["Debug", "Release"]
+        let accentFg = store.accentPalette.readableForeground(for: colorScheme)
+
+        return SurfaceCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 stepSectionHeader(
                     step: 2,
                     title: "编译与签名配置",
                     subtitle: "选择目标 Scheme、构建配置与签名方式"
-                )
-
-                Divider()
-
-                let schemes = showAllSchemesInPicker ? (scan?.allSchemes ?? []) : (scan?.primarySchemes ?? [])
-                HStack {
-                    Text("Scheme")
-                        .font(AppFont.body)
-                        .frame(width: 88, alignment: .leading)
-                    Picker("", selection: Binding(
-                        get: { project.selectedScheme },
-                        set: { newVal in store.updateScheme(for: project.id, to: newVal) }
-                    )) {
-                        ForEach(schemes.isEmpty ? [project.selectedScheme] : schemes, id: \.self) { s in
-                            Text(s).tag(s)
+                ) {
+                    if hasExtraPodSchemes {
+                        Button {
+                            withAnimation(.snappy(duration: 0.16, extraBounce: 0)) {
+                                showAllSchemesInPicker.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: showAllSchemesInPicker ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("含 Pods")
+                                    .font(AppFont.ui(11.5, weight: .medium))
+                            }
+                            .foregroundStyle(showAllSchemesInPicker ? accentFg : Color.secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(showAllSchemesInPicker
+                                          ? accentFg.opacity(colorScheme == .dark ? 0.16 : 0.12)
+                                          : Color.primary.opacity(0.05))
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(
+                                        showAllSchemesInPicker ? accentFg.opacity(0.38) : Color.primary.opacity(0.10),
+                                        lineWidth: AppStroke.hairline
+                                    )
+                            )
                         }
-                    }
-                    .labelsHidden()
-
-                    if (scan?.allSchemes.count ?? 0) > (scan?.primarySchemes.count ?? 0) {
-                        Toggle("含 Pods", isOn: $showAllSchemesInPicker)
-                            .toggleStyle(.checkbox)
-                            .font(AppFont.captionRegular)
+                        .buttonStyle(.plain)
+                        .help("展开或隐藏 CocoaPods 依赖库生成的 Scheme（通常仅需主工程 Scheme）")
                     }
                 }
 
-                let configs = scan?.configurations ?? ["Debug", "Release"]
-                HStack {
-                    Text("配置环境")
-                        .font(AppFont.body)
-                        .frame(width: 88, alignment: .leading)
-                    if configs.count <= 3 {
-                        Picker("", selection: Binding(
-                            get: { project.selectedConfiguration },
-                            set: { newVal in store.updateConfiguration(for: project.id, to: newVal) }
-                        )) {
-                            ForEach(configs, id: \.self) { cfg in
-                                Text(cfg).tag(cfg)
-                            }
+                Divider()
+
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 11) {
+                    GridRow {
+                        Text("Scheme")
+                            .font(AppFont.body)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 72, alignment: .leading)
+                        GlassMenuPicker(
+                            items: effectiveSchemes,
+                            selection: Binding(
+                                get: { project.selectedScheme },
+                                set: { newVal in store.updateScheme(for: project.id, to: newVal) }
+                            ),
+                            title: { $0 },
+                            placeholder: "选择目标 Scheme"
+                        )
+                    }
+
+                    GridRow {
+                        Text("配置环境")
+                            .font(AppFont.body)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 72, alignment: .leading)
+                        if configs.count <= 3 {
+                            GlassSegmentedControl(
+                                items: configs,
+                                selection: Binding(
+                                    get: { project.selectedConfiguration },
+                                    set: { newVal in store.updateConfiguration(for: project.id, to: newVal) }
+                                ),
+                                title: { $0 }
+                            )
+                        } else {
+                            GlassMenuPicker(
+                                items: configs,
+                                selection: Binding(
+                                    get: { project.selectedConfiguration },
+                                    set: { newVal in store.updateConfiguration(for: project.id, to: newVal) }
+                                ),
+                                title: { $0 },
+                                placeholder: "选择配置环境"
+                            )
                         }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                    } else {
-                        Picker("", selection: Binding(
-                            get: { project.selectedConfiguration },
-                            set: { newVal in store.updateConfiguration(for: project.id, to: newVal) }
-                        )) {
-                            ForEach(configs, id: \.self) { cfg in
-                                Text(cfg).tag(cfg)
-                            }
-                        }
-                        .labelsHidden()
+                    }
+
+                    GridRow {
+                        Text("签名方式")
+                            .font(AppFont.body)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 72, alignment: .leading)
+                        GlassSegmentedControl(
+                            items: SigningMode.allCases,
+                            selection: Binding(
+                                get: { project.signingMode },
+                                set: { newVal in store.updateSigningMode(for: project.id, to: newVal) }
+                            ),
+                            title: { $0.shortTitle }
+                        )
                     }
                 }
 
@@ -754,31 +802,13 @@ struct BuildWorkbenchView: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6.5)
                     .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.07), lineWidth: AppStroke.hairline)
                     )
-                }
-
-                HStack {
-                    Text("签名方式")
-                        .font(AppFont.body)
-                        .frame(width: 88, alignment: .leading)
-                    Picker("", selection: Binding(
-                        get: { project.signingMode },
-                        set: { newVal in
-                            store.updateSigningMode(for: project.id, to: newVal)
-                        }
-                    )) {
-                        ForEach(SigningMode.allCases) { mode in
-                            Text(mode.shortTitle).tag(mode)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
                 }
 
                 if project.signingMode == .manual {
@@ -1129,7 +1159,7 @@ struct BuildWorkbenchView: View {
                         if !notifyAvailable {
                             Text("选择上方云端分发渠道后，可多选发送带安装链接与二维码的群消息或邮件。")
                                 .font(AppFont.captionRegular)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
 
@@ -1206,6 +1236,144 @@ struct BuildWorkbenchView: View {
                                 }
                             }
                         }
+                    }
+                }
+
+                // dSYM 符号表自动上传（与云端 IPA 分发解耦，但严格按当前工程 Bundle ID 隔离，杜绝跨应用错传）
+                Divider()
+                let currentBundleID = scan?.bundleIdentifier ?? ""
+                let compatibleDSYMs = store.compatibleDSYMUploadConfigs(for: currentBundleID)
+                let otherAppDSYMCount = store.dsymUploadConfigs.filter { $0.isEnabled && !$0.matches(bundleID: currentBundleID) }.count
+                let activeDSYMs = store.effectiveSelectedDSYMUploads(for: project)
+                let detectedSDKs = scan?.detectedCrashSDKs ?? []
+                let unconfiguredDetectedSDKs = detectedSDKs.filter { sdk in
+                    !store.dsymUploadConfigs.contains(where: {
+                        $0.platform == sdk && $0.isEnabled && $0.isConfigured && $0.matches(bundleID: currentBundleID)
+                    })
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("dSYM 符号表上传（仅显示匹配当前 Bundle ID 的配置，可多选）")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if !activeDSYMs.isEmpty {
+                            StatusPill(text: "已选 \(activeDSYMs.count) 项 · 自动生成 dSYM", icon: "cpu.fill", tint: .teal)
+                        } else {
+                            Button("配置平台 →") {
+                                store.pendingDistributeSection = 3
+                                store.navigate(to: .distribute)
+                            }
+                            .buttonStyle(.link)
+                            .font(AppFont.caption)
+                        }
+                    }
+
+                    if !unconfiguredDetectedSDKs.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.teal)
+                            let names = unconfiguredDetectedSDKs.map(\.shortTitle).joined(separator: "、")
+                            Text("检测到当前工程接入了 \(names)，可为 \(currentBundleID.isEmpty ? "当前应用" : currentBundleID) 一键创建专属 dSYM 上传配置。")
+                                .font(AppFont.captionRegular)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                            Spacer(minLength: 6)
+                            if let firstSDK = unconfiguredDetectedSDKs.first {
+                                Button("为当前应用配置 \(firstSDK.shortTitle) →") {
+                                    store.navigateToConfigureDSYMUpload(
+                                        platform: firstSDK,
+                                        projectID: project.id,
+                                        bundleID: currentBundleID,
+                                        appDisplayName: project.displayTitle
+                                    )
+                                }
+                                .buttonStyle(.link)
+                                .font(AppFont.caption)
+                                .fixedSize()
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                                .strokeBorder(Color.teal.opacity(0.22), lineWidth: AppStroke.hairline)
+                        )
+                    }
+
+                    if !compatibleDSYMs.isEmpty {
+                        FlowLayout(spacing: 8) {
+                            ForEach(compatibleDSYMs) { cfg in
+                                let selected = project.selectedDSYMUploadIDs.contains(cfg.id)
+                                let interactive = cfg.isConfigured
+                                Button {
+                                    store.updateProject(project.id) { proj in
+                                        if selected {
+                                            proj.selectedDSYMUploadIDs.removeAll { $0 == cfg.id }
+                                        } else {
+                                            proj.selectedDSYMUploadIDs.append(cfg.id)
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: !interactive ? "exclamationmark.circle" : (selected ? "checkmark.square.fill" : "square"))
+                                            .font(.system(size: 12))
+                                        DSYMPlatformBadge(platform: cfg.platform, size: 17)
+                                        Text(cfg.name)
+                                            .font(AppFont.bodyMedium)
+                                        if !interactive {
+                                            Text("待完善")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(.orange)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(interactive && selected ? Color.teal.opacity(0.16) : Color.primary.opacity(0.05))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(interactive && selected ? Color.teal.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: AppStroke.hairline)
+                                    )
+                                    .foregroundStyle(interactive && selected ? Color.teal : (interactive ? Color.primary : Color.secondary))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!interactive)
+                                .opacity(interactive ? 1.0 : 0.65)
+                                .help(cfg.configurationWarning ?? "打包完成后自动上传 .dSYM 至「\(cfg.name)」(\(cfg.scopeSummary))")
+                            }
+                        }
+                    } else if otherAppDSYMCount > 0 {
+                        HStack(spacing: 8) {
+                            Image(systemName: "shield.lefthalf.filled")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                            Text("已自动隔离其他应用的 \(otherAppDSYMCount) 项符号表配置（防错传）；当前应用 \(currentBundleID.isEmpty ? "" : "(\(currentBundleID)) ")暂无专属配置。")
+                                .font(AppFont.captionRegular)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                            Spacer(minLength: 6)
+                            Button("为当前应用新增 →") {
+                                store.navigateToConfigureDSYMUpload(
+                                    platform: detectedSDKs.first ?? .bugly,
+                                    projectID: project.id,
+                                    bundleID: currentBundleID,
+                                    appDisplayName: project.displayTitle
+                                )
+                            }
+                            .buttonStyle(.link)
+                            .font(AppFont.caption)
+                            .fixedSize()
+                        }
+                    } else if unconfiguredDetectedSDKs.isEmpty {
+                        Text("尚未配置 Bugly / Firebase / Sentry / 友盟 U-APM 符号表通道；按 Bundle ID 独立配置后，打包完成即可安全上传。")
+                            .font(AppFont.captionRegular)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -1300,34 +1468,79 @@ struct BuildWorkbenchView: View {
                                 }
                             }
                             .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .padding(.top, 8)
 
-                        if project.selectedPackagingType == .development {
-                            Toggle("⚡ Dev 包极速封装（校验签名后直接封装 Payload）", isOn: Binding(
-                                get: { project.fastPackForDev },
-                                set: { v in store.updateProject(project.id) { $0.fastPackForDev = v } }
-                            ))
-                            .font(AppFont.body)
-                        }
+                        VStack(spacing: 0) {
+                            if project.selectedPackagingType == .development {
+                                SettingsToggleRow(
+                                    icon: "bolt.fill",
+                                    title: "Dev 包极速封装",
+                                    subtitle: "校验签名后直接封装 Payload，跳过冗长 exportArchive",
+                                    isOn: Binding(
+                                        get: { project.fastPackForDev },
+                                        set: { v in store.updateProject(project.id) { $0.fastPackForDev = v } }
+                                    ),
+                                    compact: true
+                                )
+                                Divider().padding(.horizontal, 10)
+                            }
 
-                        FlowLayout(spacing: 12) {
-                            Toggle("编译前 Clean", isOn: Binding(
-                                get: { project.cleanBeforeBuild },
-                                set: { v in store.updateProject(project.id) { $0.cleanBeforeBuild = v } }
-                            ))
-                            Toggle("自动自增 Build", isOn: Binding(
-                                get: { project.autoIncrementBuild },
-                                set: { v in store.updateProject(project.id) { $0.autoIncrementBuild = v } }
-                            ))
+                            SettingsToggleRow(
+                                icon: "sparkles",
+                                title: "编译前 Clean",
+                                subtitle: "清除旧构建缓存后再归档，排查缓存污染时建议开启",
+                                isOn: Binding(
+                                    get: { project.cleanBeforeBuild },
+                                    set: { v in store.updateProject(project.id) { $0.cleanBeforeBuild = v } }
+                                ),
+                                compact: true
+                            )
+                            Divider().padding(.horizontal, 10)
+
+                            SettingsToggleRow(
+                                icon: "plus.circle",
+                                title: "自动自增 Build 号",
+                                subtitle: "每次成功打包前自动递增 CFBundleVersion，避免 TestFlight 重复上传",
+                                isOn: Binding(
+                                    get: { project.autoIncrementBuild },
+                                    set: { v in store.updateProject(project.id) { $0.autoIncrementBuild = v } }
+                                ),
+                                compact: true
+                            )
+
                             if project.signingMode != .manual {
-                                Toggle("自动更新签名", isOn: Binding(
-                                    get: { project.allowProvisioningUpdates },
-                                    set: { v in store.updateProject(project.id) { $0.allowProvisioningUpdates = v } }
-                                ))
+                                Divider().padding(.horizontal, 10)
+                                SettingsToggleRow(
+                                    icon: "arrow.triangle.2.circlepath",
+                                    title: "自动更新签名",
+                                    subtitle: "允许 xcodebuild 自动从 Apple Developer 拉取并更新描述文件",
+                                    isOn: Binding(
+                                        get: { project.allowProvisioningUpdates },
+                                        set: { v in store.updateProject(project.id) { $0.allowProvisioningUpdates = v } }
+                                    ),
+                                    compact: true
+                                )
                             }
                         }
-                        .font(AppFont.body)
+                        .background(
+                            ElevatedInnerWellBackground(
+                                cornerRadius: AppRadius.innerCard,
+                                isSelected: false,
+                                accent: store.accentPalette.color
+                            )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                                .strokeBorder(
+                                    colorScheme == .light
+                                        ? Color(red: 0.08, green: 0.15, blue: 0.30).opacity(0.10)
+                                        : Color.white.opacity(0.10),
+                                    lineWidth: AppStroke.hairline
+                                )
+                        )
 
                         HStack {
                             Text("额外编译参数")
@@ -1665,84 +1878,27 @@ struct BuildWorkbenchView: View {
                     )
                 }
 
-                if let err = store.latestBuildError, scopedBuildStatus == .failed {
-                    let diagnosis = BuildErrorAdvisor.diagnose(errorText: err)
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "xmark.octagon.fill")
-                                .foregroundStyle(.red)
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text(diagnosis?.title ?? "关键报错诊断")
-                                        .font(AppFont.bodySemibold)
-                                        .foregroundStyle(.red)
-                                    Spacer()
-                                    Button {
-                                        let report = """
-                                        [IPA Builder 构建错误诊断]
-                                        工程：\(project.displayTitle) (\(project.selectedScheme) / \(project.selectedConfiguration))
-                                        打包类型：\(project.selectedPackagingType.title)
-                                        诊断：\(diagnosis?.title ?? "构建失败")
-                                        建议：\(diagnosis?.suggestion ?? "请排查下方原始报错")
-                                        报错详情：
-                                        \(err)
-                                        """
-                                        ClipboardHelper.copy(report)
-                                        store.showToast("已复制错误诊断报告")
-                                    } label: {
-                                        Label("复制诊断", systemImage: "doc.on.doc")
-                                            .font(AppFont.caption)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                                }
-                                if let suggestion = diagnosis?.suggestion {
-                                    Text("修复建议：\(suggestion)")
-                                        .font(AppFont.secondary)
-                                        .foregroundStyle(.primary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Text(err)
-                                    .font(AppFont.monoSmall)
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
+                if isBuildContextForCurrentProject,
+                   scopedBuildStatus != .idle,
+                   scopedBuildStatus != .running,
+                   !store.currentStageTimings.isEmpty {
+                    BuildStageTimelineBar(timings: store.currentStageTimings, compact: true)
+                }
 
-                                if diagnosis?.quickAction != nil || diagnosis?.suggestCleanRetry == true {
-                                    FlowLayout(spacing: 7) {
-                                        if let action = diagnosis?.quickAction {
-                                            Button {
-                                                store.performQuickAction(action, for: project.id)
-                                            } label: {
-                                                Label(quickActionTitle(action), systemImage: "wrench.and.screwdriver.fill")
-                                                    .font(AppFont.caption)
-                                            }
-                                            .buttonStyle(.borderedProminent)
-                                            .controlSize(.small)
-                                            .disabled(store.repairingProjectIDs.contains(project.id))
-                                        }
-                                        if diagnosis?.suggestCleanRetry == true {
-                                            Button {
-                                                store.cleanAndRetryBuild(for: project.id)
-                                            } label: {
-                                                Label("Clean 并重试", systemImage: "arrow.clockwise")
-                                                    .font(AppFont.caption)
-                                            }
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.small)
-                                            .disabled(store.isBuilding)
-                                        }
-                                    }
-                                    .padding(.top, 3)
-                                }
-                            }
-                            Spacer(minLength: 0)
-                        }
-                    }
-                    .padding(12)
-                    .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
-                            .strokeBorder(Color.red.opacity(0.24), lineWidth: AppStroke.hairline)
+                if let err = store.latestBuildError, scopedBuildStatus == .failed {
+                    let structured = store.latestBuildDiagnostics.isEmpty
+                        ? BuildDiagnosticService.analyze(
+                            errorSummary: err,
+                            logText: store.logStore.joinedPlainText(),
+                            failedStage: store.currentBuildStage
+                        )
+                        : store.latestBuildDiagnostics
+                    BuildDiagnosticsPanel(
+                        diagnostics: structured,
+                        fallbackErrorText: err,
+                        project: project,
+                        store: store,
+                        quickActionTitle: quickActionTitle
                     )
                 }
             }
@@ -1837,6 +1993,24 @@ struct BuildWorkbenchView: View {
                     .font(AppFont.ui(11.5, weight: state == 1 ? .semibold : .medium))
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
+
+                if state == 1, let activeStart = store.activeStageStartedAt {
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        let secs = max(0, Int(ctx.date.timeIntervalSince(activeStart)))
+                        Text("\(secs)s")
+                            .font(AppFont.code(10, weight: .semibold))
+                            .foregroundStyle(tint)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                } else if isBuildContextForCurrentProject,
+                          let timing = store.currentStageTimings.first(where: { $0.stage == stage }) {
+                    Text(timing.formattedDuration)
+                        .font(AppFont.code(10, weight: .medium))
+                        .foregroundStyle(timing.succeeded ? Color.secondary : Color.red)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
             }
             Capsule(style: .continuous)
                 .fill(state == 0 ? Color.primary.opacity(0.08) : tint)

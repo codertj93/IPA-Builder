@@ -629,11 +629,12 @@ final class IPABuilderTests: XCTestCase {
         )
 
         // 提取并脱敏
-        let (cleanDists, cleanBots, cleanEmails, secrets) = KeychainService.extractAndRedact(
+        let (cleanDists, cleanBots, cleanEmails, cleanDSYMs, secrets) = KeychainService.extractAndRedact(
             distributions: [pgy, fir, tf, custom],
             bots: [bot],
             emails: [email]
         )
+        XCTAssertTrue(cleanDSYMs.isEmpty)
         XCTAssertEqual(cleanDists[0].pgyerAPIKey, "")
         XCTAssertEqual(cleanDists[0].pgyerPassword, "")
         XCTAssertEqual(cleanDists[1].firAPIToken, "")
@@ -643,7 +644,7 @@ final class IPABuilderTests: XCTestCase {
         XCTAssertEqual(secrets.count, 6)
 
         // 还原回填
-        let restored = KeychainService.hydrate(distributions: cleanDists, bots: cleanBots, emails: cleanEmails, secrets: secrets)
+        let restored = KeychainService.hydrate(distributions: cleanDists, bots: cleanBots, emails: cleanEmails, dsymConfigs: cleanDSYMs, secrets: secrets)
         XCTAssertEqual(restored.dists[0].pgyerAPIKey, "secret-pgy-api-key")
         XCTAssertEqual(restored.dists[0].pgyerPassword, "secret-install-pwd")
         XCTAssertEqual(restored.dists[1].firAPIToken, "secret-fir-token")
@@ -1145,6 +1146,74 @@ final class IPABuilderTests: XCTestCase {
             target: DeviceInstallTarget(ipaPath: "/tmp/demo.ipa", displayName: "Demo.ipa", isAppStoreBuild: false)
         ))
         renderCheck(CommandPaletteSheet(store: store))
+        store.themeMode = .light
+        renderCheck(CrashSymbolicatorSheet(store: store), size: NSSize(width: 860, height: 640), auditName: "v107_crash_symbolicator")
+        renderCheck(MenuBarConsoleView(store: store), size: NSSize(width: 344, height: 420), auditName: "v107_menubar_idle")
+        store.themeMode = .dark
+        store.backdropStyle = .oceanSilk
+        store.accentPalette = .oceanBlue
+        renderCheck(MenuBarConsoleView(store: store), size: NSSize(width: 344, height: 420), auditName: "v107_menubar_dark_ocean")
+        store.selectedTab = .distribute
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1220, height: 760), auditName: "v107_distribute_dark_ocean")
+        store.themeMode = .light
+        store.backdropStyle = .auroraGlass
+        store.buildStatus = .running
+        store.currentBuildStage = .archive
+        store.buildProgress = 0.64
+        store.currentStageSubtitle = "正在编译源码..."
+        renderCheck(MenuBarConsoleView(store: store), size: NSSize(width: 344, height: 380), auditName: "v107_menubar_building")
+        store.buildStatus = .idle
+
+        // 注入 v1.0.7 提审合规审计结果 & 深度重签工作台视觉验收渲染
+        if var curr = store.ipaInspection {
+            curr.auditFindings = IPAInspectorService.evaluateAppStoreAudit(
+                infoPlist: [
+                    "NSCameraUsageDescription": "用于扫码登录与拍摄单据",
+                    "ITSAppUsesNonExemptEncryption": false
+                ],
+                architectures: ["arm64"],
+                hasPrivacyManifest: false,
+                profileExpirationDate: Date().addingTimeInterval(86400 * 10),
+                iconHasAlphaChannel: false,
+                allSizeSegments: curr.allSizeSegments
+            )
+            store.ipaInspection = curr
+        }
+        store.selectedTab = .ipaInspector
+        store.ipaToolboxSection = 0
+        store.themeMode = .light
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1180, height: 760), auditName: "v107_inspector_audit_light")
+        store.ipaToolboxSection = 2
+        store.themeMode = .dark
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1180, height: 760), auditName: "v107_resign_workbench_dark")
+        store.ipaToolboxSection = 0
+
+        // 注入 v1.0.7 结构化失败诊断与 5 阶段耗时瀑布条视觉验收
+        if let proj = store.selectedProject {
+            store.selectedTab = .build
+            store.lastBuildProjectID = proj.id
+            store.buildStatus = .failed
+            store.currentBuildStage = .archive
+            store.currentStageTimings = [
+                BuildStageTiming(stage: .prepare, durationSeconds: 4.2, succeeded: true),
+                BuildStageTiming(stage: .archive, durationSeconds: 38.6, succeeded: false)
+            ]
+            store.latestBuildError = "/Users/dev/Workspace/CloudNotes-iOS/Sources/SyncEngine.swift:128:19: error: cannot find 'legacyToken' in scope"
+            store.latestBuildDiagnostics = BuildDiagnosticService.analyze(
+                errorSummary: store.latestBuildError,
+                logText: "Sandbox: rsync.samba(1234) deny(1) file-read-data\n" + (store.latestBuildError ?? ""),
+                failedStage: .archive
+            )
+            store.themeMode = .light
+            renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "v107_build_diag_1060_light")
+            store.themeMode = .dark
+            renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1280, height: 820), auditName: "v107_build_diag_dark")
+            store.buildStatus = .idle
+            store.latestBuildError = nil
+            store.latestBuildDiagnostics = []
+        }
+        store.themeMode = .system
+
         renderCheck(UpdateAvailableSheet(release: AppReleaseInfo(
             tagName: "v1.0.5",
             version: "1.0.5",
@@ -3190,6 +3259,607 @@ final class IPABuilderTests: XCTestCase {
         MediaCacheService.shared.invalidateCustomBackdrop(atPath: bigURL.path)
     }
 
+    // MARK: - v1.0.7 核心能力单元测试（编译诊断/耗时、IPA 深度重签、dSYM 崩溃符号化、App Store 提审审计）
+
+    func testBuildDiagnosticServiceStructuredRulesAndSourceLineExtraction() {
+        let logText = """
+        /Users/dev/App/Sources/OrderViewController.swift:142:21: error: value of type 'Order' has no member 'legacyID'
+        Sandbox: rsync.samba(9912) deny(1) file-read-data /Users/dev/App/Pods/Manifest.lock
+        ITMS-90189: Redundant Binary Upload. You've already uploaded a build with build number '42' for version number '2.4.0'.
+        """
+        let items = BuildDiagnosticService.analyze(
+            errorSummary: "xcodebuild archive failed",
+            logText: logText,
+            failedStage: .archive
+        )
+
+        XCTAssertGreaterThanOrEqual(items.count, 3)
+        let compiler = items.first(where: { $0.category == .compiler })
+        XCTAssertEqual(compiler?.sourceFilePath, "/Users/dev/App/Sources/OrderViewController.swift")
+        XCTAssertEqual(compiler?.sourceLine, 142)
+        XCTAssertEqual(compiler?.sourceLocationLabel, "OrderViewController.swift:142")
+
+        XCTAssertTrue(items.contains(where: { $0.category == .sandbox }))
+        let dist = items.first(where: { $0.category == .distribution })
+        XCTAssertEqual(dist?.suggestIncrementBuildRetry, true)
+
+        let parsedUUIDs = BuildDiagnosticService.parseDwarfdumpUUIDs(from: """
+        UUID: A1B2C3D4-E5F6-4789-ABCD-0123456789AB (arm64) /tmp/Demo.app.dSYM/Contents/Resources/DWARF/Demo
+        """)
+        XCTAssertEqual(parsedUUIDs, ["A1B2C3D4-E5F6-4789-ABCD-0123456789AB"])
+    }
+
+    func testBuildRecordBackwardCompatibilityWithV107Fields() throws {
+        let legacyJSON = """
+        {
+          "projectID": "11111111-2222-3333-4444-555555555555",
+          "projectName": "LegacyApp",
+          "version": "1.0.0",
+          "buildNumber": "5",
+          "status": "succeeded"
+        }
+        """
+        let decoded = try JSONDecoder().decode(BuildRecord.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.projectName, "LegacyApp")
+        XCTAssertTrue(decoded.stageTimings.isEmpty)
+        XCTAssertTrue(decoded.diagnostics.isEmpty)
+        XCTAssertTrue(decoded.dsymUUIDs.isEmpty)
+    }
+
+    func testIPAResignServiceCertificateSHA1MatchingAndBundleIDPattern() {
+        let fakeCertDER = Data([0x30, 0x82, 0x01, 0x0A, 0x02, 0x82, 0x01, 0x01])
+        let plist: [String: Any] = [
+            "DeveloperCertificates": [fakeCertDER]
+        ]
+        let sha1s = IPAResignService.extractCertificateSHA1s(from: plist)
+        XCTAssertEqual(sha1s.count, 1)
+        XCTAssertEqual(sha1s.first?.count, 40)
+
+        XCTAssertEqual(IPAResignService.extractExactBundleID(fromAppIDPattern: "TEAM123456.com.demo.app"), "com.demo.app")
+        XCTAssertNil(IPAResignService.extractExactBundleID(fromAppIDPattern: "TEAM123456.*"))
+        XCTAssertNil(IPAResignService.extractExactBundleID(fromAppIDPattern: "TEAM123456.com.demo.*"))
+    }
+
+    func testCrashSymbolicatorParsesIPSJSONLegacyCrashAndManualAddresses() async {
+        // 1. iOS 15+ .ips JSON 格式解析
+        let ipsSample = """
+        {"app_name":"CloudNotes","app_version":"2.4.0","bundleID":"com.cloudnotes.ios","os_version":"iPhone OS 18.2"}
+        {
+          "procName": "CloudNotes",
+          "osVersion": { "train": "iOS 18.2" },
+          "exception": { "type": "EXC_BAD_ACCESS", "signal": "SIGSEGV" },
+          "faultingThread": 0,
+          "usedImages": [
+            { "name": "CloudNotes", "uuid": "a1b2c3d4e5f64789abcd0123456789ab", "arch": "arm64", "base": 4294967296, "source": "P" },
+            { "name": "UIKitCore", "uuid": "11112222333344445555666677778888", "arch": "arm64", "base": 6442450944, "source": "S" }
+          ],
+          "threads": [
+            {
+              "frames": [
+                { "imageIndex": 0, "imageOffset": 4096 },
+                { "imageIndex": 1, "imageOffset": 8192, "symbol": "-[UIApplication sendAction:to:from:forEvent:]" }
+              ]
+            }
+          ]
+        }
+        """
+        let ips = CrashSymbolicatorService.parseCrashLog(ipsSample)
+        XCTAssertNotNil(ips)
+        XCTAssertEqual(ips?.format, .ipsJSON)
+        XCTAssertEqual(ips?.processName, "CloudNotes")
+        XCTAssertEqual(ips?.mainImage?.uuid, "A1B2C3D4-E5F6-4789-ABCD-0123456789AB")
+        XCTAssertEqual(ips?.frames.count, 2)
+        XCTAssertEqual(ips?.frames.first?.isAppFrame, true)
+        XCTAssertEqual(ips?.frames.first?.address, "0x100001000")
+
+        // 2. 传统 .crash 文本格式解析
+        let legacySample = """
+        Process:             CloudNotes [8821]
+        Identifier:          com.cloudnotes.ios
+        Version:             2.4.0 (205)
+        Code Type:           ARM-64 (Native)
+        OS Version:          iOS 17.6
+        Exception Type:      EXC_CRASH (SIGABRT)
+
+        Thread 0 Crashed:
+        0   CloudNotes           0x0000000100004120 0x100000000 + 16672
+        1   libsystem_c.dylib    0x0000000190001000 0x190000000 + 4096
+
+        Binary Images:
+        0x100000000 - 0x100400000 CloudNotes arm64 <a1b2c3d4e5f64789abcd0123456789ab> /var/containers/CloudNotes.app/CloudNotes
+        """
+        let legacy = CrashSymbolicatorService.parseCrashLog(legacySample)
+        XCTAssertNotNil(legacy)
+        XCTAssertEqual(legacy?.format, .legacyCrash)
+        XCTAssertEqual(legacy?.mainImage?.uuid, "A1B2C3D4-E5F6-4789-ABCD-0123456789AB")
+        XCTAssertEqual(legacy?.frames.first?.isAppFrame, true)
+
+        // 3. 手动堆栈地址构造
+        let manual = CrashSymbolicatorService.makeManualCrashLog(
+            addressesText: "0x100004120\n0x100004880",
+            loadAddress: "0x100000000",
+            arch: "arm64"
+        )
+        XCTAssertEqual(manual?.frames.count, 2)
+        XCTAssertEqual(manual?.frames[0].offset, 0x4120)
+
+        // 4. 产物库 UUID 自动匹配测试
+        let tmpDSYM = FileManager.default.temporaryDirectory.appendingPathComponent("test-\(UUID().uuidString).dSYM.zip")
+        FileManager.default.createFile(atPath: tmpDSYM.path, contents: Data("zip".utf8))
+        defer { try? FileManager.default.removeItem(at: tmpDSYM) }
+
+        let rec = BuildRecord(
+            projectID: UUID(),
+            projectName: "CloudNotes",
+            bundleIdentifier: "com.cloudnotes.ios",
+            scheme: "CloudNotes",
+            configuration: "Release",
+            packagingType: .adHoc,
+            version: "2.4.0",
+            buildNumber: "205",
+            gitBranch: "main",
+            changelog: "",
+            startedAt: Date(),
+            finishedAt: Date(),
+            status: .succeeded,
+            dsymZipPath: tmpDSYM.path,
+            dsymUUIDs: ["A1B2C3D4-E5F6-4789-ABCD-0123456789AB"]
+        )
+        let match = await CrashSymbolicatorService.findMatchingDSYM(
+            for: "a1b2c3d4e5f64789abcd0123456789ab",
+            in: [rec]
+        )
+        XCTAssertEqual(match?.recordID, rec.id)
+        XCTAssertEqual(match?.dsymPath, tmpDSYM.path)
+    }
+
+    func testIPAInspectorAppStoreAuditRulesDetectBlockersWarningsAndPasses() {
+        let findings = IPAInspectorService.evaluateAppStoreAudit(
+            infoPlist: [
+                "NSCameraUsageDescription": "ok", // 过短 -> blocker
+                "NSAppTransportSecurity": ["NSAllowsArbitraryLoads": true] // warning
+            ],
+            architectures: ["arm64", "x86_64"], // 模拟器切片 -> blocker
+            hasPrivacyManifest: false, // warning
+            profileExpirationDate: Date().addingTimeInterval(-3600), // 过期 -> blocker
+            iconHasAlphaChannel: true, // ITMS-90717 -> blocker
+            allSizeSegments: [
+                IPASizeSegment(name: "intro_video.mp4", category: "媒体资源", bytes: 20 * 1024 * 1024, ratio: 0.4)
+            ]
+        )
+
+        let keys = Set(findings.map(\.ruleKey))
+        XCTAssertTrue(keys.contains("arch-sim"))
+        XCTAssertTrue(keys.contains("privacy-manifest"))
+        XCTAssertTrue(keys.contains("export-compliance"))
+        XCTAssertTrue(keys.contains("usage-desc"))
+        XCTAssertTrue(keys.contains("ats-arbitrary"))
+        XCTAssertTrue(keys.contains("icon-alpha"))
+        XCTAssertTrue(keys.contains("profile-exp"))
+        XCTAssertTrue(keys.contains("huge-asset"))
+        XCTAssertEqual(findings.first?.severity, .blocker, "阻断项应排在最前面")
+    }
+
+    func testZeroSubprocessMobileProvisionExtractionAndDynamicAccentContrast() {
+        // 1. 验证纯 Swift 零子进程 CMS XML 切片提取
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>UUID</key>
+            <string>AABBCCDD-1122-3344-5566-77889900AABB</string>
+            <key>Name</key>
+            <string>FastParse AdHoc</string>
+            <key>TeamIdentifier</key>
+            <array><string>TEAM998877</string></array>
+        </dict>
+        </plist>
+        """
+        var cmsEnvelope = Data([0x30, 0x82, 0x05, 0x01, 0x06, 0x09, 0x2A, 0x86])
+        cmsEnvelope.append(Data(xml.utf8))
+        cmsEnvelope.append(Data([0xA0, 0x82, 0x01, 0xFF, 0x00, 0xDE, 0xAD]))
+
+        let dict = ProjectScanner.extractEmbeddedPlistDictionary(fromMobileProvisionData: cmsEnvelope)
+        XCTAssertEqual(dict?["UUID"] as? String, "AABBCCDD-1122-3344-5566-77889900AABB")
+        XCTAssertEqual(dict?["Name"] as? String, "FastParse AdHoc")
+
+        // 2. 验证 5 套动态强调色双态明度分离（夜间前景高光亮度必须显著高于白天，杜绝深海/暗色玻璃融色看不清）
+        for palette in AppAccentPalette.allCases {
+            let lightL = AppAccentPalette.relativeLuminance(
+                r: palette.lightComponents.r,
+                g: palette.lightComponents.g,
+                b: palette.lightComponents.b
+            )
+            let darkFgL = AppAccentPalette.relativeLuminance(
+                r: palette.darkForegroundComponents.r,
+                g: palette.darkForegroundComponents.g,
+                b: palette.darkForegroundComponents.b
+            )
+            XCTAssertLessThan(lightL, 0.30, "\(palette.title) 白天强调色应足够沉稳以保证浅色背景高对比")
+            XCTAssertGreaterThan(darkFgL, 0.35, "\(palette.title) 夜间前景高光色应足够通透明亮，避免与暗色毛玻璃重叠")
+            XCTAssertGreaterThan(darkFgL - lightL, 0.18, "\(palette.title) 明暗双态应具备明显光学亮度分离")
+        }
+    }
+
+    // MARK: - v1.0.7 多平台 dSYM 符号表上传系统测试
+
+    @MainActor
+    func testDSYMUploadConfigValidationKeychainAndDecoupledSelection() async throws {
+        // 1. Bugly OpenAPI 与 JAR 双模式校验（必须绑定目标 Bundle ID）
+        var bugly = DSYMUploadConfig(name: "Bugly · AppA", platform: .bugly)
+        XCTAssertFalse(bugly.isConfigured)
+        bugly.buglyAppID = "900012345"
+        bugly.buglyAppKey = "secret-bugly-key"
+        // 未绑定 Bundle ID 时必须阻止就绪，杜绝跨应用误传
+        XCTAssertFalse(bugly.isConfigured)
+        XCTAssertNotNil(bugly.configurationWarning)
+        bugly.boundBundleID = "com.example.appa"
+        XCTAssertTrue(bugly.isConfigured)
+        bugly.buglyUploadMode = .officialJar
+        XCTAssertNotNil(bugly.configurationWarning)
+        let tempJar = FileManager.default.temporaryDirectory.appendingPathComponent("test-bugly-\(UUID().uuidString).jar")
+        try Data([0x50, 0x4B]).write(to: tempJar)
+        defer { try? FileManager.default.removeItem(at: tempJar) }
+        bugly.buglyJarPath = tempJar.path
+        XCTAssertTrue(bugly.isConfigured)
+
+        // 2. Firebase 支持零路径自动探测（留空表示随当前工程自动探测），自定义 HTTP 默认支持全局通用
+        let firebase = DSYMUploadConfig(name: "Firebase Crashlytics", platform: .firebase)
+        XCTAssertTrue(firebase.isConfigured)
+        XCTAssertTrue(firebase.matches(bundleID: "com.example.appa"))
+        XCTAssertTrue(firebase.matches(bundleID: "com.example.appb"))
+
+        // 3. Sentry / Umeng / Custom HTTP 校验
+        var sentry = DSYMUploadConfig(name: "Sentry · AppA", platform: .sentry, boundBundleID: "com.example.appa")
+        XCTAssertFalse(sentry.isConfigured)
+        sentry.sentryAuthToken = "sntrys_super_secret_token"
+        sentry.sentryOrgSlug = "acme-org"
+        sentry.sentryProjectSlug = "ios-client"
+        sentry.sentryServerURL = "https://sentry.acme.internal"
+        sentry.sentryIncludeSources = true
+        sentry.sentryWait = true
+        XCTAssertTrue(sentry.isConfigured)
+
+        var umeng = DSYMUploadConfig(name: "友盟 · AppB", platform: .umeng, boundBundleID: "com.example.appb")
+        XCTAssertFalse(umeng.isConfigured)
+        umeng.umengAppKey = "66aa11bb22cc"
+        umeng.umengOpenAPIKey = "umeng-api-key"
+        umeng.umengOpenAPISecret = "umeng-api-secret"
+        XCTAssertTrue(umeng.isConfigured)
+
+        var custom = DSYMUploadConfig(name: "企业自研 APM", platform: .customHTTP)
+        XCTAssertFalse(custom.isConfigured)
+        custom.customUploadURL = "https://apm.example.com/dsym"
+        custom.customAuthHeaderName = "Authorization"
+        custom.customAuthHeaderValue = "Bearer secret-apm-token"
+        XCTAssertTrue(custom.isConfigured)
+
+        // 4. Keychain AES-256 保险箱脱敏与还原
+        let (_, _, _, cleanDSYMs, secrets) = KeychainService.extractAndRedact(
+            distributions: [],
+            bots: [],
+            emails: [],
+            dsymConfigs: [bugly, firebase, sentry, umeng, custom]
+        )
+        XCTAssertEqual(cleanDSYMs[0].buglyAppKey, "")
+        XCTAssertEqual(cleanDSYMs[0].boundBundleID, "com.example.appa") // Bundle ID 路由信息保留
+        XCTAssertEqual(cleanDSYMs[2].sentryAuthToken, "")
+        XCTAssertEqual(cleanDSYMs[3].umengOpenAPISecret, "")
+        XCTAssertEqual(cleanDSYMs[4].customAuthHeaderValue, "")
+        XCTAssertEqual(secrets.count, 4)
+
+        let hydrated = KeychainService.hydrate(
+            distributions: [],
+            bots: [],
+            emails: [],
+            dsymConfigs: cleanDSYMs,
+            secrets: secrets
+        )
+        XCTAssertEqual(hydrated.dsymConfigs[0].buglyAppKey, "secret-bugly-key")
+        XCTAssertEqual(hydrated.dsymConfigs[2].sentryAuthToken, "sntrys_super_secret_token")
+        XCTAssertEqual(hydrated.dsymConfigs[3].umengOpenAPISecret, "umeng-api-secret")
+        XCTAssertEqual(hydrated.dsymConfigs[4].customAuthHeaderValue, "Bearer secret-apm-token")
+
+        // 5. 团队配置脱敏导出（同时剥离本地文件路径但保留 boundBundleID）与去重合并
+        let bundle = KeychainService.makeTeamConfigBundle(
+            distributions: [],
+            bots: [],
+            emails: [],
+            dsymConfigs: [bugly, sentry],
+            redactSecrets: true
+        )
+        XCTAssertEqual(bundle.schemaVersion, 3)
+        XCTAssertEqual(bundle.dsymUploadConfigs[0].buglyAppKey, "")
+        XCTAssertEqual(bundle.dsymUploadConfigs[0].buglyJarPath, "")
+        XCTAssertEqual(bundle.dsymUploadConfigs[0].boundBundleID, "com.example.appa")
+        XCTAssertEqual(bundle.dsymUploadConfigs[1].sentryAuthToken, "")
+
+        let store = AppStore(inMemoryOnly: true)
+        store.dsymUploadConfigs = [bugly]
+        let mergeStats = store.mergeTeamConfig(bundle)
+        XCTAssertEqual(mergeStats.addedDSYMs, 1)
+        XCTAssertEqual(store.dsymUploadConfigs.count, 2)
+        XCTAssertEqual(store.dsymUploadConfigs[0].buglyAppKey, "secret-bugly-key")
+
+        // 6. 验证严格按 Bundle ID 应用级隔离 + 与云端 IPA 分发解耦
+        store.dsymUploadConfigs = [bugly, sentry, umeng, custom]
+        let appACompatible = store.compatibleDSYMUploadConfigs(for: "com.example.appa")
+        XCTAssertEqual(Set(appACompatible.map(\.id)), Set([bugly.id, sentry.id, custom.id]))
+        XCTAssertFalse(appACompatible.contains(where: { $0.id == umeng.id }))
+
+        let appBCompatible = store.compatibleDSYMUploadConfigs(for: "com.example.appb")
+        XCTAssertEqual(Set(appBCompatible.map(\.id)), Set([umeng.id, custom.id]))
+        XCTAssertFalse(appBCompatible.contains(where: { $0.id == bugly.id || $0.id == sentry.id }))
+
+        // 仅本地打包（selectedDistributionID == nil）时，匹配当前 Bundle ID 的 dSYM 仍生效，错绑其他应用的会被静默剔除
+        var projA = IOSProjectRecord(rootPath: "/tmp/DecoupledAppA")
+        projA.lastScan = ProjectScanResult(
+            projectRootPath: "/tmp/DecoupledAppA",
+            iosProjectDirectory: "/tmp/DecoupledAppA",
+            projectName: "AppA",
+            displayName: "AppA",
+            bundleIdentifier: "com.example.appa",
+            marketingVersion: "1.0.0",
+            buildNumber: "1"
+        )
+        projA.selectedDistributionID = nil
+        projA.selectedDSYMUploadIDs = [bugly.id, sentry.id, umeng.id] // 故意混入 AppB 的友盟配置
+        let activeDSYMs = store.effectiveSelectedDSYMUploads(for: projA)
+        XCTAssertEqual(Set(activeDSYMs.map(\.id)), Set([bugly.id, sentry.id]))
+        XCTAssertTrue(store.effectiveSelectedBots(for: projA).isEmpty)
+
+        // 7. 上传引擎纵深安全门禁：强行拿 AppA 的 Bugly 配置去传 AppB 的 .dSYM.zip 必须硬性拦截
+        let fakeZip = FileManager.default.temporaryDirectory.appendingPathComponent("AppB-\(UUID().uuidString).dSYM.zip")
+        try Data([0x50, 0x4B, 0x05, 0x06]).write(to: fakeZip)
+        defer { try? FileManager.default.removeItem(at: fakeZip) }
+
+        let blockedOutcome = await DSYMUploadService.upload(
+            config: bugly,
+            context: DSYMUploadContext(
+                dsymZipPath: fakeZip.path,
+                bundleID: "com.example.appb",
+                version: "2.0.0",
+                buildNumber: "20"
+            )
+        ) { _, _ in }
+        XCTAssertFalse(blockedOutcome.succeeded)
+        XCTAssertTrue(blockedOutcome.message.contains("安全拦截"))
+
+        // 8. Firebase GoogleService-Info.plist 内部 BUNDLE_ID 冲突拦截测试
+        let fakePlist = FileManager.default.temporaryDirectory.appendingPathComponent("GoogleService-Info-\(UUID().uuidString).plist")
+        let plistData = try PropertyListSerialization.data(
+            fromPropertyList: ["BUNDLE_ID": "com.example.appa", "GOOGLE_APP_ID": "1:123:ios:abc"],
+            format: .xml,
+            options: 0
+        )
+        try plistData.write(to: fakePlist)
+        defer { try? FileManager.default.removeItem(at: fakePlist) }
+        XCTAssertEqual(DSYMUploadConfig.extractBundleID(fromGoogleServicePlistPath: fakePlist.path), "com.example.appa")
+
+        let firebaseBlocked = await DSYMUploadService.upload(
+            config: firebase,
+            context: DSYMUploadContext(
+                dsymZipPath: fakeZip.path,
+                bundleID: "com.example.appb",
+                version: "2.0.0",
+                buildNumber: "20",
+                discoveredGoogleServicePlistPath: fakePlist.path,
+                discoveredFirebaseUploadSymbolsPath: "/usr/bin/true"
+            )
+        ) { _, _ in }
+        XCTAssertFalse(firebaseBlocked.succeeded)
+        XCTAssertTrue(firebaseBlocked.message.contains("安全拦截"))
+
+        // 9. 同工程同平台严格唯一性约束：同一工程下 Bugly 只能配置 1 份；不同工程可各自配置 1 份；修改关联工程时若冲突必须拦截
+        let uniqueStore = AppStore(inMemoryOnly: true)
+        var pA = IOSProjectRecord(rootPath: "/tmp/ProjA")
+        pA.lastScan = ProjectScanResult(
+            projectRootPath: "/tmp/ProjA",
+            iosProjectDirectory: "/tmp/ProjA",
+            projectName: "AppA",
+            displayName: "AppA",
+            bundleIdentifier: "com.example.appa",
+            marketingVersion: "1.0.0",
+            buildNumber: "1"
+        )
+        var pB = IOSProjectRecord(rootPath: "/tmp/ProjB")
+        pB.lastScan = ProjectScanResult(
+            projectRootPath: "/tmp/ProjB",
+            iosProjectDirectory: "/tmp/ProjB",
+            projectName: "AppB",
+            displayName: "AppB",
+            bundleIdentifier: "com.example.appb",
+            marketingVersion: "1.0.0",
+            buildNumber: "1"
+        )
+        uniqueStore.projects = [pA, pB]
+
+        let firstBuglyA = uniqueStore.addDSYMUploadConfig(platform: .bugly, projectID: pA.id, boundBundleID: "com.example.appa", appDisplayName: "AppA")
+        let duplicateBuglyA = uniqueStore.addDSYMUploadConfig(platform: .bugly, projectID: pA.id, boundBundleID: "com.example.appa", appDisplayName: "AppA")
+        XCTAssertEqual(firstBuglyA.id, duplicateBuglyA.id, "同一工程下重复添加 Bugly 必须返回既有配置而非重复创建")
+        XCTAssertEqual(uniqueStore.dsymUploadConfigs.count, 1)
+
+        // 同一工程允许不同平台（如 Sentry）
+        let sentryA = uniqueStore.addDSYMUploadConfig(platform: .sentry, projectID: pA.id, boundBundleID: "com.example.appa", appDisplayName: "AppA")
+        XCTAssertNotEqual(sentryA.id, firstBuglyA.id)
+        XCTAssertEqual(uniqueStore.dsymUploadConfigs.count, 2)
+
+        // 不同工程允许各自拥有 1 份 Bugly
+        var buglyB = uniqueStore.addDSYMUploadConfig(platform: .bugly, projectID: pB.id, boundBundleID: "com.example.appb", appDisplayName: "AppB")
+        XCTAssertEqual(uniqueStore.dsymUploadConfigs.count, 3)
+
+        // 试图把 AppB 的 Bugly 改绑到已有 Bugly 的 AppA 必须被 updateDSYMUploadConfig 拦截
+        buglyB.boundProjectID = pA.id
+        buglyB.boundBundleID = "com.example.appa"
+        XCTAssertFalse(uniqueStore.updateDSYMUploadConfig(buglyB))
+
+        // 移除工程时保留 boundBundleID 仅清空 boundProjectID
+        uniqueStore.removeProject(id: pA.id)
+        XCTAssertNil(uniqueStore.dsymUploadConfigs.first(where: { $0.id == firstBuglyA.id })?.boundProjectID)
+        XCTAssertEqual(uniqueStore.dsymUploadConfigs.first(where: { $0.id == firstBuglyA.id })?.boundBundleID, "com.example.appa")
+    }
+
+    func testCrashSDKAutoDetectionAndDSYMUploadBuilders() {
+        // 1. 崩溃 SDK 自动探测（CocoaPods + SwiftPM + 本地 Framework）
+        let detected = ProjectScanner.detectCrashSDKs(
+            podNames: ["Bugly", "AFNetworking", "UMAPM"],
+            spmNames: ["firebase-ios-sdk", "Alamofire"],
+            frameworkNames: ["SentryCocoa"]
+        )
+        XCTAssertEqual(Set(detected), Set([.bugly, .firebase, .sentry, .umeng]))
+
+        let cleanDetected = ProjectScanner.detectCrashSDKs(
+            podNames: ["SnapKit", "Kingfisher"],
+            spmNames: ["swift-collections"],
+            frameworkNames: []
+        )
+        XCTAssertTrue(cleanDetected.isEmpty)
+
+        // 2. 友盟 AOP HMAC-SHA1 签名稳定性与格式（40 位大写十六进制）
+        let sig1 = DSYMUploadService.umengAOPSignature(
+            urlPath: "param2/1/com.umeng.uapm/umeng.uapm.getSymUploadParam/123456",
+            params: ["dataSourceId": "app1", "appVersion": "1.0.7", "fileName": "App.dSYM.zip", "fileType": "3"],
+            apiSecurity: "secretKey"
+        )
+        let sig2 = DSYMUploadService.umengAOPSignature(
+            urlPath: "param2/1/com.umeng.uapm/umeng.uapm.getSymUploadParam/123456",
+            params: ["fileType": "3", "fileName": "App.dSYM.zip", "appVersion": "1.0.7", "dataSourceId": "app1"],
+            apiSecurity: "secretKey"
+        )
+        XCTAssertEqual(sig1, sig2)
+        XCTAssertEqual(sig1.count, 40)
+        XCTAssertEqual(sig1, sig1.uppercased())
+
+        // 3. Sentry CLI 参数绝不包含明文 Auth Token（只通过 SENTRY_AUTH_TOKEN 环境变量传递）
+        var sentry = DSYMUploadConfig(name: "Sentry", platform: .sentry)
+        sentry.sentryAuthToken = "sntrys_must_not_appear_in_args"
+        sentry.sentryOrgSlug = "my-org"
+        sentry.sentryProjectSlug = "my-ios"
+        sentry.sentryServerURL = "https://sentry.internal"
+        sentry.sentryIncludeSources = true
+        sentry.sentryWait = true
+        let sentryArgs = DSYMUploadService.buildSentryCLIArguments(config: sentry, dsymsDir: "/tmp/dSYMs")
+        XCTAssertFalse(sentryArgs.joined(separator: " ").contains("sntrys_must_not_appear_in_args"))
+        XCTAssertTrue(sentryArgs.contains("--url"))
+        XCTAssertTrue(sentryArgs.contains("--include-sources"))
+        XCTAssertTrue(sentryArgs.contains("--wait"))
+        XCTAssertEqual(sentryArgs.last, "/tmp/dSYMs")
+
+        // 4. Firebase 与 Bugly JAR 参数构造
+        let fbArgs = DSYMUploadService.buildFirebaseArguments(gspPath: "/tmp/GoogleService-Info.plist", dsymsDir: "/tmp/dSYMs")
+        XCTAssertEqual(fbArgs, ["-gsp", "/tmp/GoogleService-Info.plist", "-p", "ios", "/tmp/dSYMs"])
+
+        let buglyArgs = DSYMUploadService.buildBuglyJARArguments(
+            jarPath: "/tmp/bugly.jar",
+            appID: "id123",
+            appKey: "key456",
+            bundleID: "com.demo.app",
+            version: "1.0.7",
+            channel: "AppStore",
+            dsymDir: "/tmp/dSYMs"
+        )
+        XCTAssertTrue(buglyArgs.contains("-platform"))
+        XCTAssertTrue(buglyArgs.contains("IOS"))
+        XCTAssertTrue(buglyArgs.contains("-channel"))
+    }
+
+    @MainActor
+    func testRenderDSYMUploadVisualAuditSnapshots() throws {
+        let auditDir: String
+        if let envDir = ProcessInfo.processInfo.environment["IPABUILDER_DSYM_AUDIT_DIR"], !envDir.isEmpty {
+            auditDir = envDir
+        } else if FileManager.default.fileExists(atPath: "/tmp/ipabuilder_dsym_audit_trigger") {
+            auditDir = "/tmp/ipabuilder_dsym_audit"
+        } else {
+            return
+        }
+        try FileManager.default.createDirectory(atPath: auditDir, withIntermediateDirectories: true)
+
+        let demoStore = makeDemoShowcaseStore()
+        let demoIPA = FileManager.default.temporaryDirectory.appendingPathComponent("CloudNotes_2.4.0_dsym_audit.ipa")
+        let demoDSYM = FileManager.default.temporaryDirectory.appendingPathComponent("CloudNotes_2.4.0_dsym_audit.dSYM.zip")
+        try? Data(repeating: 0x50, count: 1024).write(to: demoIPA)
+        try? Data(repeating: 0x50, count: 1024).write(to: demoDSYM)
+        defer {
+            try? FileManager.default.removeItem(at: demoIPA)
+            try? FileManager.default.removeItem(at: demoDSYM)
+        }
+        demoStore.fileAvailability.setKnown(true, forPath: demoIPA.path)
+        demoStore.fileAvailability.setKnown(true, forPath: demoDSYM.path)
+        demoStore.backdropStyle = .auroraGlass
+        demoStore.accentPalette = .oceanBlue
+        demoStore.toastMessage = nil
+
+        var bugly = DSYMUploadConfig(name: "Bugly · CloudNotes", platform: .bugly, boundBundleID: "com.cloudnotes.ios")
+        bugly.buglyAppID = "900054321"
+        bugly.buglyAppKey = "bugly-demo-key-2026"
+        bugly.buglyChannel = "AppStore"
+
+        var sentry = DSYMUploadConfig(name: "Sentry · CloudNotes", platform: .sentry, boundBundleID: "com.cloudnotes.ios")
+        sentry.sentryAuthToken = "sntrys_demo_token_2026"
+        sentry.sentryOrgSlug = "cloudnotes-team"
+        sentry.sentryProjectSlug = "cloudnotes-ios"
+        sentry.sentryServerURL = "https://sentry.cloudnotes.dev"
+        sentry.sentryIncludeSources = true
+
+        let firebase = DSYMUploadConfig(name: "Firebase Crashlytics", platform: .firebase)
+        demoStore.dsymUploadConfigs = [bugly, sentry, firebase]
+
+        if !demoStore.projects.isEmpty {
+            demoStore.projects[0].lastScan?.allSchemes = ["CloudNotes", "Pods-CloudNotes", "Pods-Alamofire"]
+            demoStore.projects[0].lastScan?.detectedCrashSDKs = [.bugly, .umeng]
+            demoStore.projects[0].lastScan?.discoveredGoogleServicePlistPath = "/Users/dev/CloudNotes/ios/GoogleService-Info.plist"
+            demoStore.projects[0].lastScan?.discoveredFirebaseUploadSymbolsPath = "/Users/dev/CloudNotes/ios/Pods/FirebaseCrashlytics/upload-symbols"
+            demoStore.projects[0].selectedDSYMUploadIDs = [bugly.id, sentry.id]
+        }
+
+        if var latest = demoStore.latestBuildRecord {
+            latest.ipaPath = demoIPA.path
+            latest.dsymZipPath = demoDSYM.path
+            latest.dsymUUIDs = ["A1B2C3D4-E5F6-4789-ABCD-1234567890EF"]
+            latest.dsymUploadOutcomes = [
+                DSYMUploadOutcome(configName: "生产环境 Bugly", platform: .bugly, succeeded: true, message: "Bugly OpenAPI 符号表上传成功", uploadedUUIDs: ["A1B2C3D4-E5F6-4789-ABCD-1234567890EF"], durationSeconds: 3.4),
+                DSYMUploadOutcome(configName: "私有化 Sentry", platform: .sentry, succeeded: true, message: "Sentry debug-files 上传成功", uploadedUUIDs: ["A1B2C3D4-E5F6-4789-ABCD-1234567890EF"], durationSeconds: 4.8)
+            ]
+            demoStore.latestBuildRecord = latest
+            demoStore.buildHistory = [latest]
+        }
+
+        // 1. 分发与通知 -> 符号表上传（夜间 + 白天）
+        demoStore.selectedTab = .distribute
+        demoStore.themeMode = .dark
+        try renderShowcaseScreenshot(
+            view: ShowcaseWindowFrame(store: demoStore, colorScheme: .dark, distributeSection: 3),
+            appearance: NSAppearance(named: .darkAqua)!,
+            outputPath: "\(auditDir)/dsym_tab_dark.png"
+        )
+        demoStore.themeMode = .light
+        try renderShowcaseScreenshot(
+            view: ShowcaseWindowFrame(store: demoStore, colorScheme: .light, distributeSection: 3),
+            appearance: NSAppearance(named: .aqua)!,
+            outputPath: "\(auditDir)/dsym_tab_light.png"
+        )
+
+        // 2. 打包工作台 Step 3（夜间 + 白天，展示独立 dSYM 芯片与自动识别 SDK 引导条）
+        demoStore.selectedTab = .build
+        demoStore.themeMode = .dark
+        try renderShowcaseScreenshot(
+            view: ShowcaseWindowFrame(store: demoStore, colorScheme: .dark),
+            appearance: NSAppearance(named: .darkAqua)!,
+            outputPath: "\(auditDir)/build_dsym_dark.png"
+        )
+
+        // 3. 产物与历史（夜间，展示 dSYM 上传结果徽章与补传按钮）
+        demoStore.selectedTab = .history
+        demoStore.themeMode = .dark
+        try renderShowcaseScreenshot(
+            view: ShowcaseWindowFrame(store: demoStore, colorScheme: .dark),
+            appearance: NSAppearance(named: .darkAqua)!,
+            outputPath: "\(auditDir)/history_dsym_dark.png"
+        )
+    }
+
     func testRealIOSProjectScanIfAvailable() async throws {
         guard let samplePath = ProcessInfo.processInfo.environment["IPABUILDER_SAMPLE_IOS_PROJECT"],
               !samplePath.isEmpty,
@@ -3289,8 +3959,8 @@ private struct ShowcaseWindowFrame: View {
         }
         .environment(\.isGlassBackdropEnabled, store.backdropStyle.usesGlassSurface)
         .environment(\.appGlassIntensity, store.glassIntensity)
+        .environment(\.appAccentPalette, store.accentPalette)
         .font(AppFont.body)
-        .tint(store.accentPalette.color)
         .accentColor(store.accentPalette.color)
         .preferredColorScheme(colorScheme)
     }

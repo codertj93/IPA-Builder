@@ -117,6 +117,36 @@ struct CommandPaletteSheet: View {
             action: { store.showBuildQueueSheet = true }
         ))
         list.append(PaletteCommand(
+            id: "act-ipa-resign",
+            title: "打开 IPA 深度重签工作台",
+            subtitle: "5 秒原生替换证书、描述文件与 Bundle ID，免重编源码",
+            icon: "signature",
+            tint: .indigo,
+            keywords: "resign sign ipa 重签 签名 描述文件",
+            action: { store.openResignWorkbench() }
+        ))
+        list.append(PaletteCommand(
+            id: "act-crash-symbolicate",
+            title: "打开 dSYM 崩溃日志符号化",
+            subtitle: "自动按 UUID 匹配沙盒归档 .dSYM.zip，调用 atos 还原源码行号",
+            icon: "ladybug.fill",
+            tint: .orange,
+            keywords: "crash dsym atos ips symbolicate 崩溃 符号化 堆栈",
+            action: { store.openCrashSymbolicator() }
+        ))
+        list.append(PaletteCommand(
+            id: "act-dsym-upload-config",
+            title: "配置 dSYM 符号表上传平台",
+            subtitle: "管理 Bugly / Firebase / Sentry / 友盟+ U-APM 与自定义上传通道",
+            icon: "arrow.up.doc.fill",
+            tint: .teal,
+            keywords: "dsym upload bugly firebase sentry umeng 符号表 友盟 上传",
+            action: {
+                store.pendingDistributeSection = 3
+                store.navigate(to: .distribute)
+            }
+        ))
+        list.append(PaletteCommand(
             id: "act-import-project",
             title: "导入新的 iOS 工程...",
             subtitle: "选择目录、.xcworkspace 或 .xcodeproj (⌘O)",

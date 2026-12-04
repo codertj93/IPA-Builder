@@ -535,6 +535,11 @@ nonisolated struct ProjectScanResult: Codable, Sendable, Hashable {
     var projectGeneratorKind: String? = nil
     var supportedPlatforms: String = ""
     var sdkRoot: String = ""
+    // v1.0.7: 自动识别已接入的崩溃监控 SDK 与 dSYM 配置上下文
+    var detectedCrashSDKs: [DSYMUploadPlatform] = []
+    var discoveredGoogleServicePlistPath: String? = nil
+    var discoveredFirebaseUploadSymbolsPath: String? = nil
+    var debugInformationFormat: String = ""
 
     /// 判断当前 Scheme 所指向的目标是否明确为非 iOS 平台（例如误拖入了 macOS / tvOS 工程）
     var isNonIOSTarget: Bool {
@@ -560,6 +565,7 @@ nonisolated struct ProjectScanResult: Codable, Sendable, Hashable {
         case activeScheme, activeConfiguration, appTargetName, extensionTargets
         case availableContainers, usesGeneratedInfoPlist, versionStorageSource, projectGeneratorKind
         case supportedPlatforms, sdkRoot
+        case detectedCrashSDKs, discoveredGoogleServicePlistPath, discoveredFirebaseUploadSymbolsPath, debugInformationFormat
     }
 
     init(
@@ -606,7 +612,11 @@ nonisolated struct ProjectScanResult: Codable, Sendable, Hashable {
         versionStorageSource: String = "",
         projectGeneratorKind: String? = nil,
         supportedPlatforms: String = "",
-        sdkRoot: String = ""
+        sdkRoot: String = "",
+        detectedCrashSDKs: [DSYMUploadPlatform] = [],
+        discoveredGoogleServicePlistPath: String? = nil,
+        discoveredFirebaseUploadSymbolsPath: String? = nil,
+        debugInformationFormat: String = ""
     ) {
         self.scannedAt = scannedAt
         self.projectRootPath = projectRootPath
@@ -652,6 +662,10 @@ nonisolated struct ProjectScanResult: Codable, Sendable, Hashable {
         self.projectGeneratorKind = projectGeneratorKind
         self.supportedPlatforms = supportedPlatforms
         self.sdkRoot = sdkRoot
+        self.detectedCrashSDKs = detectedCrashSDKs
+        self.discoveredGoogleServicePlistPath = discoveredGoogleServicePlistPath
+        self.discoveredFirebaseUploadSymbolsPath = discoveredFirebaseUploadSymbolsPath
+        self.debugInformationFormat = debugInformationFormat
     }
 
     init(from decoder: Decoder) throws {
@@ -700,6 +714,10 @@ nonisolated struct ProjectScanResult: Codable, Sendable, Hashable {
         projectGeneratorKind = try c.decodeIfPresent(String.self, forKey: .projectGeneratorKind)
         supportedPlatforms = try c.decodeIfPresent(String.self, forKey: .supportedPlatforms) ?? ""
         sdkRoot = try c.decodeIfPresent(String.self, forKey: .sdkRoot) ?? ""
+        detectedCrashSDKs = try c.decodeIfPresent([DSYMUploadPlatform].self, forKey: .detectedCrashSDKs) ?? []
+        discoveredGoogleServicePlistPath = try c.decodeIfPresent(String.self, forKey: .discoveredGoogleServicePlistPath)
+        discoveredFirebaseUploadSymbolsPath = try c.decodeIfPresent(String.self, forKey: .discoveredFirebaseUploadSymbolsPath)
+        debugInformationFormat = try c.decodeIfPresent(String.self, forKey: .debugInformationFormat) ?? ""
     }
 
     var effectiveDisplayName: String {
@@ -734,11 +752,12 @@ nonisolated struct BuildPreset: Identifiable, Codable, Sendable, Hashable {
     var selectedDistributionID: UUID?
     var selectedBotIDs: [UUID]
     var selectedEmailIDs: [UUID] = []
+    var selectedDSYMUploadIDs: [UUID] = []
 
     enum CodingKeys: String, CodingKey {
         case id, name, packagingType, scheme, configuration, signingMode
         case fastPackForDev, cleanBeforeBuild, autoIncrementBuild, namingRule
-        case selectedDistributionID, selectedBotIDs, selectedEmailIDs
+        case selectedDistributionID, selectedBotIDs, selectedEmailIDs, selectedDSYMUploadIDs
     }
 
     init(
@@ -754,7 +773,8 @@ nonisolated struct BuildPreset: Identifiable, Codable, Sendable, Hashable {
         namingRule: IPANamingRule,
         selectedDistributionID: UUID?,
         selectedBotIDs: [UUID],
-        selectedEmailIDs: [UUID] = []
+        selectedEmailIDs: [UUID] = [],
+        selectedDSYMUploadIDs: [UUID] = []
     ) {
         self.id = id
         self.name = name
@@ -769,6 +789,7 @@ nonisolated struct BuildPreset: Identifiable, Codable, Sendable, Hashable {
         self.selectedDistributionID = selectedDistributionID
         self.selectedBotIDs = selectedBotIDs
         self.selectedEmailIDs = selectedEmailIDs
+        self.selectedDSYMUploadIDs = selectedDSYMUploadIDs
     }
 
     init(from decoder: Decoder) throws {
@@ -786,6 +807,7 @@ nonisolated struct BuildPreset: Identifiable, Codable, Sendable, Hashable {
         selectedDistributionID = try c.decodeIfPresent(UUID.self, forKey: .selectedDistributionID)
         selectedBotIDs = try c.decodeIfPresent([UUID].self, forKey: .selectedBotIDs) ?? []
         selectedEmailIDs = try c.decodeIfPresent([UUID].self, forKey: .selectedEmailIDs) ?? []
+        selectedDSYMUploadIDs = try c.decodeIfPresent([UUID].self, forKey: .selectedDSYMUploadIDs) ?? []
     }
 }
 
@@ -825,6 +847,8 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
     var selectedBotIDs: [UUID] = []
     // 邮件通知支持多选（可同时发给内部测试邮箱组与外部验收邮箱组）
     var selectedEmailIDs: [UUID] = []
+    // dSYM 符号表上传渠道支持多选（与 IPA 云端分发完全解耦，仅本地打包时亦可上传）
+    var selectedDSYMUploadIDs: [UUID] = []
     // 快捷打包方案列表
     var presets: [BuildPreset] = []
     /// 侧边栏置顶常用工程
@@ -843,7 +867,7 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         case preferredContainerPath, extensionManualProfileUUIDs
         case fastPackForDev, cleanBeforeBuild, autoIncrementBuild, namingRule
         case extraXcodebuildArgs, preBuildScript, postBuildScript, allowProvisioningUpdates, exportIncludeSymbols
-        case selectedDistributionID, selectedDistributionIDs, selectedBotIDs, selectedEmailIDs, presets
+        case selectedDistributionID, selectedDistributionIDs, selectedBotIDs, selectedEmailIDs, selectedDSYMUploadIDs, presets
         case isPinned, lastBuiltCommitHash
     }
 
@@ -887,6 +911,7 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         }
         selectedBotIDs = try c.decodeIfPresent([UUID].self, forKey: .selectedBotIDs) ?? []
         selectedEmailIDs = try c.decodeIfPresent([UUID].self, forKey: .selectedEmailIDs) ?? []
+        selectedDSYMUploadIDs = try c.decodeIfPresent([UUID].self, forKey: .selectedDSYMUploadIDs) ?? []
         presets = try c.decodeIfPresent([BuildPreset].self, forKey: .presets) ?? []
         isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         lastBuiltCommitHash = try c.decodeIfPresent(String.self, forKey: .lastBuiltCommitHash) ?? ""
@@ -919,6 +944,7 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         try c.encodeIfPresent(selectedDistributionID, forKey: .selectedDistributionID)
         try c.encode(selectedBotIDs, forKey: .selectedBotIDs)
         try c.encode(selectedEmailIDs, forKey: .selectedEmailIDs)
+        try c.encode(selectedDSYMUploadIDs, forKey: .selectedDSYMUploadIDs)
         try c.encode(presets, forKey: .presets)
         try c.encode(isPinned, forKey: .isPinned)
         try c.encode(lastBuiltCommitHash, forKey: .lastBuiltCommitHash)
