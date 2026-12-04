@@ -118,17 +118,22 @@ jobs:
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "IPA Builder ${TAG}" --notes-file "$NOTES_FILE"
             gh release upload "$TAG" \
               "${OUT_DIR}/IPABuilder-${TAG}-macOS.dmg" \
               "${OUT_DIR}/IPABuilder-${TAG}-macOS.zip" \
               "${OUT_DIR}/SHA256SUMS.txt" \
               --clobber
+            gh release edit "$TAG" \
+              --draft=false \
+              --latest \
+              --title "IPA Builder ${TAG}" \
+              --notes-file "$NOTES_FILE"
           else
             gh release create "$TAG" \
               "${OUT_DIR}/IPABuilder-${TAG}-macOS.dmg" \
               "${OUT_DIR}/IPABuilder-${TAG}-macOS.zip" \
               "${OUT_DIR}/SHA256SUMS.txt" \
+              --latest \
               --title "IPA Builder ${TAG}" \
               --notes-file "$NOTES_FILE"
           fi
