@@ -1,16 +1,244 @@
 import SwiftUI
 import AppKit
 
+/// 产物与历史列表分组模式（默认按日期分组，支持一键切换按版本号分组）
+enum BuildHistoryGroupingMode: String, CaseIterable, Identifiable, Sendable {
+    case byDate
+    case byVersion
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .byDate: return "按日期"
+        case .byVersion: return "按版本"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .byDate: return "calendar"
+        case .byVersion: return "tag"
+        }
+    }
+}
+
+struct BuildHistorySection: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let subtitle: String?
+    let iconName: String
+    let records: [BuildRecord]
+    let succeededCount: Int
+    let totalIPABytes: Int64
+}
+
+/// 纯函数构建历史分组与排序引擎（便于单元测试验证今天/昨天/历史日期、语义化版本号降序与多工程隔离）
+enum BuildHistoryGrouper {
+    private static let zhLocale = Locale(identifier: "zh_CN")
+    private static let formatterLock = NSLock()
+    private static var cachedFormatters: [String: DateFormatter] = [:]
+
+    private static func format(_ date: Date, format: String, calendar: Calendar) -> String {
+        let key = "\(format)|\(calendar.identifier)|\(calendar.timeZone.identifier)"
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        if let existing = cachedFormatters[key] {
+            return existing.string(from: date)
+        }
+        let df = DateFormatter()
+        df.locale = zhLocale
+        df.calendar = calendar
+        df.timeZone = calendar.timeZone
+        df.dateFormat = format
+        cachedFormatters[key] = df
+        return df.string(from: date)
+    }
+
+    /// 归一化版本号文本（去除前导 v/V 与首尾空白；空值返回空串）
+    static func normalizedVersionKey(_ rawVersion: String) -> String {
+        var trimmed = rawVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            trimmed.removeFirst()
+        }
+        return trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 语义化版本号降序比较（保证 2.10.0 > 2.4.0 > 1.9.1，而非字典序误排）
+    static func isHigherSemanticVersion(_ lhs: String, than rhs: String) -> Bool {
+        if lhs == rhs { return false }
+        if lhs.isEmpty { return false }
+        if rhs.isEmpty { return true }
+
+        let lhsParts = numericSegments(lhs)
+        let rhsParts = numericSegments(rhs)
+        let maxCount = max(lhsParts.count, rhsParts.count)
+        for idx in 0..<maxCount {
+            let l = idx < lhsParts.count ? lhsParts[idx] : 0
+            let r = idx < rhsParts.count ? rhsParts[idx] : 0
+            if l != r {
+                return l > r
+            }
+        }
+        return lhs.localizedStandardCompare(rhs) == .orderedDescending
+    }
+
+    private static func numericSegments(_ version: String) -> [Int] {
+        let core = version.split(whereSeparator: { $0 == "-" || $0 == "+" || $0 == " " }).first.map(String.init) ?? version
+        return core.split(separator: ".").map { segment in
+            let digits = segment.prefix(while: { $0.isNumber })
+            return Int(digits) ?? 0
+        }
+    }
+
+    static func group(
+        records: [BuildRecord],
+        mode: BuildHistoryGroupingMode,
+        isMultiProjectScope: Bool = false,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [BuildHistorySection] {
+        guard !records.isEmpty else { return [] }
+        // 所有分组内均严格按开始时间倒序（最新构建排在最前）
+        let sorted = records.sorted { lhs, rhs in
+            if lhs.startedAt != rhs.startedAt {
+                return lhs.startedAt > rhs.startedAt
+            }
+            return lhs.id.uuidString > rhs.id.uuidString
+        }
+
+        switch mode {
+        case .byDate:
+            let refDay = calendar.startOfDay(for: referenceDate)
+            let refYear = calendar.component(.year, from: refDay)
+            let yesterday = calendar.date(byAdding: .day, value: -1, to: refDay)
+
+            var buckets: [Date: [BuildRecord]] = [:]
+            for rec in sorted {
+                let day = calendar.startOfDay(for: rec.startedAt)
+                buckets[day, default: []].append(rec)
+            }
+
+            return buckets.keys.sorted(by: >).map { day in
+                let items = buckets[day] ?? []
+                let title: String
+                let subtitle: String
+                if day == refDay {
+                    title = "今天"
+                    subtitle = format(day, format: "yyyy年M月d日 · EEEE", calendar: calendar)
+                } else if let yesterday, day == yesterday {
+                    title = "昨天"
+                    subtitle = format(day, format: "yyyy年M月d日 · EEEE", calendar: calendar)
+                } else if calendar.component(.year, from: day) == refYear {
+                    title = format(day, format: "M月d日 · EEEE", calendar: calendar)
+                    subtitle = format(day, format: "yyyy-MM-dd", calendar: calendar)
+                } else {
+                    title = format(day, format: "yyyy年M月d日", calendar: calendar)
+                    subtitle = format(day, format: "EEEE", calendar: calendar)
+                }
+
+                let succeeded = items.filter { $0.status == .succeeded }.count
+                let totalBytes = items.reduce(Int64(0)) { $0 + ($1.ipaSizeBytes ?? 0) }
+                return BuildHistorySection(
+                    id: "date:\(format(day, format: "yyyy-MM-dd", calendar: calendar))",
+                    title: title,
+                    subtitle: subtitle,
+                    iconName: "calendar",
+                    records: items,
+                    succeededCount: succeeded,
+                    totalIPABytes: totalBytes
+                )
+            }
+
+        case .byVersion:
+            let distinctProjectCount = Set(sorted.map(\.projectID)).count
+            let separateByProject = isMultiProjectScope && distinctProjectCount > 1
+
+            struct VersionBucket {
+                let id: String
+                let projectName: String
+                let normalizedVersion: String
+                var records: [BuildRecord]
+            }
+
+            var bucketsByKey: [String: VersionBucket] = [:]
+            for rec in sorted {
+                let normVer = normalizedVersionKey(rec.version)
+                let key = separateByProject
+                    ? "ver:\(rec.projectID.uuidString)::\(normVer)"
+                    : "ver:\(normVer)"
+                if var existing = bucketsByKey[key] {
+                    existing.records.append(rec)
+                    bucketsByKey[key] = existing
+                } else {
+                    bucketsByKey[key] = VersionBucket(
+                        id: key,
+                        projectName: rec.projectName,
+                        normalizedVersion: normVer,
+                        records: [rec]
+                    )
+                }
+            }
+
+            let orderedBuckets = bucketsByKey.values.sorted { lhs, rhs in
+                let lhsLatest = lhs.records.first?.startedAt ?? .distantPast
+                let rhsLatest = rhs.records.first?.startedAt ?? .distantPast
+                if separateByProject {
+                    // 多工程混合视图：按各工程版本组最新构建时间降序，避免不同 App 的版本号跨项目错排
+                    if lhsLatest != rhsLatest { return lhsLatest > rhsLatest }
+                    if lhs.normalizedVersion != rhs.normalizedVersion {
+                        return isHigherSemanticVersion(lhs.normalizedVersion, than: rhs.normalizedVersion)
+                    }
+                    return lhs.projectName < rhs.projectName
+                } else {
+                    // 单工程视图：严格按语义化版本号降序（2.10.0 > 2.4.0 > 1.9.0），未标注版本排在末尾
+                    if lhs.normalizedVersion != rhs.normalizedVersion {
+                        return isHigherSemanticVersion(lhs.normalizedVersion, than: rhs.normalizedVersion)
+                    }
+                    return lhsLatest > rhsLatest
+                }
+            }
+
+            return orderedBuckets.map { bucket in
+                let displayVer = bucket.normalizedVersion.isEmpty ? "未标注版本" : "v\(bucket.normalizedVersion)"
+                let latestTime = bucket.records.first.map { format($0.startedAt, format: "MM-dd HH:mm", calendar: calendar) }
+                let subtitle: String?
+                if separateByProject {
+                    subtitle = latestTime.map { "\(bucket.projectName) · 最新 \($0)" } ?? bucket.projectName
+                } else {
+                    subtitle = latestTime.map { "最新构建于 \($0)" }
+                }
+                let succeeded = bucket.records.filter { $0.status == .succeeded }.count
+                let totalBytes = bucket.records.reduce(Int64(0)) { $0 + ($1.ipaSizeBytes ?? 0) }
+                return BuildHistorySection(
+                    id: bucket.id,
+                    title: displayVer,
+                    subtitle: subtitle,
+                    iconName: "tag.fill",
+                    records: bucket.records,
+                    succeededCount: succeeded,
+                    totalIPABytes: totalBytes
+                )
+            }
+        }
+    }
+}
+
 struct BuildHistoryView: View {
     @Bindable var store: AppStore
     let project: IOSProjectRecord?
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var searchText = ""
     @State private var scopeAllProjects = false
     @State private var statusFilter: String = "all" // all / succeeded / failed
     @State private var packTypeFilter: PackagingType? = nil
+    @State private var groupingMode: BuildHistoryGroupingMode = .byDate
+    @State private var collapsedSectionIDs: Set<String> = []
     @State private var showPruneSheet = false
     @State private var showClearConfirm = false
+    @State private var pendingClearCount = 0
+    @State private var pendingClearReclaimBytes: Int64 = 0
     @State private var inspectingLogRecord: BuildRecord?
     @State private var qrPreviewURL: String?
     @State private var installTarget: DeviceInstallTarget?
@@ -35,6 +263,14 @@ struct BuildHistoryView: View {
                 rec.gitBranch.localizedCaseInsensitiveContains(searchText) ||
                 rec.changelog.localizedCaseInsensitiveContains(searchText)
         }
+    }
+
+    private var groupedSections: [BuildHistorySection] {
+        BuildHistoryGrouper.group(
+            records: records,
+            mode: groupingMode,
+            isMultiProjectScope: scopeAllProjects || project == nil
+        )
     }
 
     var body: some View {
@@ -82,6 +318,9 @@ struct BuildHistoryView: View {
 
                     if !records.isEmpty {
                         Button("清空记录", role: .destructive) {
+                            let scopeTargets = (scopeAllProjects || project == nil) ? store.buildHistory : store.historyForSelectedProject()
+                            pendingClearCount = scopeTargets.count
+                            pendingClearReclaimBytes = store.computeReclaimableBytes(for: scopeTargets)
                             showClearConfirm = true
                         }
                         .controlSize(.small)
@@ -93,8 +332,8 @@ struct BuildHistoryView: View {
             .padding(.top, 14)
             .padding(.bottom, 10)
 
-            // 第二行：多维筛选 + 搜索框（宽窄窗口均不拥挤）
-            HStack(spacing: 10) {
+            // 第二行：多维筛选 + 分组模式（默认按日期，支持按版本）+ 搜索框（宽窄窗口均不拥挤）
+            HStack(spacing: 8) {
                 if project != nil && store.projects.count > 1 {
                     Picker("", selection: $scopeAllProjects) {
                         Text("当前工程").tag(false)
@@ -104,6 +343,16 @@ struct BuildHistoryView: View {
                     .pickerStyle(.segmented)
                     .fixedSize()
                 }
+
+                Picker("", selection: $groupingMode) {
+                    ForEach(BuildHistoryGroupingMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .help("切换构建历史分组方式：按日期（默认）或按版本号分组")
 
                 Picker("", selection: $statusFilter) {
                     Text("全部").tag("all")
@@ -139,10 +388,10 @@ struct BuildHistoryView: View {
                     .fixedSize()
                 }
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 6)
 
                 AppGlassSearchField(placeholder: "搜索文件名、版本或分支...", text: $searchText)
-                    .frame(minWidth: 180, maxWidth: 250)
+                    .frame(minWidth: 150, maxWidth: 230)
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 12)
@@ -150,11 +399,9 @@ struct BuildHistoryView: View {
             Divider()
 
             if records.isEmpty {
-                VStack(spacing: 12) {
+                VStack(spacing: 14) {
                     Spacer()
-                    Image(systemName: "archivebox")
-                        .font(.system(size: 34))
-                        .foregroundStyle(.tertiary)
+                    ArchiveVaultHeroArtwork()
                     Text("暂无归档的 IPA 产物")
                         .font(AppFont.sectionTitle)
                     Text("打包完成的 IPA 与 dSYM 将自动归档于此，支持导出、真机安装与补传分发。")
@@ -165,15 +412,24 @@ struct BuildHistoryView: View {
                 .frame(maxWidth: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 12) {
+                    LazyVStack(alignment: .leading, spacing: 14) {
                         BuildTrendChartsCard(
                             records: records,
                             accent: store.accentPalette.color,
                             secondaryAccent: store.accentPalette.secondaryGradientColor
                         )
 
-                        ForEach(records) { record in
-                            historyRowCard(record: record)
+                        ForEach(groupedSections) { section in
+                            let isCollapsed = collapsedSectionIDs.contains(section.id)
+                            VStack(alignment: .leading, spacing: 10) {
+                                historySectionHeader(section: section, isCollapsed: isCollapsed)
+
+                                if !isCollapsed {
+                                    ForEach(section.records) { record in
+                                        historyRowCard(record: record)
+                                    }
+                                }
+                            }
                         }
                     }
                     .padding(18)
@@ -183,6 +439,7 @@ struct BuildHistoryView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             store.refreshHistoryFileAvailability()
+            store.refreshManagedVaultSize()
         }
         .sheet(item: $inspectingLogRecord) { rec in
             VStack(alignment: .leading, spacing: 12) {
@@ -255,19 +512,13 @@ struct BuildHistoryView: View {
         .sheet(isPresented: $showPruneSheet) {
             VaultPruneSheet(store: store)
         }
-        .onAppear {
-            store.refreshManagedVaultSize()
-        }
         .confirmationDialog(
             scopeAllProjects || project == nil ? "选择清空全部工程构建历史的方式" : "选择清空当前工程构建历史的方式",
             isPresented: $showClearConfirm,
             titleVisibility: .visible
         ) {
-            let scopeTargets = (scopeAllProjects || project == nil) ? store.buildHistory : store.historyForSelectedProject()
-            let reclaimBytes = store.computeReclaimableBytes(for: scopeTargets)
-
-            if reclaimBytes > 0 {
-                Button("清空记录并彻底删除 IPA / dSYM（释放 \(FormatHelper.bytes(reclaimBytes))）", role: .destructive) {
+            if pendingClearReclaimBytes > 0 {
+                Button("清空记录并彻底删除 IPA / dSYM（释放 \(FormatHelper.bytes(pendingClearReclaimBytes))）", role: .destructive) {
                     if scopeAllProjects || project == nil {
                         store.clearAllHistory(deleteFiles: true)
                     } else {
@@ -276,7 +527,7 @@ struct BuildHistoryView: View {
                 }
             }
 
-            Button("仅清空历史记录（保留沙盒 IPA 文件）", role: reclaimBytes > 0 ? nil : .destructive) {
+            Button("仅清空历史记录（保留沙盒 IPA 文件）", role: pendingClearReclaimBytes > 0 ? nil : .destructive) {
                 if scopeAllProjects || project == nil {
                     store.clearAllHistory(deleteFiles: false)
                 } else {
@@ -286,14 +537,74 @@ struct BuildHistoryView: View {
 
             Button("取消", role: .cancel) {}
         } message: {
-            let scopeTargets = (scopeAllProjects || project == nil) ? store.buildHistory : store.historyForSelectedProject()
-            let reclaimBytes = store.computeReclaimableBytes(for: scopeTargets)
-            if reclaimBytes > 0 {
-                Text("当前范围内共有 \(scopeTargets.count) 条记录，对应沙盒 IPA / dSYM 共占用 \(FormatHelper.bytes(reclaimBytes))。可选择彻底删除文件释放磁盘空间，或仅清除列表并保留沙盒产物。")
+            if pendingClearReclaimBytes > 0 {
+                Text("当前范围内共有 \(pendingClearCount) 条记录，对应沙盒 IPA / dSYM 共占用 \(FormatHelper.bytes(pendingClearReclaimBytes))。可选择彻底删除文件释放磁盘空间，或仅清除列表并保留沙盒产物。")
             } else {
-                Text("当前范围内共有 \(scopeTargets.count) 条历史记录（无残留本地 IPA 文件），确认后将立即清空列表。")
+                Text("当前范围内共有 \(pendingClearCount) 条历史记录（无残留本地 IPA 文件），确认后将立即清空列表。")
             }
         }
+    }
+
+    private func historySectionHeader(section: BuildHistorySection, isCollapsed: Bool) -> some View {
+        let accentFg = store.accentPalette.readableForeground(for: colorScheme)
+        return Button {
+            withAnimation(.snappy(duration: 0.18, extraBounce: 0)) {
+                if collapsedSectionIDs.contains(section.id) {
+                    collapsedSectionIDs.remove(section.id)
+                } else {
+                    collapsedSectionIDs.insert(section.id)
+                }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 12)
+
+                Image(systemName: section.iconName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(accentFg)
+
+                Text(section.title)
+                    .font(AppFont.sectionTitle)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                if let subtitle = section.subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(AppFont.captionRegular)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Rectangle()
+                    .fill(colorScheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.08))
+                    .frame(height: 0.75)
+                    .padding(.horizontal, 4)
+
+                HStack(spacing: 6) {
+                    Text("\(section.records.count) 次构建")
+                        .font(AppFont.code(11, weight: .semibold))
+                        .foregroundStyle(accentFg)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(accentFg.opacity(colorScheme == .dark ? 0.14 : 0.10), in: Capsule())
+
+                    if section.totalIPABytes > 0 {
+                        Text(FormatHelper.bytes(section.totalIPABytes))
+                            .font(AppFont.code(11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .fixedSize()
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(isCollapsed ? "点击展开「\(section.title)」分组" : "点击折叠「\(section.title)」分组")
     }
 
     private func historyRowCard(record: BuildRecord) -> some View {

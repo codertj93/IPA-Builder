@@ -65,17 +65,7 @@ struct IPAInspectorView: View {
     @ViewBuilder
     private var inspectWorkspaceContent: some View {
         if store.isInspectingIPA {
-            SurfaceCard(padding: 44) {
-                VStack(spacing: 14) {
-                    ProgressView().controlSize(.large)
-                    Text("正在深度解包并体检 IPA 安装包...")
-                        .font(AppFont.sectionTitle)
-                    Text("正在解析签名证书、内嵌描述文件、提审合规项、测试设备 UDID 与包体积分布")
-                        .font(AppFont.secondary)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-            }
+            IPAInspectSkeletonView()
         } else if let result = store.ipaInspection {
             inspectionHeaderCard(result: result)
 
@@ -278,12 +268,12 @@ struct IPAInspectorView: View {
                         store.presentOpenIPAPanel()
                     } label: {
                         Label("选择本地 IPA 文件", systemImage: "doc.badge.plus")
-                            .font(.system(size: 14, weight: .semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 4)
+                            .font(AppFont.ui(13.5, weight: .semibold))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
+                    .buttonStyle(TactilePrimaryButtonStyle(accent: store.accentPalette.color))
+                    .fixedSize()
 
                     if let latestIPA = store.buildHistory.first(where: { rec in
                         store.fileAvailability.exists(atPath: rec.ipaPath)
@@ -326,7 +316,8 @@ struct IPAInspectorView: View {
             HStack(alignment: .center, spacing: 18) {
                 Color.clear
                     .overlay {
-                        if let data = result.extractedIconData, let nsImg = NSImage(data: data) {
+                        if let data = result.extractedIconData,
+                           let nsImg = MediaCacheService.shared.ipaExtractedIcon(data: data, cacheKey: result.ipaPath) {
                             Image(nsImage: nsImg)
                                 .resizable()
                                 .interpolation(.high)

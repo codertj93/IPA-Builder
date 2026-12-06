@@ -80,9 +80,7 @@ struct HoverHighlightModifier: ViewModifier {
                 }
             }
             .onHover { hovering in
-                withAnimation(.easeOut(duration: 0.08)) {
-                    isHovering = hovering
-                }
+                isHovering = hovering
             }
     }
 
@@ -110,9 +108,9 @@ struct SidebarPressButtonStyle: ButtonStyle {
     }
 }
 
-/// 统一的大厂级 macOS 卡片容器：
-/// - 夜间模式：极净通透暗色 Liquid Glass（底层流动极光透出 + 左上 0.75pt 白色折射高光）；
-/// - 白天模式：晶莹霜白瓷质 Liquid Glass（纯净柔白毛玻璃 + 外圈冷调细轮廓 + 内缘顶光纯白倒角高光）；
+/// 统一的大厂级 macOS 卡片容器（v1.1.0 V2：Obsidian Glass Studio / Warm Ceramic Liquid Glass 光学材质升级）：
+/// - 夜间模式：烟熏炭黑通透 Liquid Glass + 顶向微光光泽层 + 左上 0.75pt 折射高光描边；
+/// - 白天模式：温润霜白瓷质 Liquid Glass + 顶光纯白内倒角 + 外圈冷调细轮廓；
 /// - 切换至「纯净极简」模式时自动回归原生高对比度纯色卡片。
 struct SurfaceCard<Content: View>: View {
     var padding: CGFloat = 18
@@ -133,16 +131,34 @@ struct SurfaceCard<Content: View>: View {
                             .fill(.ultraThinMaterial)
                         if colorScheme == .dark {
                             RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous)
-                                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.14))
+                                .fill(
+                                    LinearGradient(
+                                        colors: [
+                                            Color(red: 0.12, green: 0.135, blue: 0.175).opacity(0.40),
+                                            Color(red: 0.085, green: 0.10, blue: 0.135).opacity(0.36)
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
                         } else {
                             RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous)
-                                .fill(Color.white.opacity(0.46))
+                                .fill(
+                                    LinearGradient(
+                                        colors: [
+                                            Color.white.opacity(0.68),
+                                            Color(red: 1.0, green: 1.0, blue: 0.992).opacity(0.54)
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
                         }
                     }
                 } else {
                     RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous)
                         .fill(Color(nsColor: .controlBackgroundColor))
-                        .shadow(color: .black.opacity(0.035), radius: 7, x: 0, y: 3)
+                        .shadow(color: .black.opacity(0.04), radius: 8, x: 0, y: 3)
                 }
             }
             .overlay {
@@ -152,7 +168,7 @@ struct SurfaceCard<Content: View>: View {
                         RoundedRectangle(cornerRadius: AppRadius.card - 0.75, style: .continuous)
                             .strokeBorder(
                                 LinearGradient(
-                                    colors: [Color.white.opacity(0.95), Color.white.opacity(0.28), Color.white.opacity(0.06)],
+                                    colors: [Color.white.opacity(0.96), Color.white.opacity(0.30), Color.white.opacity(0.06)],
                                     startPoint: .top,
                                     endPoint: .bottom
                                 ),
@@ -160,7 +176,7 @@ struct SurfaceCard<Content: View>: View {
                             )
                             .padding(0.75)
                         RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous)
-                            .strokeBorder(Color(red: 0.08, green: 0.15, blue: 0.30).opacity(0.13), lineWidth: AppStroke.hairline)
+                            .strokeBorder(Color(red: 0.08, green: 0.14, blue: 0.26).opacity(0.11), lineWidth: AppStroke.hairline)
                     }
                 } else {
                     RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous)
@@ -168,9 +184,9 @@ struct SurfaceCard<Content: View>: View {
                             LinearGradient(
                                 colors: isGlassEnabled
                                     ? [
-                                        Color.white.opacity(0.28),
-                                        Color.white.opacity(0.10),
-                                        Color.white.opacity(0.05)
+                                        Color.white.opacity(0.24),
+                                        Color.white.opacity(0.09),
+                                        Color.white.opacity(0.04)
                                     ]
                                     : [Color.primary.opacity(0.10), Color.primary.opacity(0.06)],
                                 startPoint: .topLeading,
@@ -180,6 +196,222 @@ struct SurfaceCard<Content: View>: View {
                         )
                 }
             }
+    }
+}
+
+/// 旗舰级物理触感主操作按钮样式（顶部 1pt 内高光 + 极微上下明度梯度 + 零离屏阴影 + 干脆按压回弹）
+struct TactilePrimaryButtonStyle: ButtonStyle {
+    var accent: Color = .accentColor
+    var cornerRadius: CGFloat = 10
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(.white)
+            .background {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                accent.opacity(isEnabled ? (configuration.isPressed ? 0.90 : 1.0) : 0.45),
+                                accent.opacity(isEnabled ? (configuration.isPressed ? 0.78 : 0.84) : 0.36)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.38), Color.white.opacity(0.08), Color.black.opacity(0.18)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.85
+                    )
+            )
+            .scaleEffect(configuration.isPressed ? 0.982 : 1.0)
+            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+    }
+}
+
+/// App 图标自适应环境光晕（Visual Heartbeat：提取当前 iOS 工程 App Icon 主色，在概览页 Hero 后方渲染克制柔光）
+struct AppIconAmbientGlow: View {
+    let iconPath: String?
+    var fallbackAccent: Color = .accentColor
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var glowColor: Color {
+        if let rgb = MediaCacheService.shared.dominantAccentRGB(forIconPath: iconPath) {
+            return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+        }
+        return fallbackAccent
+    }
+
+    var body: some View {
+        RadialGradient(
+            colors: [
+                glowColor.opacity(colorScheme == .dark ? 0.26 : 0.17),
+                glowColor.opacity(colorScheme == .dark ? 0.08 : 0.05),
+                Color.clear
+            ],
+            center: .init(x: 0.14, y: 0.36),
+            startRadius: 8,
+            endRadius: 240
+        )
+        .allowsHitTesting(false)
+    }
+}
+
+/// 硬件加速骨架屏占位块（替代扫描/解包态呆板转圈，呈现 Raycast / Craft 级微动效体验）
+struct StudioShimmerBlock: View {
+    var height: CGFloat = 16
+    var width: CGFloat? = nil
+    var cornerRadius: CGFloat = 6
+
+    @State private var phase: CGFloat = -0.8
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let baseColor = colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.065)
+        let highlightColor = colorScheme == .dark ? Color.white.opacity(0.16) : Color.white.opacity(0.75)
+
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .fill(baseColor)
+            .frame(width: width, height: height)
+            .overlay {
+                if !reduceMotion {
+                    GeometryReader { geo in
+                        LinearGradient(
+                            colors: [.clear, highlightColor, .clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: max(60, geo.size.width * 0.45))
+                        .offset(x: phase * (geo.size.width + 80))
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                }
+            }
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
+                    phase = 1.2
+                }
+            }
+    }
+}
+
+/// 工程深度扫描骨架屏（替代 ProjectOverviewView 纯文字转圈）
+struct ProjectScanSkeletonView: View {
+    let projectPath: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            SurfaceCard(padding: 20) {
+                HStack(spacing: 18) {
+                    StudioShimmerBlock(height: 68, width: 68, cornerRadius: 16)
+                    VStack(alignment: .leading, spacing: 10) {
+                        StudioShimmerBlock(height: 22, width: 200, cornerRadius: 7)
+                        HStack(spacing: 8) {
+                            StudioShimmerBlock(height: 20, width: 78, cornerRadius: 10)
+                            StudioShimmerBlock(height: 20, width: 96, cornerRadius: 10)
+                            StudioShimmerBlock(height: 20, width: 84, cornerRadius: 10)
+                        }
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在深度扫描 iOS 工程与 Git 上下文 · \(projectPath)")
+                                .font(AppFont.monoSmall)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    Spacer()
+                }
+            }
+
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: 18),
+                    GridItem(.flexible(), spacing: 18)
+                ],
+                spacing: 18
+            ) {
+                SurfaceCard(padding: 18) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        StudioShimmerBlock(height: 18, width: 150)
+                        Divider()
+                        StudioShimmerBlock(height: 14)
+                        StudioShimmerBlock(height: 14)
+                        StudioShimmerBlock(height: 14, width: 220)
+                    }
+                }
+                SurfaceCard(padding: 18) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        StudioShimmerBlock(height: 18, width: 140)
+                        Divider()
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                            StudioShimmerBlock(height: 62, cornerRadius: 11)
+                            StudioShimmerBlock(height: 62, cornerRadius: 11)
+                            StudioShimmerBlock(height: 62, cornerRadius: 11)
+                            StudioShimmerBlock(height: 62, cornerRadius: 11)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// IPA 深度解包体检骨架屏
+struct IPAInspectSkeletonView: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            SurfaceCard(padding: 22) {
+                HStack(spacing: 18) {
+                    StudioShimmerBlock(height: 64, width: 64, cornerRadius: 15)
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack(spacing: 9) {
+                            ProgressView().controlSize(.small)
+                            Text("正在深度解包并体检 IPA 安装包...")
+                                .font(AppFont.sectionTitle)
+                        }
+                        Text("正在解析签名证书、内嵌描述文件、App Store 提审合规项与包体积分布")
+                            .font(AppFont.secondary)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            StudioShimmerBlock(height: 18, width: 90, cornerRadius: 9)
+                            StudioShimmerBlock(height: 18, width: 110, cornerRadius: 9)
+                            StudioShimmerBlock(height: 18, width: 80, cornerRadius: 9)
+                        }
+                    }
+                    Spacer()
+                }
+            }
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 18), GridItem(.flexible(), spacing: 18)], spacing: 18) {
+                SurfaceCard(padding: 18) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        StudioShimmerBlock(height: 18, width: 140)
+                        StudioShimmerBlock(height: 14)
+                        StudioShimmerBlock(height: 14, width: 200)
+                        StudioShimmerBlock(height: 46, cornerRadius: 10)
+                    }
+                }
+                SurfaceCard(padding: 18) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        StudioShimmerBlock(height: 18, width: 130)
+                        StudioShimmerBlock(height: 22, cornerRadius: 8)
+                        StudioShimmerBlock(height: 14)
+                        StudioShimmerBlock(height: 14, width: 180)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -384,21 +616,16 @@ struct SettingsToggleRow: View {
     @Binding var isOn: Bool
     var compact: Bool = false
 
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appAccentPalette) private var appAccentPalette
 
     var body: some View {
-        let fgAccent = appAccentPalette.readableForeground(for: colorScheme)
         HStack(spacing: compact ? 9 : 11) {
             if let icon {
-                ZStack {
-                    RoundedRectangle(cornerRadius: compact ? 6 : 7, style: .continuous)
-                        .fill(fgAccent.opacity(colorScheme == .light ? 0.12 : 0.16))
-                        .frame(width: compact ? 24 : 28, height: compact ? 24 : 28)
-                    Image(systemName: icon)
-                        .font(.system(size: compact ? 11.5 : 13, weight: .semibold))
-                        .foregroundStyle(fgAccent)
-                }
+                StudioSectionBadge(
+                    icon: icon,
+                    fallbackAccent: appAccentPalette.color,
+                    size: compact ? 24 : 26
+                )
             }
 
             VStack(alignment: .leading, spacing: 2) {
@@ -574,43 +801,37 @@ struct GlassSegmentedControl<Item: Hashable>: View {
     }
 }
 
-/// 区域标题栏（清晰 15pt 标题 + 12.5pt 副标题）
+/// 区域标题栏（v1.1.0 Direction A：统一采用精工圆角立体徽章 + 15pt 标题 + 12.5pt 副标题）
 struct SectionHeaderRow<Trailing: View>: View {
     var title: String
     var subtitle: String? = nil
     var icon: String
+    var badgeColors: [Color]? = nil
     @ViewBuilder var trailing: Trailing
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appAccentPalette) private var appAccentPalette
 
-    init(title: String, subtitle: String? = nil, icon: String, @ViewBuilder trailing: () -> Trailing = { EmptyView() }) {
+    init(
+        title: String,
+        subtitle: String? = nil,
+        icon: String,
+        badgeColors: [Color]? = nil,
+        @ViewBuilder trailing: () -> Trailing = { EmptyView() }
+    ) {
         self.title = title
         self.subtitle = subtitle
         self.icon = icon
+        self.badgeColors = badgeColors
         self.trailing = trailing()
     }
 
     var body: some View {
-        let fgAccent = appAccentPalette.readableForeground(for: colorScheme)
         HStack(alignment: .center, spacing: 11) {
-            Image(systemName: icon)
-                .font(.system(size: 14.5, weight: .semibold))
-                .foregroundStyle(fgAccent)
-                .frame(width: 30, height: 30)
-                .background {
-                    if colorScheme == .light {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.75))
-                            RoundedRectangle(cornerRadius: 8, style: .continuous).fill(fgAccent.opacity(0.13))
-                        }
-                    } else {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous).fill(fgAccent.opacity(0.16))
-                    }
-                }
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(fgAccent.opacity(colorScheme == .light ? 0.24 : 0.28), lineWidth: AppStroke.hairline)
-                )
+            StudioSectionBadge(
+                icon: icon,
+                customColors: badgeColors,
+                fallbackAccent: appAccentPalette.color,
+                size: 28
+            )
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)

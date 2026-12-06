@@ -275,18 +275,11 @@ struct DistributionAndBotsView: View {
                 syncDraftDSYM()
             }
         }
-        .onChange(of: store.selectedTab) { oldTab, newTab in
-            if oldTab == .distribute && newTab != .distribute {
-                autoSavePendingDistributionIfValid(previousID: selectedDistributionID)
-                autoSavePendingBotIfValid(previousID: selectedBotID)
-                autoSavePendingEmailIfValid(previousID: selectedEmailID)
-                autoSavePendingDSYMIfValid(previousID: selectedDSYMID)
-            } else if newTab == .distribute {
-                syncDraftDistribution()
-                syncDraftBot()
-                syncDraftEmail()
-                syncDraftDSYM()
-            }
+        .onReceive(NotificationCenter.default.publisher(for: .ipaBuilderWillLeaveDistributeTab)) { _ in
+            autoSavePendingDistributionIfValid(previousID: selectedDistributionID)
+            autoSavePendingBotIfValid(previousID: selectedBotID)
+            autoSavePendingEmailIfValid(previousID: selectedEmailID)
+            autoSavePendingDSYMIfValid(previousID: selectedDSYMID)
         }
         .onDisappear {
             autoSavePendingDistributionIfValid(previousID: selectedDistributionID)

@@ -8,16 +8,26 @@ import AppKit
 ///    - **微光尘埃散景（Floating Specular Motes）**：10 颗极柔和余弦呼吸光斑缓慢上浮漂移，增添灵动纵深；
 /// 2. 性能隔离：TimelineView 严格包裹叶子层 Metal Canvas（`rendersAsynchronously: true`），运行期 0 次触碰侧边栏与主视图树，确保 60/120fps 丝滑无卡顿；
 /// 3. 默认极净通透毛玻璃融合，流光直接透过玻璃卡片与侧边栏柔和折射。
-struct WindowBackdropView: View {
+struct WindowBackdropView: View, Equatable {
     let style: AppBackdropStyle
     let intensity: AppGlassIntensity
     let accentPalette: AppAccentPalette
     let customImagePath: String?
     var isFlowAnimated: Bool = true
 
+    static func == (lhs: WindowBackdropView, rhs: WindowBackdropView) -> Bool {
+        lhs.style == rhs.style
+            && lhs.intensity == rhs.intensity
+            && lhs.accentPalette == rhs.accentPalette
+            && lhs.customImagePath == rhs.customImagePath
+            && lhs.isFlowAnimated == rhs.isFlowAnimated
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// 旗舰静帧工作室壁纸「曜石暖瓷」默认 0% GPU 零动态重绘；
+    /// 仅 3 套流光风格（极光丝绸 / 深海折光 / 暮色流岚）在用户显式开启流光动画时启动 24fps 轻量流光，避免 60Hz 反复重算全窗毛玻璃
     private var shouldAnimateFlow: Bool {
         isFlowAnimated
             && !reduceMotion
@@ -29,7 +39,7 @@ struct WindowBackdropView: View {
             if style == .pureMinimal {
                 Color(nsColor: .windowBackgroundColor)
             } else {
-                // Layer 1: 高精壁纸底图（自定义图片或 100% 原创艺术基底）
+                // Layer 1: 高精工作室壁纸底图（优先加载 Assets.xcassets 内置 2K 艺术壁纸或用户本地图片，极端场景无损回退离屏渲染）
                 // 使用 Color.clear.overlay 承载 .fill 图片，彻底杜绝超高/超宽图片撑大窗口布局或溢出命中区域
                 if style == .customImage,
                    let path = customImagePath,
@@ -44,8 +54,29 @@ struct WindowBackdropView: View {
                         }
                         .clipped()
                 } else {
-                    let effectiveStyle: AppBackdropStyle = (style == .customImage) ? .auroraGlass : style
-                    if let art = OriginalBackdropRenderer.image(
+                    let effectiveStyle: AppBackdropStyle = (style == .customImage) ? .studioObsidian : style
+                    if let assetName = effectiveStyle.bundledAssetName(isDark: colorScheme == .dark),
+                       let studioArt = MediaCacheService.shared.bundledStudioImage(named: assetName) {
+                        Color.clear
+                            .overlay {
+                                Image(nsImage: studioArt)
+                                    .resizable()
+                                    .interpolation(.medium)
+                                    .aspectRatio(contentMode: .fill)
+                                    .allowsHitTesting(false)
+                            }
+                            .clipped()
+
+                        // Layer 1.5: 仅非曜石静帧的流光预设在开启动画时叠加轻薄光影律动
+                        if shouldAnimateFlow {
+                            FluidAuroraCanvasView(
+                                style: effectiveStyle,
+                                isDark: colorScheme == .dark,
+                                accent: accentPalette
+                            )
+                            .opacity(colorScheme == .dark ? 0.26 : 0.18)
+                        }
+                    } else if let art = OriginalBackdropRenderer.image(
                         style: effectiveStyle,
                         isDark: colorScheme == .dark,
                         accent: accentPalette
@@ -59,31 +90,33 @@ struct WindowBackdropView: View {
                                     .allowsHitTesting(false)
                             }
                             .clipped()
+
+                        if shouldAnimateFlow {
+                            FluidAuroraCanvasView(
+                                style: effectiveStyle,
+                                isDark: colorScheme == .dark,
+                                accent: accentPalette
+                            )
+                        }
                     } else {
                         Color(nsColor: .windowBackgroundColor)
                     }
-
-                    // Layer 1.5: 60fps 独立 Metal 流体光影引擎
-                    if shouldAnimateFlow {
-                        FluidAuroraCanvasView(
-                            style: effectiveStyle,
-                            isDark: colorScheme == .dark,
-                            accent: accentPalette
-                        )
-                    }
                 }
 
-                // Layer 2: 极轻薄可读性平衡层（保留高通透流光质感，仅对自定义极端亮/暗壁纸做柔和托底）
+                // Layer 2: 轻薄可读性平衡层（为 Obsidian 暗夜与 Warm Ceramic 浅色校准对比度，保留壁纸层次）
                 let scrimAlpha: Double = {
                     if style == .customImage {
                         return colorScheme == .dark ? 0.16 : 0.14
                     }
+                    if style == .studioObsidian {
+                        return colorScheme == .dark ? 0.06 : 0.03
+                    }
                     return colorScheme == .dark ? AppGlassIntensity.airy.darkScrimOpacity : 0.02
                 }()
                 if colorScheme == .dark {
-                    Color(red: 0.03, green: 0.05, blue: 0.10).opacity(scrimAlpha)
+                    Color(red: 0.04, green: 0.055, blue: 0.085).opacity(scrimAlpha)
                 } else {
-                    Color(red: 0.97, green: 0.98, blue: 1.0).opacity(scrimAlpha)
+                    Color(red: 0.965, green: 0.96, blue: 0.945).opacity(scrimAlpha)
                 }
             }
         }
@@ -110,12 +143,13 @@ private struct FluidAuroraCanvasView: View {
         let palette = fluidPalette(style: style, isDark: isDark, accent: accent)
         let speed: Double = {
             switch style {
+            case .studioObsidian: return 0.42
             case .oceanSilk: return 0.56
             case .sunsetMist: return 0.50
             default: return 0.64
             }
         }()
-        let frameInterval: Double = isLowPowerMode ? (1.0 / 30.0) : (1.0 / 60.0)
+        let frameInterval: Double = isLowPowerMode ? (1.0 / 15.0) : (1.0 / 24.0)
 
         TimelineView(.animation(minimumInterval: frameInterval, paused: !isAppActive)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate * speed
@@ -382,6 +416,18 @@ private struct FluidAuroraCanvasView: View {
 
     private func fluidPalette(style: AppBackdropStyle, isDark: Bool, accent: AppAccentPalette) -> FluidPalette {
         switch style {
+        case .studioObsidian:
+            return FluidPalette(
+                orb1: Color(red: 0.68, green: 0.42, blue: 0.24).opacity(isDark ? 0.26 : 0.20),
+                orb2: Color(red: 0.16, green: 0.34, blue: 0.68).opacity(isDark ? 0.24 : 0.18),
+                orb3: accent.color.opacity(isDark ? 0.20 : 0.16),
+                orb4: Color(red: 0.85, green: 0.72, blue: 0.56).opacity(isDark ? 0.16 : 0.20),
+                curtain1: Color(red: 0.74, green: 0.48, blue: 0.28).opacity(isDark ? 0.16 : 0.16),
+                curtain2: Color(red: 0.20, green: 0.42, blue: 0.76).opacity(isDark ? 0.16 : 0.16),
+                curtain3: Color(red: 0.58, green: 0.66, blue: 0.78).opacity(isDark ? 0.12 : 0.14),
+                crestHighlight: isDark ? Color(red: 0.96, green: 0.86, blue: 0.76).opacity(0.28) : Color.white.opacity(0.68),
+                moteColor: isDark ? Color(red: 0.96, green: 0.84, blue: 0.72).opacity(0.18) : Color.white.opacity(0.45)
+            )
         case .oceanSilk:
             return FluidPalette(
                 orb1: Color(red: 0.06, green: 0.72, blue: 0.98).opacity(isDark ? 0.36 : 0.44),
@@ -450,8 +496,14 @@ struct BackdropThumbnailView: View {
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fill)
+                } else if let assetName = (style == .customImage ? AppBackdropStyle.studioObsidian : style).bundledAssetName(isDark: colorScheme == .dark),
+                          let studioArt = MediaCacheService.shared.bundledStudioThumbnail(named: assetName, maxDimension: 360) {
+                    Image(nsImage: studioArt)
+                        .resizable()
+                        .interpolation(.medium)
+                        .aspectRatio(contentMode: .fill)
                 } else if let art = OriginalBackdropRenderer.image(
-                    style: style == .customImage ? .auroraGlass : style,
+                    style: style == .customImage ? .studioObsidian : style,
                     isDark: colorScheme == .dark,
                     accent: accentPalette,
                     size: CGSize(width: 480, height: 300)
@@ -685,6 +737,24 @@ nonisolated enum OriginalBackdropRenderer {
         }
 
         switch style {
+        case .studioObsidian:
+            if isDark {
+                return BackdropPalette(
+                    baseTop: rgba(0.055, 0.068, 0.095), baseMid: rgba(0.048, 0.060, 0.088), baseBottom: rgba(0.036, 0.048, 0.075),
+                    orb1: rgba(0.62, 0.36, 0.20, 0.34), orb2: rgba(0.14, 0.28, 0.54, 0.32), orb3: accentBoostDark,
+                    ribbon1Start: rgba(0.68, 0.42, 0.24, 0.14), ribbon1End: rgba(0.16, 0.30, 0.56, 0.04),
+                    ribbon2Start: rgba(0.20, 0.38, 0.68, 0.12), ribbon2End: rgba(0.10, 0.18, 0.34, 0.03),
+                    arcStroke: rgba(0.95, 0.86, 0.78, 0.05), vignetteEdge: rgba(0.02, 0.025, 0.04, 0.40)
+                )
+            } else {
+                return BackdropPalette(
+                    baseTop: rgba(0.95, 0.94, 0.92), baseMid: rgba(0.94, 0.935, 0.925), baseBottom: rgba(0.91, 0.93, 0.96),
+                    orb1: rgba(0.90, 0.84, 0.76, 0.42), orb2: rgba(0.84, 0.89, 0.96, 0.38), orb3: rgba(0.94, 0.91, 0.86, 0.34),
+                    ribbon1Start: rgba(0.89, 0.83, 0.76, 0.26), ribbon1End: rgba(0.84, 0.89, 0.96, 0.08),
+                    ribbon2Start: rgba(0.82, 0.89, 0.97, 0.22), ribbon2End: rgba(0.94, 0.91, 0.86, 0.06),
+                    arcStroke: rgba(1.00, 1.00, 1.00, 0.36), vignetteEdge: rgba(0.80, 0.79, 0.77, 0.18)
+                )
+            }
         case .oceanSilk:
             if isDark {
                 return BackdropPalette(

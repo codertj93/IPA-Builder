@@ -166,8 +166,9 @@ nonisolated enum AppAccentPalette: String, CaseIterable, Identifiable, Codable, 
     }
 }
 
-/// 100% 原创窗口氛围背景与自定义壁纸方案（默认「极光流云」门面背景，支持一键切换或导入用户本地图片）
+/// 100% 原创旗舰级工作室壁纸与自定义背景方案（默认「曜石暖瓷」v1.1 门面，暗夜曜石折影 / 浅色温润瓷境双模式原生适配）
 nonisolated enum AppBackdropStyle: String, CaseIterable, Identifiable, Codable, Sendable, Hashable {
+    case studioObsidian
     case auroraGlass
     case oceanSilk
     case sunsetMist
@@ -178,9 +179,10 @@ nonisolated enum AppBackdropStyle: String, CaseIterable, Identifiable, Codable, 
 
     var title: String {
         switch self {
-        case .auroraGlass: return "极光流云"
-        case .oceanSilk: return "深海丝绸"
-        case .sunsetMist: return "暮光云霞"
+        case .studioObsidian: return "曜石暖瓷"
+        case .auroraGlass: return "极光丝绸"
+        case .oceanSilk: return "深海折光"
+        case .sunsetMist: return "暮色流岚"
         case .pureMinimal: return "纯净极简"
         case .customImage: return "自定义壁纸"
         }
@@ -188,21 +190,38 @@ nonisolated enum AppBackdropStyle: String, CaseIterable, Identifiable, Codable, 
 
     var subtitle: String {
         switch self {
-        case .auroraGlass: return "默认门面"
+        case .studioObsidian: return "旗舰工作室"
+        case .auroraGlass: return "流光幻彩"
         case .oceanSilk: return "静谧蓝青"
-        case .sunsetMist: return "暖霞流光"
+        case .sunsetMist: return "暖霞绸缎"
         case .pureMinimal: return "经典纯色"
         case .customImage: return "本地图片"
         }
     }
 
-    /// 内置 4 套预设（自定义壁纸在右侧以独立上传卡展示）
+    /// 内置 5 套预设（自定义壁纸在右侧以独立上传卡展示，共 6 格 3×2 画廊排版）
     static var builtInPresets: [AppBackdropStyle] {
-        [.auroraGlass, .oceanSilk, .sunsetMist, .pureMinimal]
+        [.studioObsidian, .auroraGlass, .oceanSilk, .sunsetMist, .pureMinimal]
     }
 
     var usesGlassSurface: Bool {
         self != .pureMinimal
+    }
+
+    /// 对应内置于 Assets.xcassets 的 2K Retina 原创静帧艺术壁纸名（暗夜/浅色各自独立构图与光学调校）
+    func bundledAssetName(isDark: Bool) -> String? {
+        switch self {
+        case .studioObsidian:
+            return isDark ? "WallpaperStudioObsidianDark" : "WallpaperStudioObsidianLight"
+        case .auroraGlass:
+            return isDark ? "WallpaperAuroraDark" : "WallpaperAuroraLight"
+        case .oceanSilk:
+            return isDark ? "WallpaperOceanDark" : "WallpaperOceanLight"
+        case .sunsetMist:
+            return isDark ? "WallpaperSunsetDark" : "WallpaperSunsetLight"
+        case .pureMinimal, .customImage:
+            return nil
+        }
     }
 }
 

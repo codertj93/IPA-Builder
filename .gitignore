@@ -43,6 +43,12 @@ PrivateKyes/
 .env
 .env.local
 
+# Local Promo Videos & Raw Media Masters (Keep locally, never bloat Git history)
+media/
+*.mp4
+*.mov
+*.wav
+
 # IDE & Editor
 .vscode/
 .idea/

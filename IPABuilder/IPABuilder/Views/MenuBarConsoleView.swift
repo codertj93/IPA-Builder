@@ -15,13 +15,14 @@ struct MenuBarConsoleView: View {
         VStack(alignment: .leading, spacing: 12) {
             // 顶部品牌与主窗口快捷唤起
             HStack(spacing: 9) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(store.accentPalette.color.opacity(0.16))
+                if let appIcon = NSApp?.applicationIconImage {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .interpolation(.high)
                         .frame(width: 28, height: 28)
-                    Image(systemName: "shippingbox.fill")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(store.accentPalette.color)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                } else {
+                    StudioModuleIcon(tab: .build, size: 28, isSelected: true)
                 }
 
                 VStack(alignment: .leading, spacing: 1) {
@@ -144,8 +145,13 @@ struct MenuBarConsoleView: View {
                     .monospacedDigit()
             }
 
-            ProgressView(value: store.buildProgress)
-                .tint(store.accentPalette.color)
+            ShimmerProgressBar(
+                progress: store.buildProgress,
+                accent: store.accentPalette.color,
+                secondaryAccent: store.accentPalette.secondaryGradientColor,
+                isAnimating: store.isBuilding
+            )
+            .frame(height: 6)
 
             HStack(spacing: 4) {
                 ForEach(BuildStage.allCases) { st in
@@ -173,9 +179,10 @@ struct MenuBarConsoleView: View {
                 } label: {
                     Label("查看实时日志", systemImage: "terminal")
                         .font(AppFont.caption)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(TactilePrimaryButtonStyle(accent: store.accentPalette.color, cornerRadius: 7))
 
                 if store.pendingQueueCount > 0 {
                     StatusPill(text: "队列 +\(store.pendingQueueCount)", tint: .secondary)
@@ -221,9 +228,10 @@ struct MenuBarConsoleView: View {
                 } label: {
                     Label("一键打包", systemImage: "play.fill")
                         .font(AppFont.caption)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(TactilePrimaryButtonStyle(accent: store.accentPalette.color, cornerRadius: 7))
             }
 
             if !project.presets.isEmpty {

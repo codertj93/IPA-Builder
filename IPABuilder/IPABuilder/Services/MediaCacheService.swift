@@ -13,6 +13,9 @@ nonisolated final class MediaCacheService: @unchecked Sendable {
     private let iconCache = NSCache<NSString, NSImage>()
     private let qrCache = NSCache<NSString, NSImage>()
     private let backdropCache = NSCache<NSString, NSImage>()
+    private let bundledAssetCache = NSCache<NSString, NSImage>()
+    private let dominantColorLock = NSLock()
+    private var dominantColorCache: [String: (r: Double, g: Double, b: Double)] = [:]
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let qrLock = NSLock()
 
@@ -20,6 +23,7 @@ nonisolated final class MediaCacheService: @unchecked Sendable {
         iconCache.countLimit = 80
         qrCache.countLimit = 64
         backdropCache.countLimit = 12
+        bundledAssetCache.countLimit = 24
     }
 
     /// 读取并缓存本地 App Icon（带路径键，极速命中内存）
@@ -36,6 +40,139 @@ nonisolated final class MediaCacheService: @unchecked Sendable {
 
     func invalidateAppIcon(atPath path: String) {
         iconCache.removeObject(forKey: path as NSString)
+        dominantColorLock.lock()
+        dominantColorCache.removeValue(forKey: path)
+        dominantColorLock.unlock()
+    }
+
+    /// 缓存 IPA 体检解析出的内存 PNG 图标，避免 UDID 搜索输入或界面刷新时在主线程反复解码 Data
+    func ipaExtractedIcon(data: Data, cacheKey: String) -> NSImage? {
+        let key = "ipa-icon:\(cacheKey):\(data.count)" as NSString
+        if let cached = iconCache.object(forKey: key) {
+            return cached
+        }
+        guard let image = NSImage(data: data) else { return nil }
+        iconCache.setObject(image, forKey: key)
+        return image
+    }
+
+    /// 加载并缓存内置于 Assets.xcassets 的原创高精壁纸与 3D 工作室插画（同时兼容主 App 与 XCTest 宿主）
+    func bundledStudioImage(named name: String) -> NSImage? {
+        guard !name.isEmpty else { return nil }
+        let key = name as NSString
+        if let cached = bundledAssetCache.object(forKey: key) {
+            return cached
+        }
+        let found: NSImage? = NSImage(named: NSImage.Name(name))
+            ?? Bundle.main.image(forResource: NSImage.Name(name))
+            ?? Bundle(for: MediaCacheService.self).image(forResource: NSImage.Name(name))
+        if let found {
+            bundledAssetCache.setObject(found, forKey: key)
+        }
+        return found
+    }
+
+    /// 获取已按目标边长预降采样的工作室壁纸缩略图（360px 仅 ~280KB，杜绝设置页 5 张 2K 大图同步缩放拖垮 GPU）
+    func bundledStudioThumbnail(named name: String, maxDimension: CGFloat = 360) -> NSImage? {
+        guard !name.isEmpty else { return nil }
+        let thumbKey = "thumb:\(Int(maxDimension)):\(name)" as NSString
+        if let cached = bundledAssetCache.object(forKey: thumbKey) {
+            return cached
+        }
+        guard let raw = bundledStudioImage(named: name) else { return nil }
+        let origSize = raw.size
+        guard origSize.width > 0, origSize.height > 0 else { return raw }
+        let longest = max(origSize.width, origSize.height)
+        guard longest > maxDimension else {
+            bundledAssetCache.setObject(raw, forKey: thumbKey)
+            return raw
+        }
+        let scale = maxDimension / longest
+        let targetW = max(1, Int(floor(origSize.width * scale)))
+        let targetH = max(1, Int(floor(origSize.height * scale)))
+        let targetSize = NSSize(width: targetW, height: targetH)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: targetW,
+            pixelsHigh: targetH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ), let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
+            return raw
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .medium
+        raw.draw(in: NSRect(origin: .zero, size: targetSize), from: NSRect(origin: .zero, size: origSize), operation: .copy, fraction: 1.0)
+        NSGraphicsContext.restoreGraphicsState()
+        let resized = NSImage(size: targetSize)
+        resized.addRepresentation(rep)
+        bundledAssetCache.setObject(resized, forKey: thumbKey)
+        return resized
+    }
+
+    /// 从 iOS App 图标中高速采样最具表现力的品牌主色（8×8 降采样 + 饱和度加权 + 内存缓存，供工程概览环境光晕使用）
+    func dominantAccentRGB(forIconPath path: String?) -> (r: Double, g: Double, b: Double)? {
+        guard let path, !path.isEmpty else { return nil }
+        dominantColorLock.lock()
+        if let cached = dominantColorCache[path] {
+            dominantColorLock.unlock()
+            return cached
+        }
+        dominantColorLock.unlock()
+
+        guard let image = appIcon(atPath: path),
+              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return nil
+        }
+
+        let sampleSize = 8
+        var pixels = [UInt8](repeating: 0, count: sampleSize * sampleSize * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: sampleSize,
+            height: sampleSize,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleSize * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleSize, height: sampleSize))
+
+        var sumR = 0.0, sumG = 0.0, sumB = 0.0, totalWeight = 0.0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let a = Double(pixels[i + 3]) / 255.0
+            guard a > 0.25 else { continue }
+            let r = Double(pixels[i]) / 255.0 / a
+            let g = Double(pixels[i + 1]) / 255.0 / a
+            let b = Double(pixels[i + 2]) / 255.0 / a
+            let maxC = max(r, max(g, b))
+            let minC = min(r, min(g, b))
+            let sat = maxC > 0.001 ? (maxC - minC) / maxC : 0.0
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            // 优先采样饱和度适中且不过黑/过白的像素，避免白底图标抽出死灰
+            let weight = a * (0.15 + sat * sat * 3.0) * (lum > 0.08 && lum < 0.94 ? 1.0 : 0.15)
+            sumR += min(1.0, max(0.0, r)) * weight
+            sumG += min(1.0, max(0.0, g)) * weight
+            sumB += min(1.0, max(0.0, b)) * weight
+            totalWeight += weight
+        }
+
+        guard totalWeight > 0.01 else { return nil }
+        let rgb = (r: sumR / totalWeight, g: sumG / totalWeight, b: sumB / totalWeight)
+        dominantColorLock.lock()
+        dominantColorCache[path] = rgb
+        dominantColorLock.unlock()
+        return rgb
     }
 
     /// 缓存高精原创背景图或用户自定义壁纸（自动按最长边 <= 1920px 降采样，确保 120fps 零显存抖动）

@@ -42,17 +42,7 @@ struct ProjectOverviewView: View {
                         gitHistoryCard(scan: scan)
                     }
                 } else {
-                    SurfaceCard(padding: 44) {
-                        VStack(spacing: 14) {
-                            ProgressView().controlSize(.large)
-                            Text("正在深度扫描 iOS 工程与 Git 上下文...")
-                                .font(AppFont.sectionTitle)
-                            Text(project.rootPath)
-                                .font(AppFont.mono)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
+                    ProjectScanSkeletonView(projectPath: project.rootPath)
                 }
             }
             .padding(22)
@@ -148,11 +138,11 @@ struct ProjectOverviewView: View {
                     } label: {
                         Label("前往打包", systemImage: "shippingbox.fill")
                             .font(AppFont.ui(13.5, weight: .semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
+                    .buttonStyle(TactilePrimaryButtonStyle(accent: store.accentPalette.color))
+                    .fixedSize()
                 }
 
                 Divider()
@@ -242,6 +232,11 @@ struct ProjectOverviewView: View {
                     }
                 }
             }
+            .background {
+                AppIconAmbientGlow(iconPath: scan.appIconPath, fallbackAccent: store.accentPalette.color)
+                    .padding(-20)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous))
         }
     }
 
@@ -264,11 +259,9 @@ struct ProjectOverviewView: View {
 
                 VStack(spacing: 8) {
                     ForEach(readiness.items) { item in
-                        HStack(alignment: .top, spacing: 9) {
-                            Image(systemName: iconForSeverity(item.severity))
-                                .font(.system(size: 14))
-                                .foregroundStyle(colorForSeverity(item.severity))
-                                .padding(.top, 1.5)
+                        HStack(alignment: .top, spacing: 10) {
+                            StudioStatusMedallion(severity: item.severity, size: 22)
+                                .padding(.top, 1)
 
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(item.title)
@@ -426,6 +419,40 @@ struct ProjectOverviewView: View {
                 )
 
                 Divider()
+
+                // V2 旗舰 2×2 Bento 指标卡（所有数字严格来自真实工程扫描结果）
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 10),
+                        GridItem(.flexible(), spacing: 10)
+                    ],
+                    spacing: 10
+                ) {
+                    overviewBentoMetricTile(
+                        label: "Schemes",
+                        value: "\(scan.primarySchemes.count)",
+                        badge: scan.configurations.contains(where: { $0.lowercased().contains("release") }) ? "Release 就绪" : "\(scan.configurations.count) 配置",
+                        tint: store.accentPalette.readableForeground(for: colorScheme)
+                    )
+                    overviewBentoMetricTile(
+                        label: "Targets",
+                        value: "\(max(1, scan.targets.count))",
+                        badge: !scan.extensionTargets.isEmpty ? "含 \(scan.extensionTargets.count) 扩展" : (scan.targets.count > 1 ? "多 Target" : "主应用"),
+                        tint: colorScheme == .dark ? Color(red: 0.72, green: 0.62, blue: 1.0) : .indigo
+                    )
+                    overviewBentoMetricTile(
+                        label: "CocoaPods",
+                        value: dep.usesCocoaPods ? "\(dep.podCount)" : "—",
+                        badge: dep.usesCocoaPods ? (dep.cocoaPodsHealth == .healthy ? "已同步" : "待更新") : "未集成",
+                        tint: dep.usesCocoaPods ? (dep.cocoaPodsHealth == .healthy ? .green : .orange) : .secondary
+                    )
+                    overviewBentoMetricTile(
+                        label: "SwiftPM",
+                        value: dep.usesSPM ? "\(max(1, dep.spmPackageNames.count))" : "—",
+                        badge: dep.usesSPM ? "Package.resolved" : "未集成",
+                        tint: dep.usesSPM ? .orange : .secondary
+                    )
+                }
 
                 if !scan.primarySchemes.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
@@ -1059,6 +1086,48 @@ struct ProjectOverviewView: View {
         case .openInXcode: return "打开 Xcode"
         case .rescan: return "重新扫描"
         }
+    }
+
+    private func overviewBentoMetricTile(label: String, value: String, badge: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(label)
+                .font(AppFont.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(value)
+                    .font(AppFont.display(22, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(badge)
+                    .font(AppFont.ui(11, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            ElevatedInnerWellBackground(
+                cornerRadius: AppRadius.innerCard,
+                isSelected: false,
+                accent: store.accentPalette.color
+            )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                .strokeBorder(
+                    colorScheme == .light
+                        ? Color(red: 0.08, green: 0.14, blue: 0.26).opacity(0.09)
+                        : Color.white.opacity(0.09),
+                    lineWidth: AppStroke.hairline
+                )
+        )
     }
 }
 

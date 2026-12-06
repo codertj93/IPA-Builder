@@ -1,0 +1,51 @@
+{
+  "projectId": "7937926692812616692",
+  "projectUrl": "https://stitch.withgoogle.com/projects/7937926692812616692",
+  "title": "IPA Builder v1.1.0 — Warm Crafted Studio",
+  "aestheticDirection": "Flagship Native macOS Studio (V2 — Unified Toolbar, De-Boxed Hierarchy, Adaptive Ambient Glow, Direction A Apple Crafted Dimensional Assets)",
+  "designSystemSynced": true,
+  "authoritativeDesignSystem": {
+    "assetId": "assets/9db86ce0010a453ba4dc83cc3c6cee55",
+    "displayName": "IPA Builder v1.1.0",
+    "designMdScreenId": "12665867465804756699"
+  },
+  "essentialScreens": [
+    {
+      "id": "9dc7b973c0404a5d9a6f3aa3334aa54b",
+      "title": "V2 Flagship — Build Workbench (Obsidian Glass Studio)",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/7937926692812616692/files/b01ce6a9eaf84e4f9d619491b22ac4d5",
+      "htmlFile": "projects/7937926692812616692/files/92c4045991cb4696a47df1959dc47a61"
+    },
+    {
+      "id": "ba3abedaa96e4afab66f556c006aa989",
+      "title": "V2 Flagship — Project Overview (Warm Ceramic Liquid Glass)",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/7937926692812616692/files/363c6b1bfd60439486594e7a88c465d6",
+      "htmlFile": "projects/7937926692812616692/files/2c94e73fdd654bab9d7cc984f5613712"
+    }
+  ],
+  "redundantV1AssetsToPruneInStitchCanvas": {
+    "note": "Stitch V1 MCP does not expose delete_screen/delete_design_system; remove these superseded V1 exploration cards in the Stitch web canvas or replace the project with a clean production archive after user confirmation.",
+    "screens": [
+      {
+        "id": "a36fd6f2d7b44bd6b6a2db0f2069b057",
+        "title": "V1 Superseded — Build Workbench"
+      },
+      {
+        "id": "90bbea43acfd479a8f22ab85c4ab73d3",
+        "title": "V1 Superseded — Project Overview"
+      }
+    ],
+    "designSystems": [
+      {
+        "assetId": "assets/8d2af75aaa4d4bbd907575250fdf07d7",
+        "displayName": "V1 Auto — Obsidian Studio Workbench"
+      },
+      {
+        "assetId": "assets/27f9de0c3ce04de8a1cc41cc9fa0b2a0",
+        "displayName": "V1 Auto — Warm Crafted macOS Studio Workbench"
+      }
+    ]
+  }
+}

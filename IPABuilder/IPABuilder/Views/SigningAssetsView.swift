@@ -81,9 +81,10 @@ struct SigningAssetsView: View {
                         } label: {
                             Label("导入描述文件", systemImage: "square.and.arrow.down")
                                 .font(AppFont.caption)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5.5)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .buttonStyle(TactilePrimaryButtonStyle(accent: store.accentPalette.color, cornerRadius: 8))
                         .fixedSize()
 
                         Button {
@@ -225,11 +226,17 @@ struct SigningAssetsView: View {
 
     private func metricSummaryTile(title: String, value: String, subtitle: String, icon: String, tint: Color) -> some View {
         HStack(spacing: 11) {
-            Image(systemName: icon)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 34, height: 34)
-                .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            OriginalVectorBadge(
+                gradientColors: [tint, tint.opacity(0.74)],
+                size: 34
+            ) {
+                Image(systemName: icon)
+                    .resizable()
+                    .scaledToFit()
+                    .fontWeight(.semibold)
+                    .foregroundStyle(.white)
+                    .padding(0.5)
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -269,11 +276,9 @@ struct SigningAssetsView: View {
     private var profilesListView: some View {
         Group {
             if filteredProfiles.isEmpty {
-                VStack(spacing: 10) {
+                VStack(spacing: 12) {
                     Spacer()
-                    Image(systemName: "doc.text.magnifyingglass")
-                        .font(.system(size: 36))
-                        .foregroundStyle(.tertiary)
+                    SigningAssetHeroArtwork(accent: store.accentPalette.color, hasExpired: false)
                     Text(store.localProvisioningProfiles.isEmpty ? "本机暂未检测到 .mobileprovision 描述文件" : "当前筛选条件下暂无匹配的描述文件")
                         .font(AppFont.sectionTitle)
                     Text("点击右上角「导入描述文件」或在 Xcode 中下载配置后刷新即可自动识别")

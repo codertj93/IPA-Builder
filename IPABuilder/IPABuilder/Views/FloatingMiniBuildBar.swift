@@ -143,9 +143,10 @@ struct FloatingMiniBuildBar: View {
                 } label: {
                     Label("查看日志", systemImage: "terminal")
                         .font(AppFont.caption)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(TactilePrimaryButtonStyle(accent: store.accentPalette.color, cornerRadius: 7))
                 .fixedSize()
 
                 if store.isBuilding {

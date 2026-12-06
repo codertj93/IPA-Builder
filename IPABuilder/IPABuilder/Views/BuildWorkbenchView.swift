@@ -359,19 +359,14 @@ struct BuildWorkbenchView: View {
         @ViewBuilder trailing: () -> Trailing = { EmptyView() }
     ) -> some View {
         HStack(alignment: .center, spacing: 11) {
-            Text("\(step)")
-                .font(AppFont.display(13, weight: .bold))
-                .foregroundStyle(.white)
-                .frame(width: 24, height: 24)
-                .background(
-                    LinearGradient(
-                        colors: [store.accentPalette.color, store.accentPalette.secondaryGradientColor],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                )
-                .shadow(color: store.accentPalette.color.opacity(0.28), radius: 4, x: 0, y: 1.5)
+            OriginalVectorBadge(
+                gradientColors: [store.accentPalette.color, store.accentPalette.secondaryGradientColor],
+                size: 26
+            ) {
+                Text("\(step)")
+                    .font(AppFont.display(13, weight: .bold))
+                    .foregroundStyle(.white)
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -478,15 +473,16 @@ struct BuildWorkbenchView: View {
                                 Text("检查代码状态...")
                                     .font(.system(size: 13.5, weight: .semibold))
                             }
-                            .padding(.horizontal, 6)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
                         } else {
                             Label(canLaunchBuild ? "开始打包" : "暂不可打包", systemImage: canLaunchBuild ? "play.fill" : "exclamationmark.shield")
                                 .font(.system(size: 13.5, weight: .semibold))
-                                .padding(.horizontal, 10)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
+                    .buttonStyle(TactilePrimaryButtonStyle(accent: store.accentPalette.color))
                     .fixedSize()
                     .disabled(!canLaunchBuild || store.isCheckingPreBuildGit)
                     .help(canLaunchBuild ? "开始编译打包（自动检查未提交与未拉取代码 · ⌘B）" : (readiness.blockers.first?.detail ?? "请先解决上方阻断项"))
@@ -600,18 +596,20 @@ struct BuildWorkbenchView: View {
         // 严格单选：界面中永远只有唯一一张被选中的打包类型卡片，绝不出现双框冲突
         let isSelected = project.selectedPackagingType == item.type
         let isSupported = item.canPackage
-        let iconColor: Color = isSelected ? (isSupported ? .accentColor : .orange) : (isSupported ? .primary : .secondary)
         let cardAccent: Color = isSupported ? store.accentPalette.color : .orange
 
         return Button {
             store.updatePackagingType(for: project.id, to: item.type)
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
-                    Image(systemName: item.type.iconName)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(iconColor)
-                        .fixedSize()
+                    StudioPackagingBadge(
+                        type: item.type,
+                        size: 28,
+                        isSelected: isSelected,
+                        isAvailable: isSupported
+                    )
+                    .fixedSize()
                     Spacer(minLength: 4)
                     if isSupported {
                         Text(item.hasMatchingProfile ? "已匹配" : "自动托管")
@@ -1695,11 +1693,8 @@ struct BuildWorkbenchView: View {
                     )
                 }
 
-                HStack(spacing: 6) {
-                    ForEach(BuildStage.allCases) { stage in
-                        stagePill(stage: stage)
-                    }
-                }
+                // V2 旗舰：圆形精工玻璃金属阶段徽章 + 翡翠绿/钴蓝动态流光连接轨
+                pipelineConnectedRailView
 
                 if scopedBuildStatus == .succeeded, let rec = store.latestBuildRecord, let ipaPath = rec.ipaPath {
                     VStack(alignment: .leading, spacing: 10) {
@@ -1936,23 +1931,89 @@ struct BuildWorkbenchView: View {
         return StatusPill(text: scopedBuildStatus.title, tint: color)
     }
 
-    private func stagePill(stage: BuildStage) -> some View {
-        let state: Int = {
+    private var pipelineConnectedRailView: some View {
+        let stages = BuildStage.allCases
+        let completedRatio: CGFloat = {
             if scopedBuildStatus == .idle { return 0 }
-            if scopedBuildStatus == .succeeded { return 2 }
-            if stage.rawValue < store.currentBuildStage.rawValue { return 2 }
-            if stage == store.currentBuildStage {
-                return scopedBuildStatus == .failed ? 3 : 1
+            if scopedBuildStatus == .succeeded { return 1 }
+            let idx = CGFloat(store.currentBuildStage.rawValue)
+            return min(1, max(0, idx / CGFloat(max(1, stages.count - 1))))
+        }()
+
+        return ZStack(alignment: .top) {
+            // 贯穿 5 枚圆形徽章中心的水平流光轨道（自动对齐圆形徽章垂直中心 y = 22）
+            GeometryReader { geo in
+                let sideInset = geo.size.width / CGFloat(stages.count * 2)
+                let trackWidth = max(0, geo.size.width - sideInset * 2)
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08))
+                        .frame(width: trackWidth, height: 2.5)
+
+                    if completedRatio > 0 {
+                        Capsule(style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: scopedBuildStatus == .failed
+                                        ? [Color(red: 0.16, green: 0.78, blue: 0.54), Color.red]
+                                        : [Color(red: 0.16, green: 0.78, blue: 0.54), store.accentPalette.color],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: trackWidth * completedRatio, height: 2.5)
+                            .shadow(color: store.accentPalette.color.opacity(0.45), radius: 4, x: 0, y: 0)
+                            .animation(.spring(response: 0.36, dampingFraction: 0.84), value: completedRatio)
+                    }
+                }
+                .offset(x: sideInset, y: 21)
             }
-            return 0
+            .frame(height: 44)
+            .allowsHitTesting(false)
+
+            HStack(alignment: .top, spacing: 4) {
+                ForEach(stages) { stage in
+                    stagePill(stage: stage)
+                }
+            }
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 4)
+        .background(
+            ElevatedInnerWellBackground(
+                cornerRadius: AppRadius.innerCard,
+                isSelected: false,
+                accent: store.accentPalette.color
+            )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                .strokeBorder(
+                    colorScheme == .light
+                        ? Color(red: 0.08, green: 0.14, blue: 0.26).opacity(0.08)
+                        : Color.white.opacity(0.07),
+                    lineWidth: AppStroke.hairline
+                )
+        )
+    }
+
+    private func stagePill(stage: BuildStage) -> some View {
+        let nodeState: StudioPipelineNodeState = {
+            if scopedBuildStatus == .idle { return .pending }
+            if scopedBuildStatus == .succeeded { return .completed }
+            if stage.rawValue < store.currentBuildStage.rawValue { return .completed }
+            if stage == store.currentBuildStage {
+                return scopedBuildStatus == .failed ? .failed : .active
+            }
+            return .pending
         }()
 
         let tint: Color = {
-            switch state {
-            case 1: return .accentColor
-            case 2: return .green
-            case 3: return .red
-            default: return .secondary
+            switch nodeState {
+            case .active: return store.accentPalette.readableForeground(for: colorScheme)
+            case .completed: return Color(red: 0.16, green: 0.78, blue: 0.54)
+            case .failed: return .red
+            case .pending: return .secondary
             }
         }()
 
@@ -1974,75 +2035,45 @@ struct BuildWorkbenchView: View {
             return stage.title
         }()
 
-        return VStack(spacing: 5) {
-            VStack(spacing: 3) {
-                Group {
-                    if state == 1 {
-                        ProgressView().controlSize(.mini)
-                    } else if state == 2 {
-                        Image(systemName: "checkmark.circle.fill").font(.system(size: 13)).foregroundStyle(.green)
-                    } else if state == 3 {
-                        Image(systemName: "xmark.circle.fill").font(.system(size: 13)).foregroundStyle(.red)
-                    } else {
-                        Image(systemName: stage.iconName).font(.system(size: 12.5)).foregroundStyle(.secondary)
-                    }
-                }
-                .frame(height: 15)
+        return VStack(spacing: 4) {
+            StudioPipelineMedallion(
+                stage: stage,
+                state: nodeState,
+                accent: store.accentPalette.color,
+                size: 34
+            )
 
-                Text(stageLabel)
-                    .font(AppFont.ui(11.5, weight: state == 1 ? .semibold : .medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
+            Text(stageLabel)
+                .font(AppFont.ui(11.5, weight: nodeState == .active ? .semibold : .medium))
+                .foregroundStyle(nodeState == .pending ? .secondary : .primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
 
-                if state == 1, let activeStart = store.activeStageStartedAt {
-                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                        let secs = max(0, Int(ctx.date.timeIntervalSince(activeStart)))
-                        Text("\(secs)s")
-                            .font(AppFont.code(10, weight: .semibold))
-                            .foregroundStyle(tint)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                    }
-                } else if isBuildContextForCurrentProject,
-                          let timing = store.currentStageTimings.first(where: { $0.stage == stage }) {
-                    Text(timing.formattedDuration)
-                        .font(AppFont.code(10, weight: .medium))
-                        .foregroundStyle(timing.succeeded ? Color.secondary : Color.red)
+            if nodeState == .active, let activeStart = store.activeStageStartedAt {
+                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                    let secs = max(0, Int(ctx.date.timeIntervalSince(activeStart)))
+                    Text(String(format: "%02d:%02d", secs / 60, secs % 60))
+                        .font(AppFont.code(10, weight: .semibold))
+                        .foregroundStyle(tint)
                         .monospacedDigit()
                         .lineLimit(1)
                 }
-            }
-            Capsule(style: .continuous)
-                .fill(state == 0 ? Color.primary.opacity(0.08) : tint)
-                .frame(height: 3)
-        }
-        .padding(.vertical, 7)
-        .padding(.horizontal, 5)
-        .frame(maxWidth: .infinity)
-        .background {
-            if colorScheme == .light {
-                ZStack {
-                    RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                        .fill(Color.white.opacity(state == 1 ? 0.84 : 0.62))
-                    if state == 1 {
-                        RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                            .fill(tint.opacity(0.12))
-                    }
-                }
+            } else if isBuildContextForCurrentProject,
+                      let timing = store.currentStageTimings.first(where: { $0.stage == stage }) {
+                Text(timing.formattedDuration)
+                    .font(AppFont.code(10, weight: .medium))
+                    .foregroundStyle(timing.succeeded ? tint : Color.red)
+                    .monospacedDigit()
+                    .lineLimit(1)
             } else {
-                RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                    .fill(state == 1 ? tint.opacity(0.12) : Color.primary.opacity(0.035))
+                Text("--:--")
+                    .font(AppFont.code(10, weight: .regular))
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+                    .lineLimit(1)
             }
         }
-        .overlay(
-            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                .strokeBorder(
-                    state == 1
-                        ? tint.opacity(colorScheme == .light ? 0.42 : 0.32)
-                        : (colorScheme == .light ? Color(red: 0.08, green: 0.15, blue: 0.30).opacity(0.11) : Color.primary.opacity(0.07)),
-                    lineWidth: AppStroke.hairline
-                )
-        )
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Live Terminal Log Console
@@ -2053,9 +2084,7 @@ struct BuildWorkbenchView: View {
                 // 专业 IDE 级两行自适应日志控制台头部
                 VStack(spacing: 9) {
                     HStack(spacing: 8) {
-                        Image(systemName: "terminal.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(store.accentPalette.color)
+                        StudioSectionBadge(icon: "terminal.fill", size: 22)
                         Text("实时构建日志")
                             .font(AppFont.bodySemibold)
                             .fixedSize()

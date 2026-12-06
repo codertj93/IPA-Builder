@@ -57,7 +57,7 @@ nonisolated private struct PersistedState: Codable, Sendable {
     var buildHistory: [BuildRecord] = []
     var themeMode: AppThemeMode = .system
     var accentPalette: AppAccentPalette = .oceanBlue
-    var backdropStyle: AppBackdropStyle = .auroraGlass
+    var backdropStyle: AppBackdropStyle = .studioObsidian
     var glassIntensity: AppGlassIntensity = .airy
     var customBackdropPath: String? = nil
     var animateBackdrop: Bool = true
@@ -77,7 +77,7 @@ nonisolated private struct PersistedState: Codable, Sendable {
         buildHistory: [BuildRecord] = [],
         themeMode: AppThemeMode = .system,
         accentPalette: AppAccentPalette = .oceanBlue,
-        backdropStyle: AppBackdropStyle = .auroraGlass,
+        backdropStyle: AppBackdropStyle = .studioObsidian,
         glassIntensity: AppGlassIntensity = .airy,
         customBackdropPath: String? = nil,
         animateBackdrop: Bool = true,
@@ -108,7 +108,7 @@ nonisolated private struct PersistedState: Codable, Sendable {
         buildHistory = try c.decodeIfPresent([BuildRecord].self, forKey: .buildHistory) ?? []
         themeMode = try c.decodeIfPresent(AppThemeMode.self, forKey: .themeMode) ?? .system
         accentPalette = try c.decodeIfPresent(AppAccentPalette.self, forKey: .accentPalette) ?? .oceanBlue
-        backdropStyle = try c.decodeIfPresent(AppBackdropStyle.self, forKey: .backdropStyle) ?? .auroraGlass
+        backdropStyle = try c.decodeIfPresent(AppBackdropStyle.self, forKey: .backdropStyle) ?? .studioObsidian
         glassIntensity = try c.decodeIfPresent(AppGlassIntensity.self, forKey: .glassIntensity) ?? .airy
         customBackdropPath = try c.decodeIfPresent(String.self, forKey: .customBackdropPath)
         animateBackdrop = try c.decodeIfPresent(Bool.self, forKey: .animateBackdrop) ?? true
@@ -170,7 +170,7 @@ final class AppStore {
         }
     }
 
-    var backdropStyle: AppBackdropStyle = .auroraGlass {
+    var backdropStyle: AppBackdropStyle = .studioObsidian {
         didSet {
             persist()
         }
@@ -2371,11 +2371,11 @@ final class AppStore {
         return totalBytes
     }
 
-    /// 立即重算沙盒产物库磁盘占用，避免依赖耗时的全量工具链扫描导致界面延迟刷新
+    /// 异步重算沙盒产物库磁盘占用（始终在后台线程遍历目录，杜绝切入历史记录页或删除产物时阻塞主线程）
     func refreshManagedVaultSize() {
-        let vaultPath = ProjectScanner.managedArchivesRootDirectory()
-        toolchainInfo.managedVaultPath = vaultPath
-        toolchainInfo.managedVaultSizeBytes = ProjectScanner.computeDirectorySize(atPath: vaultPath)
+        Task { [weak self] in
+            await self?.computeAndStoreManagedVaultSize()
+        }
     }
 
     /// 后台批量预热构建历史与最近产物的磁盘存在性状态（避免 SwiftUI 列表渲染期同步调用 FileManager.fileExists）
@@ -3075,6 +3075,10 @@ final class AppStore {
 
     /// 极速刷新沙盒产物库体积（仅 2ms，避免每次打包后重复拉起 Ruby/Flutter 进程检查工具链版本）
     func refreshManagedVaultSize() async {
+        await computeAndStoreManagedVaultSize()
+    }
+
+    private func computeAndStoreManagedVaultSize() async {
         let vaultPath = ProjectScanner.managedArchivesRootDirectory()
         let size: Int64 = await Task.detached(priority: .utility) {
             ProjectScanner.computeDirectorySize(atPath: vaultPath)
@@ -3152,12 +3156,12 @@ final class AppStore {
     var hasCustomAppearanceSettings: Bool {
         themeMode != .system
             || accentPalette != .oceanBlue
-            || backdropStyle != .auroraGlass
+            || backdropStyle != .studioObsidian
             || customBackdropPath != nil
             || !animateBackdrop
     }
 
-    /// 一键恢复全部外观为默认配置（跟随系统 + 深海蓝 + 极光流云 + 通透毛玻璃 + 开启动态流光 + 清理自定义图片），
+    /// 一键恢复全部外观为默认配置（跟随系统 + 深海蓝 + 曜石暖瓷 + 通透毛玻璃 + 开启动态流光 + 清理自定义图片），
     /// 原子更新且单次持久化，彻底解决多次点击无效或只重置部分字段的缺陷。
     func resetAppearanceToDefault() {
         let dir = storageURL.deletingLastPathComponent()
@@ -3171,14 +3175,14 @@ final class AppStore {
         customBackdropPath = nil
         themeMode = .system
         accentPalette = .oceanBlue
-        backdropStyle = .auroraGlass
+        backdropStyle = .studioObsidian
         glassIntensity = .airy
         animateBackdrop = true
         isLoadingPersistedState = false
 
         themeMode.applyToApplication()
         persist()
-        showToast("已恢复默认外观（跟随系统 · 深海蓝 · 极光流云）")
+        showToast("已恢复默认外观（跟随系统 · 深海蓝 · 曜石暖瓷）")
     }
 
     func clearCustomBackdrop() {
@@ -3191,10 +3195,10 @@ final class AppStore {
         }
         isLoadingPersistedState = true
         customBackdropPath = nil
-        backdropStyle = .auroraGlass
+        backdropStyle = .studioObsidian
         isLoadingPersistedState = false
         persist()
-        showToast("已恢复默认「极光流云」背景")
+        showToast("已恢复默认「曜石暖瓷」工作室壁纸")
     }
 
     // MARK: - Persistence (本地 AES-256-GCM 独立加密保险箱 + 无损平滑迁移)
@@ -3246,11 +3250,11 @@ final class AppStore {
         self.customBackdropPath = state.customBackdropPath
         self.animateBackdrop = state.animateBackdrop
         self.showMenuBarExtra = state.showMenuBarExtra
-        // 若此前选了自定义壁纸但文件已丢失，自动安全回退为默认「极光流云」门面背景
+        // 若此前选了自定义壁纸但文件已丢失，自动安全回退为默认「曜石暖瓷」旗舰壁纸
         if state.backdropStyle == .customImage,
            let path = state.customBackdropPath,
            !FileManager.default.fileExists(atPath: path) {
-            self.backdropStyle = .auroraGlass
+            self.backdropStyle = .studioObsidian
         } else {
             self.backdropStyle = state.backdropStyle
         }

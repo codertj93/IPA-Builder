@@ -28,7 +28,7 @@ struct SettingsView: View {
                             .controlSize(.small)
                             .disabled(!store.hasCustomAppearanceSettings)
                             .fixedSize()
-                            .help("一键重置为默认外观（跟随系统 · 深海蓝 · 极光流云）")
+                            .help("一键重置为默认外观（跟随系统 · 深海蓝 · 曜石暖瓷）")
                         }
                         Divider()
                         HStack(spacing: 12) {
@@ -83,7 +83,14 @@ struct SettingsView: View {
                             }
                             .zIndex(2)
 
-                            HStack(spacing: 10) {
+                            LazyVGrid(
+                                columns: [
+                                    GridItem(.flexible(), spacing: 10),
+                                    GridItem(.flexible(), spacing: 10),
+                                    GridItem(.flexible(), spacing: 10)
+                                ],
+                                spacing: 10
+                            ) {
                                 ForEach(AppBackdropStyle.builtInPresets) { style in
                                     backdropCard(style: style)
                                 }
@@ -91,11 +98,11 @@ struct SettingsView: View {
                             }
 
                             VStack(spacing: 0) {
-                                if store.backdropStyle.usesGlassSurface && store.backdropStyle != .customImage {
+                                if store.backdropStyle == .auroraGlass || store.backdropStyle == .oceanSilk || store.backdropStyle == .sunsetMist {
                                     SettingsToggleRow(
                                         icon: "sparkles",
                                         title: "动态流光动画",
-                                        subtitle: "60fps Metal 流体光影，切至后台自动休眠 0% GPU",
+                                        subtitle: "轻量 Metal 流体光影，切至后台自动休眠 0% GPU（曜石暖瓷为纯静帧 0% GPU）",
                                         isOn: $store.animateBackdrop
                                     )
                                     Divider()
@@ -355,7 +362,7 @@ struct SettingsView: View {
                     if isSelected {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 11))
-                            .foregroundStyle(store.accentPalette.color)
+                            .foregroundStyle(store.accentPalette.readableForeground(for: colorScheme))
                     }
                     Text(mode.title)
                         .font(AppFont.ui(13, weight: isSelected ? .semibold : .regular))
@@ -400,7 +407,10 @@ struct SettingsView: View {
                             )
                         )
                         .frame(width: 28, height: 28)
-                        .shadow(color: palette.color.opacity(0.32), radius: 5, x: 0, y: 2)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.24 : 0.45), lineWidth: 0.75)
+                        )
 
                     if isSelected {
                         Image(systemName: "checkmark")
@@ -411,7 +421,7 @@ struct SettingsView: View {
 
                 Text(palette.title)
                     .font(AppFont.ui(12, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? palette.color : .primary)
+                    .foregroundStyle(isSelected ? palette.readableForeground(for: colorScheme) : .primary)
                     .lineLimit(1)
             }
             .padding(.vertical, 9)
@@ -449,7 +459,7 @@ struct SettingsView: View {
                         accentPalette: store.accentPalette,
                         customImagePath: nil
                     )
-                    .frame(height: 52)
+                    .frame(height: 62)
                     .clipShape(RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
@@ -467,7 +477,7 @@ struct SettingsView: View {
                 VStack(spacing: 1) {
                     Text(style.title)
                         .font(AppFont.ui(12, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? store.accentPalette.color : .primary)
+                        .foregroundStyle(isSelected ? store.accentPalette.readableForeground(for: colorScheme) : .primary)
                         .lineLimit(1)
                     Text(style.subtitle)
                         .font(AppFont.ui(10.8))
@@ -521,11 +531,11 @@ struct SettingsView: View {
                         VStack(spacing: 3) {
                             Image(systemName: "photo.badge.plus")
                                 .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(store.accentPalette.color)
+                                .foregroundStyle(store.accentPalette.readableForeground(for: colorScheme))
                         }
                     }
                 }
-                .frame(height: 52)
+                .frame(height: 62)
                 .clipShape(RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
@@ -546,7 +556,7 @@ struct SettingsView: View {
                 VStack(spacing: 1) {
                     Text("自定义壁纸")
                         .font(AppFont.ui(12, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? store.accentPalette.color : .primary)
+                        .foregroundStyle(isSelected ? store.accentPalette.readableForeground(for: colorScheme) : .primary)
                         .lineLimit(1)
                     Text(hasCustom ? (isSelected ? "点击更换" : "已导入图片") : "点击选择")
                         .font(AppFont.ui(10.8))
@@ -594,8 +604,8 @@ struct SettingsView: View {
     }
 
     private var appVersionLabel: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.7"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "8"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "9"
         return "v\(short) (\(build))"
     }
 

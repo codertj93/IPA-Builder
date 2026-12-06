@@ -114,33 +114,8 @@ struct SidebarView: View {
                 Divider()
                     .padding(.horizontal, 4)
 
-                // 3 & 4. 工程工作台 + 工作台全局配置（共享单个局部动画域，跨分组切换滑块同样丝滑不拖尾）
-                VStack(alignment: .leading, spacing: 18) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("工程工作台")
-                            .font(AppFont.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.bottom, 2)
-
-                        ForEach(WorkspaceTab.projectTabs) { tab in
-                            sidebarNavItem(tab: tab, isProjectScoped: true)
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("工作台配置")
-                            .font(AppFont.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.bottom, 2)
-
-                        ForEach(WorkspaceTab.globalTabs) { tab in
-                            sidebarNavItem(tab: tab, isProjectScoped: false)
-                        }
-                    }
-                }
-                .animation(.snappy(duration: 0.16, extraBounce: 0), value: store.selectedTab)
+                // 3 & 4. 工程工作台 + 工作台全局配置（独立子视图，切 Tab 时不牵连上方工程列表与底部主题栏重算）
+                SidebarNavigationSection(store: store)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 16)
@@ -241,7 +216,154 @@ struct SidebarView: View {
         }
     }
 
-    // MARK: - Left Sidebar Nav Item
+    // MARK: - Project Switcher Row
+
+    private func projectSwitchRow(project: IOSProjectRecord) -> some View {
+        let isSelected = store.selectedProjectID == project.id
+        let isScanning = store.scanningProjectIDs.contains(project.id)
+        let isBuilding = store.activeBuildProjectID == project.id && store.isBuilding
+        let readiness = store.readinessReport(for: project)
+
+        let dotColor: Color = {
+            if project.lastScan == nil { return .secondary }
+            switch readiness.status {
+            case .ready: return .green
+            case .readyWithWarnings: return .orange
+            case .blocked: return .red
+            }
+        }()
+
+        return Button {
+            let targetTab: WorkspaceTab = WorkspaceTab.globalTabs.contains(store.selectedTab) ? .overview : store.selectedTab
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                store.navigate(to: targetTab, projectID: project.id)
+            }
+        } label: {
+            HStack(spacing: 10) {
+                ProjectAppIconView(
+                    iconPath: project.lastScan?.appIconPath,
+                    fallbackTitle: project.displayTitle,
+                    size: 36
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        if project.isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Text(project.displayTitle)
+                            .font(isSelected ? AppFont.navItemActive : AppFont.navItem)
+                            .lineLimit(1)
+                        if isBuilding || isScanning {
+                            ProgressView().controlSize(.mini)
+                        }
+                    }
+
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 7, height: 7)
+                        if let scan = project.lastScan {
+                            Text("v\(scan.marketingVersion)")
+                                .font(AppFont.code(11.5))
+                                .foregroundStyle(.secondary)
+                            if scan.gitInfo.isGitRepo && !scan.gitInfo.currentBranch.isEmpty {
+                                Text("· \(scan.gitInfo.currentBranch)")
+                                    .font(AppFont.captionRegular)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        } else {
+                            Text("扫描中...")
+                                .font(AppFont.captionRegular)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .hoverHighlight(cornerRadius: AppRadius.innerCard, isSelected: isSelected)
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                    .strokeBorder(isSelected ? Color.accentColor.opacity(colorScheme == .light ? 0.38 : 0.30) : Color.clear, lineWidth: AppStroke.hairline)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button(project.isPinned ? "取消置顶" : "置顶此工程") {
+                store.togglePinProject(id: project.id)
+            }
+            Button("前往并开始打包") {
+                store.navigate(to: .build, projectID: project.id)
+                store.requestStartBuild(for: project.id)
+            }
+            .disabled(store.isBuilding)
+            Button("加入批量打包队列") {
+                store.enqueueBuild(projectID: project.id)
+            }
+            Divider()
+            Button("重新扫描工程") {
+                Task { await store.rescanProject(id: project.id) }
+            }
+            Button("在 Xcode 中打开") {
+                store.openInXcode(project: project)
+            }
+            Button("在 Finder 中打开") {
+                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: project.rootPath)
+            }
+            Button("在终端中打开") {
+                store.openInTerminal(path: project.rootPath)
+            }
+            Divider()
+            Button("移除工程", role: .destructive) {
+                store.removeProject(id: project.id)
+            }
+        }
+    }
+}
+
+/// 独立侧边栏导航分区：严格零动画瞬时切换，零 `matchedGeometryEffect` 过渡开销，
+/// 切 Tab 时侧边栏选中态与右侧详情页在同一帧同步切换，实现原生极致丝滑体验。
+private struct SidebarNavigationSection: View {
+    @Bindable var store: AppStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("工程工作台")
+                    .font(AppFont.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 2)
+
+                ForEach(WorkspaceTab.projectTabs) { tab in
+                    sidebarNavItem(tab: tab, isProjectScoped: true)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("工作台配置")
+                    .font(AppFont.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 2)
+
+                ForEach(WorkspaceTab.globalTabs) { tab in
+                    sidebarNavItem(tab: tab, isProjectScoped: false)
+                }
+            }
+        }
+        .transaction { $0.animation = nil }
+    }
 
     private func sidebarNavItem(tab: WorkspaceTab, isProjectScoped: Bool) -> some View {
         let isSelected = store.selectedTab == tab
@@ -249,26 +371,24 @@ struct SidebarView: View {
         let isMuted = isProjectScoped && !hasProject && tab != .history
 
         return Button {
-            // 不使用全局 withAnimation 包裹导航变更，避免将动画事务泄漏至右侧重型详情页导致切页掉帧迟滞；
-            // 侧边栏自身选中态由局部 .animation(.snappy(duration: 0.16)) 独立驱动，实现 120Hz 跟手瞬切。
-            store.navigate(to: tab)
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                store.navigate(to: tab)
+            }
         } label: {
             HStack(spacing: 10) {
-                // 左侧弹性滑块指示条（matchedGeometryEffect 平滑滑动）
                 ZStack {
                     if isSelected {
                         RoundedRectangle(cornerRadius: 2, style: .continuous)
                             .fill(store.accentPalette.readableForeground(for: colorScheme))
                             .frame(width: 3.2, height: 17)
-                            .matchedGeometryEffect(id: "sidebarActiveBar", in: sidebarAnimNS)
                     }
                 }
                 .frame(width: 3.2, height: 17)
 
-                Image(systemName: tab.iconName)
-                    .font(.system(size: 14.5, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? store.accentPalette.readableForeground(for: colorScheme) : (isMuted ? Color.secondary : Color.primary))
-                    .frame(width: 20)
+                StudioModuleIcon(tab: tab, size: 22, isSelected: isSelected)
+                    .opacity(isMuted ? 0.55 : 1.0)
 
                 Text(tab.title)
                     .font(isSelected ? AppFont.navItemActive : AppFont.navItem)
@@ -338,10 +458,15 @@ struct SidebarView: View {
                     ZStack {
                         if colorScheme == .dark {
                             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(Color.white.opacity(0.09))
+                                .fill(Color.white.opacity(0.095))
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(store.accentPalette.color.opacity(0.16))
+                        } else {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color.white.opacity(0.86))
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(store.accentPalette.color.opacity(0.08))
                         }
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(store.accentPalette.color.opacity(colorScheme == .dark ? 0.18 : 0.13))
                     }
                     .overlay(
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -352,121 +477,11 @@ struct SidebarView: View {
                                 lineWidth: AppStroke.hairline
                             )
                     )
-                    .matchedGeometryEffect(id: "sidebarActiveBg", in: sidebarAnimNS)
                 }
             }
             .hoverHighlight(cornerRadius: 9, isSelected: false, accent: store.accentPalette.color)
             .contentShape(Rectangle())
         }
-        .buttonStyle(SidebarPressButtonStyle())
-    }
-
-    // MARK: - Project Switcher Row
-
-    private func projectSwitchRow(project: IOSProjectRecord) -> some View {
-        let isSelected = store.selectedProjectID == project.id
-        let isScanning = store.scanningProjectIDs.contains(project.id)
-        let isBuilding = store.activeBuildProjectID == project.id && store.isBuilding
-        let readiness = store.readinessReport(for: project)
-
-        let dotColor: Color = {
-            if project.lastScan == nil { return .secondary }
-            switch readiness.status {
-            case .ready: return .green
-            case .readyWithWarnings: return .orange
-            case .blocked: return .red
-            }
-        }()
-
-        return Button {
-            let targetTab: WorkspaceTab = WorkspaceTab.globalTabs.contains(store.selectedTab) ? .overview : store.selectedTab
-            store.navigate(to: targetTab, projectID: project.id)
-        } label: {
-            HStack(spacing: 10) {
-                ProjectAppIconView(
-                    iconPath: project.lastScan?.appIconPath,
-                    fallbackTitle: project.displayTitle,
-                    size: 36
-                )
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 5) {
-                        if project.isPinned {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 10))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        Text(project.displayTitle)
-                            .font(isSelected ? AppFont.navItemActive : AppFont.navItem)
-                            .lineLimit(1)
-                        if isBuilding || isScanning {
-                            ProgressView().controlSize(.mini)
-                        }
-                    }
-
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(dotColor)
-                            .frame(width: 7, height: 7)
-                        if let scan = project.lastScan {
-                            Text("v\(scan.marketingVersion)")
-                                .font(AppFont.code(11.5))
-                                .foregroundStyle(.secondary)
-                            if scan.gitInfo.isGitRepo && !scan.gitInfo.currentBranch.isEmpty {
-                                Text("· \(scan.gitInfo.currentBranch)")
-                                    .font(AppFont.captionRegular)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                        } else {
-                            Text("扫描中...")
-                                .font(AppFont.captionRegular)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7.5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .hoverHighlight(cornerRadius: AppRadius.innerCard, isSelected: isSelected)
-            .overlay(
-                RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
-                    .strokeBorder(isSelected ? Color.accentColor.opacity(colorScheme == .light ? 0.38 : 0.30) : Color.clear, lineWidth: AppStroke.hairline)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(SidebarPressButtonStyle())
-        .contextMenu {
-            Button(project.isPinned ? "取消置顶" : "置顶此工程") {
-                store.togglePinProject(id: project.id)
-            }
-            Button("前往并开始打包") {
-                store.navigate(to: .build, projectID: project.id)
-                store.requestStartBuild(for: project.id)
-            }
-            .disabled(store.isBuilding)
-            Button("加入批量打包队列") {
-                store.enqueueBuild(projectID: project.id)
-            }
-            Divider()
-            Button("重新扫描工程") {
-                Task { await store.rescanProject(id: project.id) }
-            }
-            Button("在 Xcode 中打开") {
-                store.openInXcode(project: project)
-            }
-            Button("在 Finder 中打开") {
-                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: project.rootPath)
-            }
-            Button("在终端中打开") {
-                store.openInTerminal(path: project.rootPath)
-            }
-            Divider()
-            Button("移除工程", role: .destructive) {
-                store.removeProject(id: project.id)
-            }
-        }
+        .buttonStyle(.plain)
     }
 }

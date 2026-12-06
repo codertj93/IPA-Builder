@@ -46,6 +46,18 @@
     - **严禁在窗口或弹窗根节点注入全局 `.tint(accentColor)`**：macOS 26/27 活跃窗口（Key Window）会将全局 `.tint` 继承到所有 `.buttonStyle(.bordered)` 次级按钮，导致全站次级按钮文字被染成暗蓝色、在深海/极光毛玻璃上几乎隐身。根节点只注入 `.accentColor(...)` 与 `.environment(\.appAccentPalette, ...)`，仅在主 CTA（`.borderedProminent`）、`ProgressView` 与 `Toggle(.switch)` 上按需使用 `.tint(store.accentPalette.color)`。
     - **强调色双光学角色**：主按钮填充使用 `palette.color`（暗色 `L ≤ 0.30`，保证白字清晰）；暗色毛玻璃上的图标、指示条、链接与 `StatusPill` **必须**使用 `palette.readableForeground(for: colorScheme)`（暗色自动抬升至 `L ≈ 0.44～0.66` 高光通透色）。
     - **暗色毛玻璃选中项与说明文字底线**：夜间侧边栏/胶囊选中项文字使用亮白 `.primary`（仅图标与指示条用高光强调色）；承载真实信息的副标题/UUID/提示文案统一用 `.secondary`，**严禁**在透底深色毛玻璃上对可读信息滥用 `.tertiary`。
+13. **v1.1.0 大厂级视觉工艺规范（Direction A 精工图标、2K 静帧壁纸与触感按钮）**
+    - **主 CTA 按钮统一使用 `TactilePrimaryButtonStyle`**：核心主按钮（`前往打包`、`开始打包`、`选择本地 IPA 文件`、`导入描述文件`、`一键打包`）采用顶光内高光 + 精工描边触感样式，避免原生 `.borderedProminent` 在非活跃窗口或离屏渲染时发灰暗淡。
+    - **Tier 1 锚点图标一律采用 Direction A 精工圆角立体组件**：侧边栏用 `StudioModuleIcon`、打包类型用 `StudioPackagingBadge`、流水线节点用 `StudioPipelineMedallion`（必须保留不透明遮罩背板防连接轨穿刺图标）、卡片与设置行用 `StudioSectionBadge`、空状态用 `Studio3DArtworkFrame` / `ArchiveVaultHeroArtwork` / `SigningAssetHeroArtwork`。
+    - **内置 2K 艺术壁纸显式区分暗夜/浅色 `.imageset`**：命名遵循 `Wallpaper<Name>Dark` / `Wallpaper<Name>Light`（单张 `2048px` JPEG ~220–300 KB），避免依赖系统外观自动推导导致离屏渲染错配；设置页壁纸选择器采用 3×2 `LazyVGrid` 画廊排版。
+    - **加载态用流光骨架屏替代生硬转圈**：工程扫描与 IPA 解包优先使用 `ProjectScanSkeletonView` / `IPAInspectSkeletonView`；工程概览 Hero 后方挂载 `AppIconAmbientGlow`（8×8 缓存主色采样）提供品牌环境光联动。
+14. **macOS CoreAnimation / `CABackdropLayer` 120Hz 零卡顿性能铁律（v1.1.0 实机排障沉淀）**
+    - **旗舰静帧壁纸零动态重绘**：默认壁纸（`曜石暖瓷`）严格保持 0% GPU 静帧，严禁在其上叠加 60fps `FluidAuroraCanvasView` 导致 macOS WindowServer 每秒 60 次重算全窗所有 `.ultraThinMaterial` 的高斯模糊；流光预设（极光/深海/暮色）帧率上限控制在 24fps（低电量 15fps）。
+    - **原生 AppKit 分离式 Tab 缓存宿主（`AppKitDetachedTabHost`）**：右侧详情页通过 `NSViewRepresentable` 为每个 `WorkspaceTab` 懒创建独立 `NSHostingView`（关闭 `sizingOptions = []`）并缓存；切页时对旧页调用 `removeFromSuperview()`（WindowServer 零隐身 `CABackdropLayer`、AppKit 零隐藏子树 layout 遍历、自动触发 `.onDisappear`），切回时 `addSubview()` 复挂载，将 150–580ms 的整页销毁重建降至 ~17–47ms（Release 下 ~6–18ms）。
+    - **严格隔离 `store.selectedTab` 与 `store.backStack` 依赖**：`MainWorkbenchView.body` 绝不直接读取 `store.selectedTab`、`store.canGoBack`、`store.backDestinationTitle`、`store.toastMessage` 等高频变更状态，工具栏按钮拆为独立叶子视图且不随 Tab 动态增删 `NSToolbarItem`，侧边栏导航拆为独立 `SidebarNavigationSection`，杜绝切页牵连 `NavigationSplitView` / `NSToolbar` / 工程列表全树重算。
+    - **高频复用徽章与按钮禁用离屏 `.shadow()` / `.blur()`**：`OriginalVectorBadge`、`TactilePrimaryButtonStyle`、`ProjectAppIconView` 等单屏出现 10–40 次的组件统一采用零离屏开销的渐变顶光 + `strokeBorder` 刻画立体感；光晕用 `RadialGradient` 替代 `.blur()`。
+    - **工具栏不二次嵌套 `.ultraThinMaterial`**：`ToolbarItem(placement: .principal)` 等原生 Liquid Glass 工具栏内使用轻量半透明填充（`Color.primary.opacity(0.055)`），避免双层 `CABackdropLayer` 叠加与标题变化重排卡顿。
+    - **壁纸缩略图必须预降采样缓存**：设置页 3×2 壁纸画廊统一调用 `MediaCacheService.shared.bundledStudioThumbnail(named:maxDimension: 360)`（约 280KB），严禁在 `62pt` 预览框中直接对 5 张 2K 原图做 `.interpolation(.high)` 实时 GPU 缩放。
 
 ---
 

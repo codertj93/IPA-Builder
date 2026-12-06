@@ -15,6 +15,7 @@ struct CommandPaletteSheet: View {
         let subtitle: String
         let icon: String
         let tint: Color
+        var moduleTab: WorkspaceTab? = nil
         let keywords: String
         let action: () -> Void
     }
@@ -99,6 +100,7 @@ struct CommandPaletteSheet: View {
                 subtitle: "切换至工作台「\(tab.title)」页面",
                 icon: tab.iconName,
                 tint: .accentColor,
+                moduleTab: tab,
                 keywords: "\(tab.title) \(tab.rawValue)",
                 action: {
                     store.navigate(to: tab)
@@ -264,11 +266,21 @@ struct CommandPaletteSheet: View {
                                     run(cmd)
                                 } label: {
                                     HStack(spacing: 11) {
-                                        Image(systemName: cmd.icon)
-                                            .font(.system(size: 14, weight: .semibold))
-                                            .foregroundStyle(cmd.tint)
-                                            .frame(width: 26, height: 26)
-                                            .background(cmd.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: AppRadius.badge, style: .continuous))
+                                        if let tab = cmd.moduleTab {
+                                            StudioModuleIcon(tab: tab, size: 26, isSelected: isSelected)
+                                        } else {
+                                            OriginalVectorBadge(
+                                                gradientColors: [cmd.tint, cmd.tint.opacity(0.74)],
+                                                size: 26
+                                            ) {
+                                                Image(systemName: cmd.icon)
+                                                    .resizable()
+                                                    .scaledToFit()
+                                                    .fontWeight(.semibold)
+                                                    .foregroundStyle(.white)
+                                                    .padding(0.5)
+                                            }
+                                        }
 
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(cmd.title)
