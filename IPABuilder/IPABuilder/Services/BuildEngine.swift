@@ -51,7 +51,10 @@ nonisolated enum BuildEngine {
             distOutcomes: [DistributionOutcome] = [],
             botOutcomes: [BotNotificationOutcome] = [],
             emailOutcomes: [EmailNotificationOutcome] = [],
-            dsymUploadOutcomes: [DSYMUploadOutcome] = []
+            dsymUploadOutcomes: [DSYMUploadOutcome] = [],
+            timingTopTasks: [BuildTimingTaskEntry] = [],
+            dartSymbolsPath: String? = nil,
+            iconBadged: Bool = false
         ) -> BuildRecord {
             let finalTimings = stageTracker.finish(finalStatus: status)
             rawCallbacks.onStageTimings?(finalTimings)
@@ -94,7 +97,10 @@ nonisolated enum BuildEngine {
                 stageTimings: finalTimings,
                 diagnostics: diagnostics,
                 dsymUUIDs: dsymUUIDs,
-                dsymUploadOutcomes: dsymUploadOutcomes
+                dsymUploadOutcomes: dsymUploadOutcomes,
+                buildTimingTopTasks: timingTopTasks,
+                dartSymbolsPath: dartSymbolsPath,
+                iconBadged: iconBadged
             )
         }
 
@@ -109,8 +115,24 @@ nonisolated enum BuildEngine {
         }
 
         let fm = FileManager.default
+        var buildEnv: [String: String] = [:]
+        let devDir = request.customDeveloperDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !devDir.isEmpty {
+            buildEnv["DEVELOPER_DIR"] = devDir
+            emit(.info, "🛠️ 已绑定指定 Xcode 版本：\(devDir)")
+        }
+        // React Native 混编环境自愈：显式注入 NODE_BINARY，杜绝 Finder/DMG 启动下 Xcode 脚本找不到 node
+        if request.techStack == .reactNative {
+            let nodeRes = await ShellRunner.runShell("command -v node")
+            let nodePath = nodeRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !nodePath.isEmpty {
+                buildEnv["NODE_BINARY"] = nodePath
+                emit(.info, "⚛️ React Native 已自动注入 NODE_BINARY=\(nodePath)")
+            }
+        }
 
-        // 混编前置校验：Flutter
+        // 混编前置校验：Flutter（含 --flavor / --dart-define-from-file / --obfuscate --split-debug-info 深度支持）
+        var archivedDartSymbolsPath: String? = nil
         if request.techStack == .flutter {
             let genXcconfig = URL(fileURLWithPath: request.iosProjectDirectory).appendingPathComponent("Flutter/Generated.xcconfig").path
             if !fm.fileExists(atPath: genXcconfig) {
@@ -120,6 +142,7 @@ nonisolated enum BuildEngine {
                     executable: "/bin/zsh",
                     arguments: ["-c", "flutter pub get"],
                     workingDirectory: request.projectRootPath,
+                    extraEnv: buildEnv,
                     cancellationBox: cancellationBox
                 ) { line, isErr in
                     emit(isErr ? .warning : .info, "[flutter] \(line)")
@@ -127,6 +150,46 @@ nonisolated enum BuildEngine {
                 if !res.succeeded {
                     emit(.error, "❌ flutter pub get 失败，无法继续编译")
                     return finishRecord(status: .failed, errorSummary: "Flutter 依赖初始化失败")
+                }
+            }
+
+            let flavor = request.flutterFlavor.trimmingCharacters(in: .whitespacesAndNewlines)
+            let defineFile = request.flutterDartDefineFile.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !flavor.isEmpty || !defineFile.isEmpty || request.flutterObfuscate {
+                var flutterParts = ["flutter", "build", "ios", "--config-only", "--no-codesign"]
+                if request.configuration.lowercased().contains("debug") {
+                    flutterParts.append("--debug")
+                } else {
+                    flutterParts.append("--release")
+                }
+                if !flavor.isEmpty {
+                    flutterParts += ["--flavor", flavor]
+                }
+                if !defineFile.isEmpty {
+                    flutterParts += ["--dart-define-from-file", defineFile]
+                }
+                if request.flutterObfuscate {
+                    let symDir = URL(fileURLWithPath: request.managedVaultDirectory)
+                        .appendingPathComponent("dart-symbols-\(Int(Date().timeIntervalSince1970))").path
+                    try? fm.createDirectory(atPath: symDir, withIntermediateDirectories: true)
+                    flutterParts += ["--obfuscate", "--split-debug-info=\(symDir)"]
+                    archivedDartSymbolsPath = symDir
+                }
+                let cmdStr = flutterParts.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " ")
+                callbacks.onStageChange(.prepare, "正在同步 Flutter 混编参数与混淆符号...")
+                emit(.command, "$ \(cmdStr)")
+                let flRes = await ShellRunner.stream(
+                    executable: "/bin/zsh",
+                    arguments: ["-c", cmdStr],
+                    workingDirectory: request.projectRootPath,
+                    extraEnv: buildEnv,
+                    cancellationBox: cancellationBox
+                ) { line, isErr in
+                    emit(isErr ? .warning : .info, "[flutter] \(line)")
+                }
+                if !flRes.succeeded {
+                    emit(.error, "❌ Flutter 配置预处理失败 (exit=\(flRes.exitCode))")
+                    return finishRecord(status: .failed, errorSummary: "Flutter 混编参数预处理失败")
                 }
             }
         }
@@ -176,8 +239,20 @@ nonisolated enum BuildEngine {
 
         callbacks.onProgress(0.14)
 
-        // 可选：自动自增 Build 号
-        if request.autoIncrementBuild {
+        // 可选：Build 号自增策略（支持零污染 Git 的编译期注入模式，彻底消除改写源码触发脏工作区的矛盾）
+        var injectedBuildNumber: String? = nil
+        let effectiveStrategy: BuildIncrementStrategy = {
+            if request.buildIncrementStrategy != .none { return request.buildIncrementStrategy }
+            return request.autoIncrementBuild ? .writeToSource : .none
+        }()
+
+        switch effectiveStrategy {
+        case .injectOnly:
+            let nextStr = String((Int(effectiveBuildNumber) ?? 0) + 1)
+            effectiveBuildNumber = nextStr
+            injectedBuildNumber = nextStr
+            emit(.success, "🔢 Build 号已设为本次编译注入：\(effectiveBuildNumber)（未修改源码文件）")
+        case .writeToSource:
             let nextStr = String((Int(effectiveBuildNumber) ?? 0) + 1)
             let outcome = await ProjectScanner.updateVersionAndBuildDetailed(
                 projectRoot: request.projectRootPath,
@@ -188,10 +263,12 @@ nonisolated enum BuildEngine {
             )
             if outcome.succeeded {
                 effectiveBuildNumber = nextStr
-                emit(.success, "🔢 Build 号已自动自增为：\(effectiveBuildNumber)（\(outcome.storageSource)）")
+                emit(.success, "🔢 Build 号已自动自增并写回源码：\(effectiveBuildNumber)（\(outcome.storageSource)）")
             } else {
                 emit(.warning, "⚠️ 自动自增 Build 号跳过：\(outcome.message)")
             }
+        case .none:
+            break
         }
 
         // 准备软件专属沙盒 IPA 存储目录
@@ -244,6 +321,36 @@ nonisolated enum BuildEngine {
             emit(.success, "✅ 打包前自定义脚本执行完成")
         }
 
+        // 可选：打包前单元测试质量门禁
+        if request.runUnitTestsBeforeBuild {
+            callbacks.onStageChange(.prepare, "正在运行打包前单元测试质量门禁...")
+            var testArgs: [String] = []
+            if let ws = request.workspacePath, !ws.isEmpty {
+                testArgs += ["-workspace", ws]
+            } else if let proj = request.xcodeprojPath, !proj.isEmpty {
+                testArgs += ["-project", proj]
+            }
+            testArgs += ["-scheme", request.scheme, "-destination", "generic/platform=iOS Simulator", "build-for-testing"]
+            emit(.command, "$ xcodebuild \(testArgs.joined(separator: " "))")
+            let testRes = await ShellRunner.stream(
+                executable: "/usr/bin/xcodebuild",
+                arguments: testArgs,
+                workingDirectory: request.iosProjectDirectory,
+                extraEnv: buildEnv,
+                cancellationBox: cancellationBox
+            ) { line, isErr in
+                emit(classifyXcodebuildLine(line, isStdErr: isErr), "[test] \(line)")
+            }
+            if cancellationBox.isCancelled {
+                return finishRecord(status: .cancelled, errorSummary: "在单元测试门禁阶段被取消")
+            }
+            if !testRes.succeeded {
+                emit(.error, "❌ 打包前单元测试编译校验未通过，已按质量门禁阻断发版")
+                return finishRecord(status: .failed, errorSummary: "打包前单元测试门禁未通过")
+            }
+            emit(.success, "✅ 单元测试门禁校验通过")
+        }
+
         // MARK: - Stage 2: 编译归档 (xcodebuild archive)
         callbacks.onStageChange(.archive, "正在执行 xcodebuild archive 编译源码...")
         callbacks.onProgress(0.20)
@@ -262,8 +369,17 @@ nonisolated enum BuildEngine {
             "-scheme", request.scheme,
             "-configuration", request.configuration,
             "-destination", "generic/platform=iOS",
-            "-archivePath", archivePath
+            "-archivePath", archivePath,
+            "-showBuildTimingSummary"
         ]
+        if let injectedBuild = injectedBuildNumber {
+            archiveArgs.append("CURRENT_PROJECT_VERSION=\(injectedBuild)")
+        }
+        if request.useIsolatedSPMCache {
+            let spmCacheDir = workTempDir.appendingPathComponent("IsolatedSPM").path
+            archiveArgs += ["-clonedSourcePackagesDirPath", spmCacheDir]
+            emit(.info, "📦 已启用隔离 SwiftPM 包缓存目录，规避与 Xcode IDE 的依赖锁冲突")
+        }
 
         // 签名模式参数注入：支持无 Apple 账号登录的手动证书与描述文件签名（并安全兼容含 App Extensions 的多 Target 工程）
         let isManualSigning = request.signingMode == .manual
@@ -327,6 +443,7 @@ nonisolated enum BuildEngine {
             executable: "/usr/bin/xcodebuild",
             arguments: archiveArgs,
             workingDirectory: request.iosProjectDirectory,
+            extraEnv: buildEnv,
             cancellationBox: cancellationBox
         ) { line, isErr in
             progressTracker.observe(line: line)
@@ -354,6 +471,7 @@ nonisolated enum BuildEngine {
                     executable: "/usr/bin/xcodebuild",
                     arguments: retryArgs,
                     workingDirectory: request.iosProjectDirectory,
+                    extraEnv: buildEnv,
                     cancellationBox: cancellationBox
                 ) { line, isErr in
                     progressTracker.observe(line: line)
@@ -367,13 +485,49 @@ nonisolated enum BuildEngine {
             return finishRecord(status: .cancelled, errorSummary: "用户已取消编译任务")
         }
 
+        let timingTopTasks = BuildGovernanceService.parseBuildTimingSummary(logText: archiveRes.combinedOutput)
+
         guard archiveRes.succeeded, fm.fileExists(atPath: archivePath) else {
             let summary = collectedErrors.summary() ?? "xcodebuild archive 编译失败 (exit=\(archiveRes.exitCode))"
             emit(.error, "❌ Archive 编译归档失败：\(summary)")
-            return finishRecord(status: .failed, errorSummary: summary)
+            return finishRecord(status: .failed, errorSummary: summary, timingTopTasks: timingTopTasks)
         }
         callbacks.onProgress(0.66)
         emit(.success, "✅ Archive 编译归档成功")
+
+        // 零源码触碰后处理：回读校验注入 Build 号 + 可选非 TestFlight 动态图标角标水印
+        var didStampIconBadge = false
+        if let appURL = findAppBundle(inArchive: archivePath) {
+            if let injectedBuild = injectedBuildNumber {
+                let infoURL = appURL.appendingPathComponent("Info.plist")
+                if let data = try? Data(contentsOf: infoURL),
+                   var plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                   (plist["CFBundleVersion"] as? String) != injectedBuild {
+                    plist["CFBundleVersion"] = injectedBuild
+                    if let updated = try? PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0) {
+                        try? updated.write(to: infoURL, options: .atomic)
+                        emit(.info, "🔧 已自动兜底同步归档 Info.plist CFBundleVersion = \(injectedBuild)")
+                    }
+                }
+            }
+            if request.iconBadge.enabled && request.packagingType != .testFlight {
+                didStampIconBadge = BuildGovernanceService.stampIconBadgeIfAllowed(
+                    inArchiveAppURL: appURL,
+                    packagingType: request.packagingType,
+                    badgeConfig: request.iconBadge,
+                    envTag: request.environmentTag,
+                    buildNumber: effectiveBuildNumber
+                )
+                if didStampIconBadge {
+                    let badgeText = request.iconBadge.resolvedLabel(
+                        packagingType: request.packagingType,
+                        envTag: request.environmentTag,
+                        buildNumber: effectiveBuildNumber
+                    )
+                    emit(.info, "🏷️ 已为归档内测包无损叠加图标角标「\(badgeText)」（源码零触碰）")
+                }
+            }
+        }
 
         // MARK: - Stage 3: 导出封装 IPA 到软件沙盒产物目录
         callbacks.onStageChange(.exportIPA, "正在封装并签名 IPA 安装包...")
@@ -390,8 +544,8 @@ nonisolated enum BuildEngine {
 
         var exportedSuccessfully = false
 
-        // Dev 包极速封装模式
-        if request.packagingType == .development && request.fastPackForDev {
+        // Dev 包极速封装模式（若叠加了图标角标则必须走标准 exportArchive 重新密封代码签名）
+        if request.packagingType == .development && request.fastPackForDev && !didStampIconBadge {
             if let appURL = findAppBundle(inArchive: archivePath) {
                 let embeddedProfile = appURL.appendingPathComponent("embedded.mobileprovision").path
                 let verifyRes = await ShellRunner.run(
@@ -455,6 +609,7 @@ nonisolated enum BuildEngine {
                 executable: "/usr/bin/xcodebuild",
                 arguments: exportArgs,
                 workingDirectory: request.iosProjectDirectory,
+                extraEnv: buildEnv,
                 cancellationBox: cancellationBox
             ) { line, isErr in
                 emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
@@ -470,6 +625,7 @@ nonisolated enum BuildEngine {
                             executable: "/usr/bin/xcodebuild",
                             arguments: exportArgs,
                             workingDirectory: request.iosProjectDirectory,
+                            extraEnv: buildEnv,
                             cancellationBox: cancellationBox
                         ) { line, isErr in
                             emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
@@ -720,7 +876,10 @@ nonisolated enum BuildEngine {
             distOutcomes: distOutcomes,
             botOutcomes: botOutcomes,
             emailOutcomes: emailOutcomes,
-            dsymUploadOutcomes: dsymUploadOutcomes
+            dsymUploadOutcomes: dsymUploadOutcomes,
+            timingTopTasks: timingTopTasks,
+            dartSymbolsPath: archivedDartSymbolsPath,
+            iconBadged: didStampIconBadge
         )
     }
 

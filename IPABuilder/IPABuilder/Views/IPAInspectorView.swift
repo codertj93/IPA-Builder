@@ -8,6 +8,7 @@ struct IPAInspectorView: View {
     @State private var udidSearchText = ""
     @State private var isDropTargeted = false
     @State private var installTarget: DeviceInstallTarget? = nil
+    @State private var inspectorDetailTab: Int = 0 // 0 总览 / 1 包体分析 / 2 提审与安全 / 3 签名与 SDK / 4 包内探索
 
     var body: some View {
         ScrollView {
@@ -28,6 +29,9 @@ struct IPAInspectorView: View {
         .onAppear {
             store.refreshHistoryFileAvailability()
         }
+        .onChange(of: store.ipaInspection?.ipaPath) { _, _ in
+            udidSearchText = ""
+        }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedIPA(providers)
         }
@@ -41,7 +45,7 @@ struct IPAInspectorView: View {
             Picker("", selection: $store.ipaToolboxSection) {
                 Text("体检与提审审计").tag(0)
                 Text("双版本 Diff").tag(1)
-                Text("IPA 深度重签").tag(2)
+                Text("IPA 重签名").tag(2)
             }
             .labelsHidden()
             .pickerStyle(.segmented)
@@ -69,46 +73,217 @@ struct IPAInspectorView: View {
         } else if let result = store.ipaInspection {
             inspectionHeaderCard(result: result)
 
-            if !result.auditFindings.isEmpty {
-                appStoreAuditCard(result: result)
-            }
-
-            if store.isComparingIPA {
-                SurfaceCard(padding: 18) {
-                    HStack(spacing: 12) {
-                        ProgressView().controlSize(.small)
-                        Text("正在解包基线 IPA 并计算双版本体积与配置差异...")
-                            .font(AppFont.bodyMedium)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
+            // 5-Tab 分层导航（彻底避免垂直信息堆叠墙，保持界面清爽通透）
+            HStack(spacing: 12) {
+                Picker("", selection: $inspectorDetailTab) {
+                    Text("总览").tag(0)
+                    Text("包体分析").tag(1)
+                    Text("提审与安全").tag(2)
+                    Text("签名与 SDK").tag(3)
+                    Text("包内探索").tag(4)
                 }
-            } else if let diff = store.ipaDiffReport {
-                ipaDiffReportCard(diff: diff)
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+
+                Spacer(minLength: 8)
+
+                Menu {
+                    Button {
+                        exportInspectionReport(result: result, asHTML: false)
+                    } label: {
+                        Label("导出 Markdown 体检报告 (.md)...", systemImage: "doc.plaintext")
+                    }
+                    Button {
+                        exportInspectionReport(result: result, asHTML: true)
+                    } label: {
+                        Label("导出独立 HTML 验收报告 (.html)...", systemImage: "globe")
+                    }
+                    Divider()
+                    Button {
+                        ClipboardHelper.copy(IPAInspectorDeepAnalyzer.exportMarkdownReport(result: result))
+                        store.showToast("已复制 Markdown 体检报告")
+                    } label: {
+                        Label("复制 Markdown 摘要到剪贴板", systemImage: "doc.on.doc")
+                    }
+                } label: {
+                    Label("导出报告", systemImage: "square.and.arrow.up")
+                        .font(AppFont.caption)
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .fixedSize()
             }
 
-            LazyVGrid(
-                columns: [
-                    GridItem(.flexible(), spacing: 18, alignment: .top),
-                    GridItem(.flexible(), spacing: 18, alignment: .top)
-                ],
-                spacing: 18
-            ) {
-                signingAndProfileCard(result: result)
-                sizeBreakdownCard(result: result)
-            }
-
-            // 测试设备 UDID 检索器（仅当内嵌描述文件含设备白名单时展示）
-            if !result.provisionedUDIDs.isEmpty {
-                udidVerifierCard(result: result)
-            }
-
-            // 权限与能力（有就展示，没有就不展示）
-            if !result.entitlements.isEmpty || !result.privacyPermissions.isEmpty || !result.urlSchemes.isEmpty {
-                capabilitiesCard(result: result)
+            switch inspectorDetailTab {
+            case 1:
+                IPAInspectorTreemapView(result: result)
+            case 2:
+                VStack(alignment: .leading, spacing: 16) {
+                    if result.auditFindings.contains(where: { $0.severity != .pass }) {
+                        appStoreAuditCard(result: result)
+                    }
+                    IPAInspectorSecurityTab(result: result)
+                }
+            case 3:
+                VStack(alignment: .leading, spacing: 16) {
+                    if !result.provisionedUDIDs.isEmpty {
+                        udidVerifierCard(result: result)
+                    }
+                    IPAInspectorSigningSDKTab(result: result)
+                }
+            case 4:
+                IPAInspectorBundleExplorerTab(result: result)
+            default:
+                overviewInspectorSubTab(result: result)
             }
         } else {
             emptyDropCard
+        }
+    }
+
+    @ViewBuilder
+    private func overviewInspectorSubTab(result: IPAInspectionResult) -> some View {
+        let auditBlockers = result.auditFindings.filter { $0.severity == .blocker }.count
+        let auditWarnings = result.auditFindings.filter { $0.severity == .warning }.count
+        let secretHits = result.deepAnalysis.secretLeakFindings.count
+        let checklistPassed = result.deepAnalysis.preSubmissionChecklist.filter(\.passed).count
+        let checklistTotal = result.deepAnalysis.preSubmissionChecklist.count
+        let hasIssues = auditBlockers > 0 || secretHits > 0 || checklistPassed < checklistTotal
+
+        // 一眼体检结论摘要条（不与「提审与安全」页签重复渲染大清单，点击直接跳转排查）
+        SurfaceCard(padding: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: hasIssues ? "exclamationmark.shield.fill" : "checkmark.shield.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(auditBlockers > 0 || secretHits > 0 ? .red : (hasIssues ? .orange : .green))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(hasIssues ? "发现待确认的提审或安全项" : "核心提审与安全自检已通过")
+                        .font(AppFont.bodySemibold)
+                    Text("提审清单 \(checklistPassed)/\(checklistTotal) 达标 · 二进制/图标风险 \(auditBlockers) 项、建议 \(auditWarnings) 项 · 敏感密钥命中 \(secretHits) 处")
+                        .font(AppFont.captionRegular)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    inspectorDetailTab = 2
+                } label: {
+                    Label("查看提审与安全详情", systemImage: "arrow.right")
+                        .font(AppFont.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+
+        // 已连接物理真机实时安装兼容性预检闭环（直接回答“我手里的 iPhone 能不能装这个包？”）
+        if !store.deviceHub.availableDevices.isEmpty {
+            connectedDeviceCompatibilityCard(result: result)
+        }
+
+        // 全宽对称堆叠，杜绝左右两列动态内容高度不一致造成的底部留白空缺
+        signingAndProfileCard(result: result)
+        sizeBreakdownCard(result: result)
+
+        if !result.entitlements.isEmpty || !result.privacyPermissions.isEmpty || !result.urlSchemes.isEmpty {
+            capabilitiesCard(result: result)
+        }
+    }
+
+    private func connectedDeviceCompatibilityCard(result: IPAInspectionResult) -> some View {
+        let policy = IPAInstallPolicy(
+            isAppStoreBuild: result.profileType == .appStore,
+            isEnterpriseAllDevices: result.profileType == .enterprise,
+            isProfileExpired: result.isProfileExpired,
+            hasEmbeddedProfile: result.profileUUID != nil || result.profileType != nil,
+            provisionedUDIDs: Set(result.provisionedUDIDs.map { $0.uppercased() }),
+            minimumOSVersion: result.minimumOSVersion,
+            profileName: result.profileName ?? ""
+        )
+        let onlineDevices = store.deviceHub.availableDevices
+
+        return SurfaceCard(padding: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeaderRow(
+                    title: "已连接真机安装兼容性预检（\(onlineDevices.count) 台在线）",
+                    subtitle: "结合包内描述文件白名单、有效期与最低系统版本，实时判定当前手头真机能否直接安装",
+                    icon: "iphone.and.arrow.forward"
+                )
+
+                Divider()
+
+                VStack(spacing: 7) {
+                    ForEach(onlineDevices) { dev in
+                        let elig = DeviceInstallService.evaluateEligibility(device: dev, policy: policy, fallbackIsAppStore: result.profileType == .appStore)
+                        HStack(spacing: 10) {
+                            Image(systemName: elig.canInstall ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(elig.canInstall ? .green : .orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(DeviceHubService.displayName(for: dev, privacyMode: store.presentationPrivacyMode))
+                                        .font(AppFont.bodyMedium)
+                                    StatusPill(text: elig.badgeText, tint: elig.canInstall ? .green : .orange)
+                                    if !dev.osVersion.isEmpty {
+                                        Text("iOS \(dev.osVersion)")
+                                            .font(AppFont.code(10.5))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                if let reason = elig.blockingReason {
+                                    Text(reason)
+                                        .font(AppFont.captionRegular)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            if elig.canInstall {
+                                Button {
+                                    Task {
+                                        let res = await store.installIPA(result.ipaPath, to: dev)
+                                        store.showToast(res.1, isError: !res.0)
+                                    }
+                                } label: {
+                                    Label("直装到此机", systemImage: "iphone.and.arrow.forward")
+                                        .font(AppFont.caption)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            } else {
+                                HStack(spacing: 6) {
+                                    if elig.allowCopyUDID {
+                                        Button {
+                                            ClipboardHelper.copy(dev.udid)
+                                            store.showToast("已复制完整设备 UDID")
+                                        } label: {
+                                            Label("复制 UDID", systemImage: "doc.on.doc")
+                                                .font(AppFont.caption)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                    if result.deepAnalysis.binaryAudit.cryptStatus.isResignable {
+                                        Button {
+                                            store.openResignWorkbench(forIPAPath: result.ipaPath)
+                                        } label: {
+                                            Label("去重签名", systemImage: "signature")
+                                                .font(AppFont.caption)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background((elig.canInstall ? Color.green : Color.orange).opacity(0.065), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                    }
+                }
+            }
         }
     }
 
@@ -120,9 +295,9 @@ struct IPAInspectorView: View {
         return SurfaceCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeaderRow(
-                    title: "App Store 提审与合规前置体检",
-                    subtitle: "基于包内真实二进制架构、Info.plist、图标通道与描述文件自动核查拒审雷区",
-                    icon: "checkmark.shield.fill"
+                    title: "包体二进制与图标专项核查",
+                    subtitle: "检测到需重点关注的二进制架构、图标通道或基础配置问题",
+                    icon: "exclamationmark.shield.fill"
                 ) {
                     HStack(spacing: 6) {
                         if blockers > 0 {
@@ -340,6 +515,12 @@ struct IPAInspectorView: View {
                         .lineLimit(1)
 
                     FlowLayout(spacing: 7) {
+                        let score = result.deepAnalysis.healthScore
+                        StatusPill(
+                            text: "健康分 \(score)",
+                            icon: "heart.text.square.fill",
+                            tint: score >= 85 ? .green : (score >= 65 ? .orange : .red)
+                        )
                         if !result.version.isEmpty {
                             StatusPill(text: "v\(result.version) (\(result.buildNumber))", icon: "tag.fill", tint: .accentColor)
                         }
@@ -350,6 +531,12 @@ struct IPAInspectorView: View {
                         }
                         if !result.architectures.isEmpty {
                             StatusPill(text: result.architectures.joined(separator: " / "), icon: "cpu", tint: .purple)
+                        }
+                        if result.deepAnalysis.binaryAudit.cryptStatus != .unknown {
+                            StatusPill(
+                                text: result.deepAnalysis.binaryAudit.cryptStatus == .fairPlayEncrypted ? "FairPlay 加密" : "未加密 (cryptid=0)",
+                                tint: result.deepAnalysis.binaryAudit.cryptStatus == .fairPlayEncrypted ? .orange : .green
+                            )
                         }
                     }
 
@@ -675,6 +862,48 @@ struct IPAInspectorView: View {
                             .help("点击复制完整的 Profile UUID：\(uuid)")
                         }
                     }
+                    if let verified = result.codeSignatureVerified {
+                        GridRow {
+                            Text("签名完整性").foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                StatusPill(
+                                    text: verified ? "codesign 验签通过" : "签名异常或已损坏",
+                                    icon: verified ? "checkmark.seal.fill" : "xmark.octagon.fill",
+                                    tint: verified ? .green : .red
+                                )
+                                if !verified && !result.codeSignatureVerifyDetail.isEmpty {
+                                    Text(result.codeSignatureVerifyDetail)
+                                        .font(AppFont.captionRegular)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                            }
+                        }
+                    }
+                    if !result.ipaSHA256.isEmpty {
+                        GridRow {
+                            Text("文件 SHA-256").foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                Text(result.ipaSHA256)
+                                    .font(AppFont.monoSmall)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
+                                Button {
+                                    ClipboardHelper.copy(result.ipaSHA256)
+                                    store.showToast("已复制 IPA 文件 SHA-256 校验值")
+                                } label: {
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.system(size: 10.5))
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.secondary)
+                                .help("复制完整 SHA-256 校验值")
+                            }
+                        }
+                    }
                 }
                 .font(AppFont.body)
             }
@@ -746,9 +975,30 @@ struct IPAInspectorView: View {
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeaderRow(
                     title: "注册测试设备 UDID 核验（共 \(result.provisionedUDIDs.count) 台）",
-                    subtitle: "粘贴 UDID 检索，或直接一键核验当前通过 USB / Wi-Fi 连接的 iPhone",
+                    subtitle: "粘贴 UDID 检索，或直接一键核验当前通过 USB / Wi-Fi 连接的 iPhone，支持批量导出白名单",
                     icon: "iphone.gen3.radiowaves.left.and.right"
-                )
+                ) {
+                    HStack(spacing: 7) {
+                        Button {
+                            ClipboardHelper.copy(result.provisionedUDIDs.joined(separator: "\n"))
+                            store.showToast("已复制全部 \(result.provisionedUDIDs.count) 条设备 UDID")
+                        } label: {
+                            Label("复制全部", systemImage: "doc.on.doc")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            exportProvisionedUDIDsFile(result: result)
+                        } label: {
+                            Label("导出清单", systemImage: "square.and.arrow.up")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
 
                 HStack(spacing: 10) {
                     TextField("输入或粘贴测试设备的 UDID 检索...", text: $udidSearchText)
@@ -785,6 +1035,10 @@ struct IPAInspectorView: View {
                                     .foregroundStyle(included ? .green : .red)
                                 Text(dev.name)
                                     .font(AppFont.bodyMedium)
+                                StatusPill(
+                                    text: dev.isAvailableNow ? "在线" : "离线",
+                                    tint: dev.isAvailableNow ? .green : .secondary
+                                )
                                 StatusPill(
                                     text: included ? "白名单已包含 · 可直装" : "未在白名单中",
                                     tint: included ? .green : .red
@@ -902,6 +1156,38 @@ struct IPAInspectorView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func exportInspectionReport(result: IPAInspectionResult, asHTML: Bool) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(result.appName)-v\(result.version)-体检报告.\(asHTML ? "html" : "md")"
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        let content = asHTML
+            ? IPAInspectorDeepAnalyzer.exportHTMLReport(result: result)
+            : IPAInspectorDeepAnalyzer.exportMarkdownReport(result: result)
+        do {
+            try content.write(to: dest, atomically: true, encoding: .utf8)
+            store.showToast("已导出体检报告至 \(dest.lastPathComponent)")
+        } catch {
+            store.showToast("导出失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func exportProvisionedUDIDsFile(result: IPAInspectionResult) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(result.appName)-UDIDs.txt"
+        panel.allowedContentTypes = [.plainText]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        var lines = ["Device ID\tDevice Name\tDevice Platform"]
+        for (idx, udid) in result.provisionedUDIDs.enumerated() {
+            lines.append("\(udid)\tTestDevice-\(idx + 1)\tios")
+        }
+        do {
+            try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+            store.showToast("已导出 \(result.provisionedUDIDs.count) 条 UDID 清单（兼容 Apple 后台批量导入）")
+        } catch {
+            store.showToast("导出失败：\(error.localizedDescription)", isError: true)
         }
     }
 

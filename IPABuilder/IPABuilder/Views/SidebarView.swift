@@ -3,7 +3,6 @@ import AppKit
 
 struct SidebarView: View {
     @Bindable var store: AppStore
-    @Namespace private var sidebarAnimNS
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHoveringImportButton = false
 
@@ -125,6 +124,11 @@ struct SidebarView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 Divider()
+                // 独立隔离的物理真机状态卡片（随时一眼可见已连接/已断开/未连接状态，支持一键复制 UDID、刷新与打开真机中心）
+                SidebarDeviceStatusCard(store: store)
+                    .padding(.horizontal, 11)
+                    .padding(.top, 10)
+
                 if let release = store.latestAvailableRelease {
                     Button {
                         store.showUpdateSheet = true
@@ -153,7 +157,9 @@ struct SidebarView: View {
                     ForEach(AppThemeMode.allCases) { mode in
                         let active = store.themeMode == mode
                         Button {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                            var t = Transaction()
+                            t.disablesAnimations = true
+                            withTransaction(t) {
                                 store.themeMode = mode
                             }
                         } label: {
@@ -178,9 +184,8 @@ struct SidebarView: View {
                                     }
                                     .overlay(
                                         RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
-                                            .strokeBorder(store.accentPalette.color.opacity(colorScheme == .light ? 0.38 : 0.36), lineWidth: AppStroke.hairline)
+                                            .strokeBorder(store.accentPalette.resolvedColor(for: colorScheme).opacity(colorScheme == .light ? 0.38 : 0.36), lineWidth: AppStroke.hairline)
                                     )
-                                    .matchedGeometryEffect(id: "themePillHighlight", in: sidebarAnimNS)
                                 }
                             }
                         }

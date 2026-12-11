@@ -210,7 +210,59 @@ nonisolated struct ProvisioningProfileInfo: Identifiable, Codable, Sendable, Has
     var expirationDate: Date?
     var profileType: ProvisioningProfileType
     var provisionedDeviceCount: Int
+    var provisionedDeviceUDIDs: [String] = []
     var filePath: String
+
+    enum CodingKeys: String, CodingKey {
+        case uuid, name, teamID, teamName, appIDPattern, creationDate, expirationDate, profileType, provisionedDeviceCount, provisionedDeviceUDIDs, filePath
+    }
+
+    init(
+        uuid: String,
+        name: String,
+        teamID: String,
+        teamName: String,
+        appIDPattern: String,
+        creationDate: Date?,
+        expirationDate: Date?,
+        profileType: ProvisioningProfileType,
+        provisionedDeviceCount: Int,
+        provisionedDeviceUDIDs: [String] = [],
+        filePath: String
+    ) {
+        self.uuid = uuid
+        self.name = name
+        self.teamID = teamID
+        self.teamName = teamName
+        self.appIDPattern = appIDPattern
+        self.creationDate = creationDate
+        self.expirationDate = expirationDate
+        self.profileType = profileType
+        self.provisionedDeviceCount = provisionedDeviceCount
+        self.provisionedDeviceUDIDs = provisionedDeviceUDIDs
+        self.filePath = filePath
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        uuid = try c.decode(String.self, forKey: .uuid)
+        name = try c.decode(String.self, forKey: .name)
+        teamID = try c.decode(String.self, forKey: .teamID)
+        teamName = try c.decode(String.self, forKey: .teamName)
+        appIDPattern = try c.decode(String.self, forKey: .appIDPattern)
+        creationDate = try c.decodeIfPresent(Date.self, forKey: .creationDate)
+        expirationDate = try c.decodeIfPresent(Date.self, forKey: .expirationDate)
+        profileType = try c.decode(ProvisioningProfileType.self, forKey: .profileType)
+        provisionedDeviceCount = try c.decode(Int.self, forKey: .provisionedDeviceCount)
+        provisionedDeviceUDIDs = try c.decodeIfPresent([String].self, forKey: .provisionedDeviceUDIDs) ?? []
+        filePath = try c.decode(String.self, forKey: .filePath)
+    }
+
+    func containsDeviceUDID(_ udid: String) -> Bool {
+        let target = udid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !target.isEmpty else { return false }
+        return provisionedDeviceUDIDs.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == target }
+    }
 
     var isExpired: Bool {
         guard let exp = expirationDate else { return false }
@@ -753,11 +805,23 @@ nonisolated struct BuildPreset: Identifiable, Codable, Sendable, Hashable {
     var selectedBotIDs: [UUID]
     var selectedEmailIDs: [UUID] = []
     var selectedDSYMUploadIDs: [UUID] = []
+    // v1.2.0 升级为「发版配方（Release Lane）」增强属性
+    var environmentTag: ReleaseEnvironmentTag = .none
+    var buildIncrementStrategy: BuildIncrementStrategy = .none
+    var customXcodeDeveloperDir: String = ""
+    var extraXcodebuildArgs: String = ""
+    var flutterFlavor: String = ""
+    var flutterDartDefineFile: String = ""
+    var flutterObfuscate: Bool = false
+    var iconBadge: BuildIconBadgeConfig = BuildIconBadgeConfig()
+    var runUnitTestsBeforeBuild: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case id, name, packagingType, scheme, configuration, signingMode
         case fastPackForDev, cleanBeforeBuild, autoIncrementBuild, namingRule
         case selectedDistributionID, selectedBotIDs, selectedEmailIDs, selectedDSYMUploadIDs
+        case environmentTag, buildIncrementStrategy, customXcodeDeveloperDir, extraXcodebuildArgs
+        case flutterFlavor, flutterDartDefineFile, flutterObfuscate, iconBadge, runUnitTestsBeforeBuild
     }
 
     init(
@@ -774,7 +838,16 @@ nonisolated struct BuildPreset: Identifiable, Codable, Sendable, Hashable {
         selectedDistributionID: UUID?,
         selectedBotIDs: [UUID],
         selectedEmailIDs: [UUID] = [],
-        selectedDSYMUploadIDs: [UUID] = []
+        selectedDSYMUploadIDs: [UUID] = [],
+        environmentTag: ReleaseEnvironmentTag = .none,
+        buildIncrementStrategy: BuildIncrementStrategy? = nil,
+        customXcodeDeveloperDir: String = "",
+        extraXcodebuildArgs: String = "",
+        flutterFlavor: String = "",
+        flutterDartDefineFile: String = "",
+        flutterObfuscate: Bool = false,
+        iconBadge: BuildIconBadgeConfig = BuildIconBadgeConfig(),
+        runUnitTestsBeforeBuild: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -790,6 +863,15 @@ nonisolated struct BuildPreset: Identifiable, Codable, Sendable, Hashable {
         self.selectedBotIDs = selectedBotIDs
         self.selectedEmailIDs = selectedEmailIDs
         self.selectedDSYMUploadIDs = selectedDSYMUploadIDs
+        self.environmentTag = environmentTag
+        self.buildIncrementStrategy = buildIncrementStrategy ?? (autoIncrementBuild ? .injectOnly : .none)
+        self.customXcodeDeveloperDir = customXcodeDeveloperDir
+        self.extraXcodebuildArgs = extraXcodebuildArgs
+        self.flutterFlavor = flutterFlavor
+        self.flutterDartDefineFile = flutterDartDefineFile
+        self.flutterObfuscate = flutterObfuscate
+        self.iconBadge = iconBadge
+        self.runUnitTestsBeforeBuild = runUnitTestsBeforeBuild
     }
 
     init(from decoder: Decoder) throws {
@@ -808,6 +890,19 @@ nonisolated struct BuildPreset: Identifiable, Codable, Sendable, Hashable {
         selectedBotIDs = try c.decodeIfPresent([UUID].self, forKey: .selectedBotIDs) ?? []
         selectedEmailIDs = try c.decodeIfPresent([UUID].self, forKey: .selectedEmailIDs) ?? []
         selectedDSYMUploadIDs = try c.decodeIfPresent([UUID].self, forKey: .selectedDSYMUploadIDs) ?? []
+        environmentTag = try c.decodeIfPresent(ReleaseEnvironmentTag.self, forKey: .environmentTag) ?? .none
+        if let decodedStrategy = try c.decodeIfPresent(BuildIncrementStrategy.self, forKey: .buildIncrementStrategy) {
+            buildIncrementStrategy = decodedStrategy
+        } else {
+            buildIncrementStrategy = autoIncrementBuild ? .writeToSource : .none
+        }
+        customXcodeDeveloperDir = try c.decodeIfPresent(String.self, forKey: .customXcodeDeveloperDir) ?? ""
+        extraXcodebuildArgs = try c.decodeIfPresent(String.self, forKey: .extraXcodebuildArgs) ?? ""
+        flutterFlavor = try c.decodeIfPresent(String.self, forKey: .flutterFlavor) ?? ""
+        flutterDartDefineFile = try c.decodeIfPresent(String.self, forKey: .flutterDartDefineFile) ?? ""
+        flutterObfuscate = try c.decodeIfPresent(Bool.self, forKey: .flutterObfuscate) ?? false
+        iconBadge = try c.decodeIfPresent(BuildIconBadgeConfig.self, forKey: .iconBadge) ?? BuildIconBadgeConfig()
+        runUnitTestsBeforeBuild = try c.decodeIfPresent(Bool.self, forKey: .runUnitTestsBeforeBuild) ?? false
     }
 }
 
@@ -856,6 +951,20 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
     /// 上次成功打包时的 Git Commit 短哈希（用于智能生成增量更新说明）
     var lastBuiltCommitHash: String = ""
 
+    // v1.2.0 工程级增强字段（全量向下兼容 decodeIfPresent）
+    var workbenchMode: BuildWorkbenchMode = .expert
+    var environmentTag: ReleaseEnvironmentTag = .none
+    var buildIncrementStrategy: BuildIncrementStrategy = .none
+    var preferredXcodeDeveloperDir: String = ""
+    var iconBadge: BuildIconBadgeConfig = BuildIconBadgeConfig()
+    var flutterFlavor: String = ""
+    var flutterDartDefineFile: String = ""
+    var flutterObfuscate: Bool = false
+    var runUnitTestsBeforeBuild: Bool = false
+    var useIsolatedSPMCache: Bool = false
+    var deepLinkTemplates: [ProjectDeepLinkTemplate] = []
+    var preSubmissionChecklistIDs: [String] = []
+
     var displayTitle: String {
         lastScan?.effectiveDisplayName ?? URL(fileURLWithPath: rootPath).lastPathComponent
     }
@@ -869,6 +978,9 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         case extraXcodebuildArgs, preBuildScript, postBuildScript, allowProvisioningUpdates, exportIncludeSymbols
         case selectedDistributionID, selectedDistributionIDs, selectedBotIDs, selectedEmailIDs, selectedDSYMUploadIDs, presets
         case isPinned, lastBuiltCommitHash
+        case workbenchMode, environmentTag, buildIncrementStrategy, preferredXcodeDeveloperDir, iconBadge
+        case flutterFlavor, flutterDartDefineFile, flutterObfuscate, runUnitTestsBeforeBuild, useIsolatedSPMCache
+        case deepLinkTemplates, preSubmissionChecklistIDs
     }
 
     init(id: UUID = UUID(), rootPath: String, addedAt: Date = Date(), lastScan: ProjectScanResult? = nil) {
@@ -915,6 +1027,22 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         presets = try c.decodeIfPresent([BuildPreset].self, forKey: .presets) ?? []
         isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         lastBuiltCommitHash = try c.decodeIfPresent(String.self, forKey: .lastBuiltCommitHash) ?? ""
+        workbenchMode = try c.decodeIfPresent(BuildWorkbenchMode.self, forKey: .workbenchMode) ?? .expert
+        environmentTag = try c.decodeIfPresent(ReleaseEnvironmentTag.self, forKey: .environmentTag) ?? .none
+        if let decodedStrategy = try c.decodeIfPresent(BuildIncrementStrategy.self, forKey: .buildIncrementStrategy) {
+            buildIncrementStrategy = decodedStrategy
+        } else {
+            buildIncrementStrategy = autoIncrementBuild ? .writeToSource : .none
+        }
+        preferredXcodeDeveloperDir = try c.decodeIfPresent(String.self, forKey: .preferredXcodeDeveloperDir) ?? ""
+        iconBadge = try c.decodeIfPresent(BuildIconBadgeConfig.self, forKey: .iconBadge) ?? BuildIconBadgeConfig()
+        flutterFlavor = try c.decodeIfPresent(String.self, forKey: .flutterFlavor) ?? ""
+        flutterDartDefineFile = try c.decodeIfPresent(String.self, forKey: .flutterDartDefineFile) ?? ""
+        flutterObfuscate = try c.decodeIfPresent(Bool.self, forKey: .flutterObfuscate) ?? false
+        runUnitTestsBeforeBuild = try c.decodeIfPresent(Bool.self, forKey: .runUnitTestsBeforeBuild) ?? false
+        useIsolatedSPMCache = try c.decodeIfPresent(Bool.self, forKey: .useIsolatedSPMCache) ?? false
+        deepLinkTemplates = try c.decodeIfPresent([ProjectDeepLinkTemplate].self, forKey: .deepLinkTemplates) ?? []
+        preSubmissionChecklistIDs = try c.decodeIfPresent([String].self, forKey: .preSubmissionChecklistIDs) ?? []
     }
 
     func encode(to encoder: Encoder) throws {
@@ -948,12 +1076,25 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         try c.encode(presets, forKey: .presets)
         try c.encode(isPinned, forKey: .isPinned)
         try c.encode(lastBuiltCommitHash, forKey: .lastBuiltCommitHash)
+        try c.encode(workbenchMode, forKey: .workbenchMode)
+        try c.encode(environmentTag, forKey: .environmentTag)
+        try c.encode(buildIncrementStrategy, forKey: .buildIncrementStrategy)
+        try c.encode(preferredXcodeDeveloperDir, forKey: .preferredXcodeDeveloperDir)
+        try c.encode(iconBadge, forKey: .iconBadge)
+        try c.encode(flutterFlavor, forKey: .flutterFlavor)
+        try c.encode(flutterDartDefineFile, forKey: .flutterDartDefineFile)
+        try c.encode(flutterObfuscate, forKey: .flutterObfuscate)
+        try c.encode(runUnitTestsBeforeBuild, forKey: .runUnitTestsBeforeBuild)
+        try c.encode(useIsolatedSPMCache, forKey: .useIsolatedSPMCache)
+        try c.encode(deepLinkTemplates, forKey: .deepLinkTemplates)
+        try c.encode(preSubmissionChecklistIDs, forKey: .preSubmissionChecklistIDs)
     }
 }
 
 nonisolated struct ToolchainEnvironmentInfo: Codable, Sendable, Hashable {
     var xcodeVersion: String = "检测中..."
     var xcodePath: String = ""
+    var installedXcodes: [InstalledXcodeInfo] = []
     var hasXcodebuild: Bool = false
     var hasAltool: Bool = false
     var hasGit: Bool = false

@@ -1,5 +1,6 @@
 import Foundation
 import ImageIO
+import CryptoKit
 
 nonisolated enum IPAAuditSeverity: String, Sendable, Hashable {
     case pass
@@ -68,6 +69,11 @@ nonisolated struct IPAInspectionResult: Sendable, Hashable {
     var topSizeSegments: [IPASizeSegment]
     var allSizeSegments: [IPASizeSegment] = []
     var auditFindings: [IPAAuditFinding] = []
+    var deepAnalysis: IPADeepAnalysisReport = IPADeepAnalysisReport()
+    var ipaSHA256: String = ""
+    var codeSignatureVerified: Bool? = nil
+    var codeSignatureVerifyDetail: String = ""
+    var embeddedProfileData: Data? = nil
 
     var formattedIPASize: String {
         ByteCountFormatter.string(fromByteCount: ipaFileSizeBytes, countStyle: .file)
@@ -220,6 +226,10 @@ nonisolated enum IPAInspectorService {
             }
         }
 
+        // 并行计算 .ipa 文件流式 SHA-256 指纹与主包 codesign 完整性验签
+        async let sha256Task = computeFileSHA256(atPath: ipaPath)
+        async let verifyTask = ShellRunner.run(executable: "/usr/bin/codesign", arguments: ["--verify", "--strict", appURL.path])
+
         // 解析代码签名权威机构 (codesign -dvvv)
         var signingAuthority: String? = nil
         let csRes = await ShellRunner.run(executable: "/usr/bin/codesign", arguments: ["-dvvv", appURL.path])
@@ -242,8 +252,12 @@ nonisolated enum IPAInspectorService {
         var expirationDate: Date? = nil
         var udids: [String] = []
         var entitlements: [String] = []
+        var rawEntitlementsDict: [String: Any] = [:]
 
         let embeddedProfile = appURL.appendingPathComponent("embedded.mobileprovision").path
+        let embeddedProfileRawData: Data? = fm.fileExists(atPath: embeddedProfile)
+            ? (try? Data(contentsOf: URL(fileURLWithPath: embeddedProfile)))
+            : nil
         if fm.fileExists(atPath: embeddedProfile),
            let profPlist = await ProjectScanner.decodeProvisioningProfilePlist(at: embeddedProfile) {
                 profileName = profPlist["Name"] as? String
@@ -255,6 +269,7 @@ nonisolated enum IPAInspectorService {
                 udids = (profPlist["ProvisionedDevices"] as? [String]) ?? []
 
                 let entDict = (profPlist["Entitlements"] as? [String: Any]) ?? [:]
+                rawEntitlementsDict = entDict
                 let getTaskAllow = (entDict["get-task-allow"] as? Bool) ?? false
                 let provisionsAll = (profPlist["ProvisionsAllDevices"] as? Bool) ?? false
 
@@ -319,7 +334,7 @@ nonisolated enum IPAInspectorService {
         // App Store 提审防拒前置审计
         let hasPrivacyManifest = fm.fileExists(atPath: appURL.appendingPathComponent("PrivacyInfo.xcprivacy").path)
         let iconHasAlpha = iconData.map { detectPNGAlphaChannel(in: $0) } ?? false
-        let auditFindings = evaluateAppStoreAudit(
+        let baseFindings = evaluateAppStoreAudit(
             infoPlist: plist,
             architectures: archs,
             hasPrivacyManifest: hasPrivacyManifest,
@@ -327,6 +342,33 @@ nonisolated enum IPAInspectorService {
             iconHasAlphaChannel: iconHasAlpha,
             allSizeSegments: allSegments
         )
+
+        // v1.2.0 深度分析（FairPlay cryptid / Assets.car / SHA-256 重复资源 / 隐私清单 / SDK 清单 / 密钥防泄露 / Mach-O）
+        let (deepReport, extraFindings) = await IPAInspectorDeepAnalyzer.analyze(
+            appURL: appURL,
+            executableName: executableName,
+            infoPlist: plist,
+            architectures: archs,
+            entitlementsDict: rawEntitlementsDict,
+            baseFindings: baseFindings
+        )
+        let auditFindings = (baseFindings + extraFindings).sorted { lhs, rhs in
+            let order: (IPAAuditSeverity) -> Int = {
+                switch $0 {
+                case .blocker: return 0
+                case .warning: return 1
+                case .pass: return 2
+                }
+            }
+            return order(lhs.severity) < order(rhs.severity)
+        }
+
+        let ipaSHA256 = await sha256Task
+        let verifyRes = await verifyTask
+        let sigVerified: Bool? = (signingAuthority != nil || verifyRes.succeeded) ? verifyRes.succeeded : nil
+        let sigDetail = verifyRes.succeeded
+            ? "代码签名完整有效"
+            : verifyRes.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160).description
 
         return IPAInspectionResult(
             ipaPath: ipaPath,
@@ -355,8 +397,27 @@ nonisolated enum IPAInspectorService {
             privacyPermissions: perms,
             topSizeSegments: segments,
             allSizeSegments: allSegments,
-            auditFindings: auditFindings
+            auditFindings: auditFindings,
+            deepAnalysis: deepReport,
+            ipaSHA256: ipaSHA256,
+            codeSignatureVerified: sigVerified,
+            codeSignatureVerifyDetail: sigDetail,
+            embeddedProfileData: embeddedProfileRawData
         )
+    }
+
+    /// 流式分块计算大文件 SHA-256 指纹（1 MB 缓冲，低内存零卡顿）
+    static func computeFileSHA256(atPath path: String) -> String {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return "" }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        let chunkSize = 1024 * 1024
+        while true {
+            let chunk = (try? handle.read(upToCount: chunkSize)) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// 纯函数 App Store 提审防拒规则引擎（零猜测，基于真实二进制与 Info.plist 事实）
@@ -473,7 +534,7 @@ nonisolated enum IPAInspectorService {
                     ruleKey: "profile-exp",
                     severity: .blocker,
                     title: "内嵌描述文件已过期",
-                    detail: "当前安装包无法在真机安装启动，可直接在顶部切换至「IPA 深度重签」5 秒替换有效描述文件。"
+                    detail: "当前安装包无法在真机安装启动，可直接在顶部切换至「IPA 重签名」替换有效描述文件。"
                 ))
             } else if days <= 14 {
                 findings.append(IPAAuditFinding(

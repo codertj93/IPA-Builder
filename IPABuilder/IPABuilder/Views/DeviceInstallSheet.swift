@@ -23,6 +23,16 @@ struct DeviceInstallSheet: View {
         (installPolicy?.isAppStoreBuild ?? false) || target.isAppStoreBuild
     }
 
+    private var eligibleDevices: [ConnectedIOSDevice] {
+        store.connectedDevices.filter { dev in
+            DeviceInstallService.evaluateEligibility(
+                device: dev,
+                policy: installPolicy,
+                fallbackIsAppStore: target.isAppStoreBuild
+            ).canInstall
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
@@ -147,10 +157,12 @@ struct DeviceInstallSheet: View {
 
                                     VStack(alignment: .leading, spacing: 3) {
                                         HStack(spacing: 6) {
-                                            Text(device.name)
+                                            Text(DeviceHubService.displayName(for: device, privacyMode: store.presentationPrivacyMode))
                                                 .font(AppFont.bodySemibold)
                                             if isReadingPolicy {
                                                 StatusPill(text: "校验准入中...", tint: .secondary)
+                                            } else if let batchState = store.deviceHub.batchInstallStatuses[device.id], store.deviceHub.isBatchInstalling {
+                                                StatusPill(text: batchState, tint: .accentColor)
                                             } else {
                                                 StatusPill(text: eligibility.badgeText, tint: pillTint)
                                             }
@@ -160,25 +172,54 @@ struct DeviceInstallSheet: View {
                                                 .font(AppFont.captionRegular)
                                                 .foregroundStyle(.secondary)
                                         }
-                                        Text("UDID: \(device.udid)")
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(.tertiary)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
+                                        HStack(spacing: 6) {
+                                            Text("UDID: \(DeviceHubService.displayUDID(for: device, privacyMode: store.presentationPrivacyMode))")
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(.tertiary)
+                                                .textSelection(.enabled)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Button {
+                                                ClipboardHelper.copy(device.udid)
+                                                store.showToast("已复制完整设备 UDID")
+                                            } label: {
+                                                Image(systemName: "doc.on.doc")
+                                                    .font(.system(size: 10))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .foregroundStyle(.secondary)
+                                            .help("复制完整设备 UDID")
+                                        }
                                     }
 
                                     Spacer()
 
                                     if eligibility.allowCopyUDID {
-                                        Button {
-                                            ClipboardHelper.copy(device.udid)
-                                            store.showToast("已复制设备 UDID，可前往开发者后台添加到描述文件")
-                                        } label: {
-                                            Label("复制 UDID", systemImage: "doc.on.doc")
-                                                .font(AppFont.caption)
+                                        HStack(spacing: 6) {
+                                            if store.activeASCCredentials != nil {
+                                                Button {
+                                                    Task {
+                                                        let res = await store.registerDeviceUDIDToASC(device: device)
+                                                        lastResultSucceeded = res.0
+                                                        lastResultMessage = res.1
+                                                    }
+                                                } label: {
+                                                    Label("登记到 Apple", systemImage: "icloud.and.arrow.up")
+                                                        .font(AppFont.caption)
+                                                }
+                                                .buttonStyle(.borderedProminent)
+                                                .controlSize(.small)
+                                            }
+                                            Button {
+                                                ClipboardHelper.copy(device.udid)
+                                                store.showToast("已复制设备 UDID，可前往开发者后台添加到描述文件")
+                                            } label: {
+                                                Label("复制 UDID", systemImage: "doc.on.doc")
+                                                    .font(AppFont.caption)
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
                                         }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
                                     } else {
                                         Button {
                                             installingDeviceID = device.id
@@ -246,6 +287,30 @@ struct DeviceInstallSheet: View {
             Divider()
 
             HStack {
+                if eligibleDevices.count >= 2 {
+                    Button {
+                        lastResultMessage = nil
+                        let targets = eligibleDevices
+                        Task {
+                            let outcomes = await store.batchInstallIPA(target.ipaPath, to: targets)
+                            let ok = outcomes.filter(\.succeeded).count
+                            lastResultSucceeded = ok == outcomes.count
+                            lastResultMessage = "并发安装完成：\(ok)/\(outcomes.count) 台设备安装成功"
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if store.deviceHub.isBatchInstalling {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "square.stack.3d.up.fill")
+                            }
+                            Text("一键并发装机（全部 \(eligibleDevices.count) 台可用真机）")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                    .disabled(isReadingPolicy || store.isInstallingToDevice)
+                }
                 Spacer()
                 Button("完成") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -254,6 +319,8 @@ struct DeviceInstallSheet: View {
         }
         .padding(22)
         .frame(width: 550)
+        .environment(\.colorScheme, store.resolvedColorScheme)
+        .preferredColorScheme(store.resolvedColorScheme)
         .task {
             isReadingPolicy = true
             async let devicesTask: Void = store.refreshConnectedDevices()

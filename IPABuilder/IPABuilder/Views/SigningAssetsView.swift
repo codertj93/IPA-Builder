@@ -11,6 +11,8 @@ struct SigningAssetsView: View {
     @State private var searchText: String = ""
     @State private var profileHealthFilter: String = "all" // all | valid | expiring | expired
     @State private var showCleanupExpiredConfirm = false
+    @State private var showTeamVaultSheet = false
+    @State private var isSyncingASCProfiles = false
     @State private var pendingDeleteProfile: ProvisioningProfileInfo? = nil
 
     private var filteredProfiles: [ProvisioningProfileInfo] {
@@ -55,15 +57,19 @@ struct SigningAssetsView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("签名与描述文件资产管家")
                             .font(AppFont.pageTitle)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Text("管理本机签名证书与描述文件，自动预警临期与已过期项")
                             .font(AppFont.secondary)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
+                    .layoutPriority(1)
 
                     Spacer(minLength: 10)
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: 7) {
                         if !store.expiredProvisioningProfiles.isEmpty {
                             Button(role: .destructive) {
                                 showCleanupExpiredConfirm = true
@@ -75,6 +81,38 @@ struct SigningAssetsView: View {
                             .controlSize(.small)
                             .fixedSize()
                         }
+
+                        Menu {
+                            Button {
+                                showTeamVaultSheet = true
+                            } label: {
+                                Label("团队签名包（导出 / 导入 .ipabuilder-vault）", systemImage: "lock.doc")
+                            }
+
+                            if store.activeASCCredentials != nil {
+                                Button {
+                                    isSyncingASCProfiles = true
+                                    Task {
+                                        await store.syncCloudProfilesFromASC()
+                                        isSyncingASCProfiles = false
+                                    }
+                                } label: {
+                                    Label("从 App Store Connect 同步云端描述文件", systemImage: "icloud.and.arrow.down")
+                                }
+                                .disabled(isSyncingASCProfiles)
+                            }
+                        } label: {
+                            if isSyncingASCProfiles {
+                                ProgressView().controlSize(.mini).frame(width: 14, height: 14)
+                            } else {
+                                Label("团队与同步", systemImage: "lock.doc")
+                                    .font(AppFont.caption)
+                            }
+                        }
+                        .menuStyle(.borderedButton)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("团队加密签名包导入/导出与 App Store Connect 云端描述文件同步")
 
                         Button {
                             store.importGlobalProvisioningProfile()
@@ -93,14 +131,15 @@ struct SigningAssetsView: View {
                             if store.isLoadingSigningAssets {
                                 ProgressView().controlSize(.mini).frame(width: 14, height: 14)
                             } else {
-                                Label("刷新", systemImage: "arrow.clockwise")
-                                    .font(AppFont.caption)
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 12, weight: .semibold))
                             }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(store.isLoadingSigningAssets)
                         .fixedSize()
+                        .help("刷新本机签名证书与描述文件")
                     }
                 }
 
@@ -192,6 +231,9 @@ struct SigningAssetsView: View {
             if store.localProvisioningProfiles.isEmpty && store.localSigningIdentities.isEmpty && !store.isLoadingSigningAssets {
                 Task { await store.refreshSigningAssets() }
             }
+        }
+        .sheet(isPresented: $showTeamVaultSheet) {
+            TeamSigningVaultSheet(store: store)
         }
         .confirmationDialog(
             "一键清理所有已过期描述文件？",

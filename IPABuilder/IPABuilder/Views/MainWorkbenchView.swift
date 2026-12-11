@@ -24,7 +24,8 @@ struct MainWorkbenchView: View {
                 intensity: store.glassIntensity,
                 accentPalette: store.accentPalette,
                 customImagePath: store.customBackdropPath,
-                isFlowAnimated: store.animateBackdrop
+                isFlowAnimated: store.animateBackdrop,
+                resolvedColorScheme: store.resolvedColorScheme
             )
             .equatable()
             .ignoresSafeArea()
@@ -46,7 +47,8 @@ struct MainWorkbenchView: View {
                     ToolbarCommandPaletteButton(store: store)
                 }
 
-                // 保持 ToolbarItem 结构恒定，严禁在切 Tab 时动态增删 NSToolbarItem 引发 macOS 27 Liquid Glass 工具栏整窗重排卡顿
+                // 保持 ToolbarItem 结构恒定，仅保留原生 Label 控件，杜绝自定义 HStack 在切换白天/夜间时停留在白色图标；
+                // 物理真机状态卡片统一置于左侧边栏显眼位置，连接/断开状态一目了然。
                 ToolbarItemGroup(placement: .primaryAction) {
                     ToolbarQueueButton(store: store)
                     ToolbarOpenXcodeButton(store: store)
@@ -85,8 +87,9 @@ struct MainWorkbenchView: View {
         }
         // 仅注入 .accentColor 供主按钮、开关与选中态读取，严禁在窗口根节点注入全局 .tint，
         // 避免 macOS 26/27 活跃窗口将全站所有 .buttonStyle(.bordered) 次级按钮染成低对比度深色文字
-        .accentColor(store.accentPalette.color)
-        .preferredColorScheme(store.themeMode.preferredColorScheme)
+        .accentColor(store.accentPalette.resolvedColor(for: store.resolvedColorScheme))
+        .environment(\.colorScheme, store.resolvedColorScheme)
+        .preferredColorScheme(store.resolvedColorScheme)
         .sheet(item: $store.pendingPreBuildGitAlert) { context in
             PreBuildGitAlertSheet(store: store, context: context)
         }
@@ -188,7 +191,12 @@ private struct WorkbenchDetailColumn: View {
     }
 
     var body: some View {
-        AppKitDetachedTabHost(store: store, selectedTab: store.selectedTab)
+        AppKitDetachedTabHost(
+            store: store,
+            selectedTab: store.selectedTab,
+            themeMode: store.themeMode,
+            resolvedColorScheme: store.resolvedColorScheme
+        )
             .transaction { $0.animation = nil }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(store.backdropStyle.usesGlassSurface ? Color.clear : Color(nsColor: .windowBackgroundColor))
@@ -311,6 +319,8 @@ private final class CachedTabContainerNSView: NSView {
 private struct AppKitDetachedTabHost: NSViewRepresentable {
     let store: AppStore
     let selectedTab: WorkspaceTab
+    let themeMode: AppThemeMode
+    let resolvedColorScheme: ColorScheme
 
     func makeCoordinator() -> Coordinator {
         Coordinator(store: store)
@@ -319,6 +329,7 @@ private struct AppKitDetachedTabHost: NSViewRepresentable {
     func makeNSView(context: Context) -> CachedTabContainerNSView {
         let container = CachedTabContainerNSView(frame: .zero)
         container.autoresizesSubviews = true
+        context.coordinator.syncAppearance(themeMode: themeMode, resolvedScheme: resolvedColorScheme, in: container)
         context.coordinator.activate(tab: selectedTab, in: container)
         return container
     }
@@ -327,6 +338,7 @@ private struct AppKitDetachedTabHost: NSViewRepresentable {
         if context.coordinator.store !== store {
             context.coordinator.resetCache(for: store)
         }
+        context.coordinator.syncAppearance(themeMode: themeMode, resolvedScheme: resolvedColorScheme, in: nsView)
         context.coordinator.activate(tab: selectedTab, in: nsView)
     }
 
@@ -335,6 +347,8 @@ private struct AppKitDetachedTabHost: NSViewRepresentable {
         var store: AppStore
         private var cachedHosts: [WorkspaceTab: NSHostingView<CachedTabRootView>] = [:]
         private var activeTab: WorkspaceTab?
+        private var lastThemeMode: AppThemeMode?
+        private var lastResolvedScheme: ColorScheme?
 
         init(store: AppStore) {
             self.store = store
@@ -346,11 +360,43 @@ private struct AppKitDetachedTabHost: NSViewRepresentable {
             }
             cachedHosts.removeAll()
             activeTab = nil
+            lastThemeMode = nil
+            lastResolvedScheme = nil
             store = newStore
         }
 
+        /// v1.2.0 根治离屏缓存 Tab 外观残留：切换主题时同步全部活跃与离屏 NSHostingView 的 NSAppearance 并强制重刷子控件
+        func syncAppearance(themeMode: AppThemeMode, resolvedScheme: ColorScheme, in container: CachedTabContainerNSView) {
+            guard lastThemeMode != themeMode || lastResolvedScheme != resolvedScheme else { return }
+            lastThemeMode = themeMode
+            lastResolvedScheme = resolvedScheme
+
+            let targetAppearance = themeMode.targetNSAppearance ?? NSAppearance(named: resolvedScheme == .dark ? .darkAqua : .aqua)
+            container.appearance = targetAppearance
+            for (tab, host) in cachedHosts {
+                host.appearance = targetAppearance
+                host.rootView = CachedTabRootView(store: store, tab: tab)
+                invalidateAppKitSubtree(host)
+            }
+        }
+
+        private func invalidateAppKitSubtree(_ view: NSView) {
+            view.needsLayout = true
+            view.needsDisplay = true
+            for sub in view.subviews {
+                invalidateAppKitSubtree(sub)
+            }
+        }
+
         func activate(tab: WorkspaceTab, in container: CachedTabContainerNSView) {
+            let targetAppearance = (lastThemeMode ?? store.themeMode).targetNSAppearance
+                ?? NSAppearance(named: (lastResolvedScheme ?? store.resolvedColorScheme) == .dark ? .darkAqua : .aqua)
+
             if activeTab == tab, let existing = cachedHosts[tab], existing.superview === container {
+                if existing.appearance?.name != targetAppearance?.name {
+                    existing.appearance = targetAppearance
+                    invalidateAppKitSubtree(existing)
+                }
                 if existing.frame != container.bounds {
                     existing.frame = container.bounds
                 }
@@ -366,17 +412,20 @@ private struct AppKitDetachedTabHost: NSViewRepresentable {
 
             let nextHost: NSHostingView<CachedTabRootView>
             if let cached = cachedHosts[tab] {
+                cached.appearance = targetAppearance
                 nextHost = cached
             } else {
                 let host = NSHostingView(rootView: CachedTabRootView(store: store, tab: tab))
                 host.sizingOptions = []
                 host.autoresizingMask = [.width, .height]
+                host.appearance = targetAppearance
                 cachedHosts[tab] = host
                 nextHost = host
             }
 
             nextHost.frame = container.bounds
             container.addSubview(nextHost)
+            invalidateAppKitSubtree(nextHost)
             activeTab = tab
             CATransaction.commit()
         }
@@ -391,8 +440,9 @@ private struct ToolbarBackButton: View {
         Button {
             store.goBack()
         } label: {
-            Image(systemName: "chevron.left")
+            Label("返回", systemImage: "chevron.left")
         }
+        .id("tb-back-\(store.resolvedColorScheme)")
         .disabled(!store.canGoBack)
         .help(store.backDestinationTitle.map { "返回：\($0) (⌘[)" } ?? "返回上一页 (⌘[)")
     }
@@ -404,46 +454,51 @@ private struct ToolbarForwardButton: View {
         Button {
             store.goForward()
         } label: {
-            Image(systemName: "chevron.right")
+            Label("前进", systemImage: "chevron.right")
         }
+        .id("tb-fwd-\(store.resolvedColorScheme)")
         .disabled(!store.canGoForward)
         .help(store.forwardDestinationTitle.map { "前进：\($0) (⌘])" } ?? "前进下一页 (⌘])")
     }
 }
 
 private struct ToolbarCommandPaletteButton: View {
-    let store: AppStore
+    @Bindable var store: AppStore
     var body: some View {
+        let isDark = store.resolvedColorScheme == .dark
+        let fg: Color = isDark ? Color.white.opacity(0.80) : Color.black.opacity(0.68)
+        let bg: Color = isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.055)
+        let stroke: Color = isDark ? Color.white.opacity(0.15) : Color.black.opacity(0.11)
         Button {
             store.showCommandPalette = true
         } label: {
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Text("快速命令或切换工程...")
+                    .foregroundStyle(fg)
+                Text("快速命令...")
                     .font(AppFont.ui(12, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(fg)
                     .lineLimit(1)
-                Spacer(minLength: 8)
+                Spacer(minLength: 6)
                 Text("⌘K")
                     .font(AppFont.code(10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5.5)
+                    .foregroundStyle(fg)
+                    .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
-                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                    .background(isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.075), in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 5)
-            .frame(minWidth: 180, maxWidth: 250)
-            // 避免在原生 macOS Liquid Glass 工具栏内二次嵌套 .ultraThinMaterial 引发双层 CABackdropLayer 卡顿
-            .background(Color.primary.opacity(0.055), in: Capsule(style: .continuous))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4.5)
+            .frame(minWidth: 145, idealWidth: 196, maxWidth: 230)
+            .background(bg, in: Capsule(style: .continuous))
             .overlay(
                 Capsule(style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: AppStroke.hairline)
+                    .strokeBorder(stroke, lineWidth: AppStroke.hairline)
             )
         }
         .buttonStyle(.plain)
+        .id("cmd-palette-\(store.resolvedColorScheme)")
         .help("打开快捷命令面板 (⌘K)")
     }
 }
@@ -451,18 +506,24 @@ private struct ToolbarCommandPaletteButton: View {
 private struct ToolbarQueueButton: View {
     @Bindable var store: AppStore
     var body: some View {
+        let isDark = store.resolvedColorScheme == .dark
+        let ink: Color = isDark ? Color.white.opacity(0.88) : Color.black.opacity(0.82)
         Button {
             store.showBuildQueueSheet = true
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "square.stack.3d.down.right")
-                if store.pendingQueueCount > 0 {
+            if store.pendingQueueCount > 0 {
+                HStack(spacing: 4) {
+                    Image(systemName: "square.stack.3d.down.right")
+                        .foregroundStyle(ink)
                     Text("\(store.pendingQueueCount)")
                         .font(AppFont.code(11, weight: .bold))
-                        .foregroundStyle(store.accentPalette.color)
+                        .foregroundStyle(store.accentPalette.resolvedColor(for: store.resolvedColorScheme))
                 }
+            } else {
+                Label("批量队列", systemImage: "square.stack.3d.down.right")
             }
         }
+        .id("toolbar-queue-\(store.resolvedColorScheme)-\(store.pendingQueueCount > 0)")
         .help("打开多任务批量打包队列 (⌘⇧Q)")
     }
 }
@@ -534,6 +595,8 @@ private struct CachedTabRootView: View {
                 BuildHistoryView(store: store, project: store.selectedProject)
             case .ipaInspector:
                 IPAInspectorView(store: store)
+            case .devices:
+                DeviceWorkbenchView(store: store)
             case .signingAssets:
                 SigningAssetsView(store: store)
             case .distribute:
@@ -547,8 +610,9 @@ private struct CachedTabRootView: View {
         .environment(\.appGlassIntensity, store.glassIntensity)
         .environment(\.appAccentPalette, store.accentPalette)
         .font(AppFont.body)
-        .accentColor(store.accentPalette.color)
-        .preferredColorScheme(store.themeMode.preferredColorScheme)
+        .accentColor(store.accentPalette.resolvedColor(for: store.resolvedColorScheme))
+        .environment(\.colorScheme, store.resolvedColorScheme)
+        .preferredColorScheme(store.resolvedColorScheme)
     }
 }
 

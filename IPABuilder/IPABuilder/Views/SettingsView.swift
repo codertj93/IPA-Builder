@@ -112,8 +112,18 @@ struct SettingsView: View {
                                 SettingsToggleRow(
                                     icon: "menubar.rectangle",
                                     title: "顶部菜单栏微型控制台",
-                                    subtitle: "切回 Xcode 时在系统菜单栏实时查看构建阶段、快捷开打与拷贝产物",
+                                    subtitle: "切回 Xcode 时在系统菜单栏实时查看构建阶段、快捷触发打包与获取产物",
                                     isOn: $store.showMenuBarExtra
+                                )
+
+                                Divider()
+                                    .padding(.horizontal, 12)
+
+                                SettingsToggleRow(
+                                    icon: "eye.slash",
+                                    title: "演示 / 录屏隐私遮蔽（默认关闭）",
+                                    subtitle: "仅在共享屏幕或录制教程时按需开启（快捷键 ⌘⇧P），自动脱敏真机名称与 UDID 显示",
+                                    isOn: $store.presentationPrivacyMode
                                 )
                             }
                             .background(
@@ -203,7 +213,7 @@ struct SettingsView: View {
                             Button {
                                 store.exportTeamConfig(redactSecrets: redactSecretsOnExport)
                             } label: {
-                                Label("导出团队配置", systemImage: "square.and.arrow.up")
+                                Label("导出分发与机器人配置", systemImage: "square.and.arrow.up")
                                     .foregroundStyle(.primary)
                             }
                             .buttonStyle(.bordered)
@@ -214,7 +224,7 @@ struct SettingsView: View {
                             Button {
                                 store.importTeamConfig()
                             } label: {
-                                Label("导入团队配置", systemImage: "square.and.arrow.down")
+                                Label("导入分发与机器人配置", systemImage: "square.and.arrow.down")
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(store.accentPalette.color)
@@ -283,6 +293,9 @@ struct SettingsView: View {
                     }
                 }
 
+                // 3.5 本地命令行 CLI 与 URL Scheme 集成
+                CLIIntegrationSettingsCard(store: store)
+
                 // 4. 关于
                 SurfaceCard {
                     HStack(spacing: 14) {
@@ -341,7 +354,9 @@ struct SettingsView: View {
     private func themeCard(mode: AppThemeMode) -> some View {
         let isSelected = store.themeMode == mode
         return Button {
-            withAnimation(.easeInOut(duration: 0.2)) {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
                 store.themeMode = mode
             }
         } label: {
@@ -604,8 +619,8 @@ struct SettingsView: View {
     }
 
     private var appVersionLabel: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "9"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "10"
         return "v\(short) (\(build))"
     }
 

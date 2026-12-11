@@ -14,6 +14,7 @@ struct WindowBackdropView: View, Equatable {
     let accentPalette: AppAccentPalette
     let customImagePath: String?
     var isFlowAnimated: Bool = true
+    var resolvedColorScheme: ColorScheme = .dark
 
     static func == (lhs: WindowBackdropView, rhs: WindowBackdropView) -> Bool {
         lhs.style == rhs.style
@@ -21,10 +22,13 @@ struct WindowBackdropView: View, Equatable {
             && lhs.accentPalette == rhs.accentPalette
             && lhs.customImagePath == rhs.customImagePath
             && lhs.isFlowAnimated == rhs.isFlowAnimated
+            && lhs.resolvedColorScheme == rhs.resolvedColorScheme
     }
 
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorScheme) private var envColorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var colorScheme: ColorScheme { resolvedColorScheme }
 
     /// 旗舰静帧工作室壁纸「曜石暖瓷」默认 0% GPU 零动态重绘；
     /// 仅 3 套流光风格（极光丝绸 / 深海折光 / 暮色流岚）在用户显式开启流光动画时启动 24fps 轻量流光，避免 60Hz 反复重算全窗毛玻璃

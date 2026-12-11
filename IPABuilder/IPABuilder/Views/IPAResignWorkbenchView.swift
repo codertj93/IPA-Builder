@@ -13,6 +13,9 @@ struct IPAResignWorkbenchView: View {
     @State private var scanError: String? = nil
 
     @State private var selectedIdentitySHA1: String = ""
+    @State private var useExternalP12: Bool = false
+    @State private var externalP12Path: String = ""
+    @State private var externalP12Password: String = ""
     @State private var selectedProfileUUID: String = ""
     @State private var extensionProfileUUIDs: [String: String] = [:]
 
@@ -20,6 +23,10 @@ struct IPAResignWorkbenchView: View {
     @State private var overrideDisplayName: String = ""
     @State private var overrideVersion: String = ""
     @State private var overrideBuildNumber: String = ""
+    @State private var removeExtensionsAndWatch: Bool = false
+    @State private var removeUISupportedDevices: Bool = false
+    @State private var enableFileSharing: Bool = false
+    @State private var customAppIconPNGPath: String = ""
     @State private var showMetadataOverrides = false
 
     @State private var preflight: IPAResignPreflightResult? = nil
@@ -72,6 +79,9 @@ struct IPAResignWorkbenchView: View {
             }
         }
         .onChange(of: selectedIdentitySHA1) { _, _ in runPreflight() }
+        .onChange(of: useExternalP12) { _, _ in runPreflight() }
+        .onChange(of: externalP12Path) { _, _ in runPreflight() }
+        .onChange(of: removeExtensionsAndWatch) { _, _ in runPreflight() }
         .onChange(of: selectedProfileUUID) { _, _ in runPreflight() }
         .onChange(of: overrideBundleID) { _, _ in runPreflight() }
         .onChange(of: extensionProfileUUIDs) { _, _ in runPreflight() }
@@ -92,8 +102,8 @@ struct IPAResignWorkbenchView: View {
         SurfaceCard(padding: 18) {
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeaderRow(
-                    title: "第一步 · 选择待重签的 IPA 安装包",
-                    subtitle: "支持拖入任意 .ipa，或直接选取当前体检包 / 最近历史产物，5 秒原生重签免重编",
+                    title: "第 1 步 · 选择待重签的 IPA 安装包",
+                    subtitle: "支持拖入任意 .ipa，或直接选取当前体检包与历史产物，无需重新编译源码即可替换签名",
                     icon: "signature"
                 ) {
                     HStack(spacing: 8) {
@@ -140,6 +150,12 @@ struct IPAResignWorkbenchView: View {
                                     .font(AppFont.sectionTitle)
                                 StatusPill(text: "v\(summary.version) (\(summary.buildNumber))", tint: .secondary)
                                 StatusPill(text: summary.formattedFileSize, tint: .blue)
+                                if summary.cryptStatus != .unknown {
+                                    StatusPill(
+                                        text: summary.cryptStatus == .fairPlayEncrypted ? "App Store 加密 · 不可重签" : "未加密 · 可重签",
+                                        tint: summary.cryptStatus == .fairPlayEncrypted ? .red : .green
+                                    )
+                                }
                                 if !summary.extensions.isEmpty {
                                     StatusPill(text: "\(summary.extensions.count) 个扩展", tint: .purple)
                                 }
@@ -216,8 +232,8 @@ struct IPAResignWorkbenchView: View {
         SurfaceCard(padding: 18) {
             VStack(alignment: .leading, spacing: 14) {
                 SectionHeaderRow(
-                    title: "第二步 · 指定签名证书与描述文件",
-                    subtitle: "自动核验证书 SHA-1 指纹是否包含在描述文件授权列表中，杜绝重签后无法安装",
+                    title: "第 2 步 · 指定签名证书与描述文件",
+                    subtitle: "自动核验证书 SHA-1 指纹是否包含在描述文件授权列表中，避免重签后无法安装",
                     icon: "checkmark.seal.fill"
                 ) {
                     HStack(spacing: 8) {
@@ -244,18 +260,55 @@ struct IPAResignWorkbenchView: View {
 
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 12) {
-                        Text("签名证书")
+                        Text("证书来源")
                             .font(AppFont.bodyMedium)
                             .frame(width: 82, alignment: .leading)
-                        Picker("", selection: $selectedIdentitySHA1) {
-                            Text("请选择本机有效代码签名证书...").tag("")
-                            ForEach(store.localSigningIdentities) { cert in
-                                Text("\(cert.name) (\(cert.sha1.prefix(8)))").tag(cert.sha1)
-                            }
+                        Picker("", selection: $useExternalP12) {
+                            Text("本机钥匙串证书").tag(false)
+                            Text("独立 .p12 文件（临时隔离钥匙串）").tag(true)
                         }
                         .labelsHidden()
-                        .pickerStyle(.menu)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .pickerStyle(.segmented)
+                        .fixedSize()
+                        Spacer()
+                    }
+
+                    if useExternalP12 {
+                        HStack(spacing: 12) {
+                            Text(".p12 证书")
+                                .font(AppFont.bodyMedium)
+                                .frame(width: 82, alignment: .leading)
+                            TextField("选择企业或开发 .p12 证书路径...", text: $externalP12Path)
+                                .textFieldStyle(.roundedBorder)
+                                .font(AppFont.monoSmall)
+                            Button("选择 .p12") {
+                                chooseExternalP12()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        HStack(spacing: 12) {
+                            Text(".p12 密码")
+                                .font(AppFont.bodyMedium)
+                                .frame(width: 82, alignment: .leading)
+                            SecureField("输入 .p12 导入密码（留空表示无密码）", text: $externalP12Password)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    } else {
+                        HStack(spacing: 12) {
+                            Text("签名证书")
+                                .font(AppFont.bodyMedium)
+                                .frame(width: 82, alignment: .leading)
+                            Picker("", selection: $selectedIdentitySHA1) {
+                                Text("请选择本机有效代码签名证书...").tag("")
+                                ForEach(store.localSigningIdentities) { cert in
+                                    Text("\(cert.name) (\(cert.sha1.prefix(8)))").tag(cert.sha1)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
 
                     HStack(spacing: 12) {
@@ -354,7 +407,7 @@ struct IPAResignWorkbenchView: View {
                             HStack(spacing: 8) {
                                 Image(systemName: "checkmark.shield.fill")
                                     .foregroundStyle(.green)
-                                Text("证书公钥与描述文件密码学校验通过，可安全执行深度重签。")
+                                Text("证书公钥与描述文件校验通过，可以执行重签名。")
                                     .font(AppFont.secondary)
                                     .foregroundStyle(.green)
                                 Spacer()
@@ -382,6 +435,61 @@ struct IPAResignWorkbenchView: View {
                                 .strokeBorder(Color.green.opacity(0.24), lineWidth: AppStroke.hairline)
                         )
                     }
+                }
+
+                // 联动所有已连接物理真机：逐台核验所选描述文件白名单是否已登记对应 UDID，杜绝重签完才发现装不上
+                if let profile = selectedProfile,
+                   (profile.profileType == .development || profile.profileType == .adHoc),
+                   !profile.provisionedDeviceUDIDs.isEmpty,
+                   !store.deviceHub.availableDevices.isEmpty {
+                    let connected = store.deviceHub.availableDevices
+                    let unauthorized = connected.filter { !profile.containsDeviceUDID($0.udid) }
+                    let allAuthorized = unauthorized.isEmpty
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 9) {
+                            Image(systemName: allAuthorized ? "iphone.and.arrow.forward" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(allAuthorized ? .green : .orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                if connected.count == 1, let dev = connected.first {
+                                    Text(allAuthorized
+                                         ? "当前已连接真机「\(dev.name)」已登记在此描述文件中，重签后可直接安装。"
+                                         : "当前已连接真机「\(dev.name)」未在此描述文件白名单内，重签后无法安装到该设备。")
+                                        .font(AppFont.caption)
+                                        .foregroundStyle(allAuthorized ? .green : .orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                } else {
+                                    Text(allAuthorized
+                                         ? "全部 \(connected.count) 台已连接真机均已登记在此描述文件中，重签后均可直接安装。"
+                                         : "已连接 \(connected.count) 台真机，其中 \(unauthorized.count) 台未在此描述文件白名单内（\(unauthorized.map(\.name).joined(separator: "、"))）。")
+                                        .font(AppFont.caption)
+                                        .foregroundStyle(allAuthorized ? .green : .orange)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            Spacer(minLength: 6)
+                            if let firstMissing = unauthorized.first {
+                                Button {
+                                    let text = unauthorized.count == 1
+                                        ? firstMissing.udid
+                                        : unauthorized.map { "\($0.name): \($0.udid)" }.joined(separator: "\n")
+                                    ClipboardHelper.copy(text)
+                                    store.showToast(unauthorized.count == 1 ? "已复制真机完整 UDID" : "已复制 \(unauthorized.count) 台未授权真机 UDID")
+                                } label: {
+                                    Label(unauthorized.count == 1 ? "复制真机 UDID" : "复制未授权 UDID", systemImage: "doc.on.doc")
+                                        .font(AppFont.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background((allAuthorized ? Color.green : Color.orange).opacity(0.08), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                            .strokeBorder((allAuthorized ? Color.green : Color.orange).opacity(0.24), lineWidth: AppStroke.hairline)
+                    )
                 }
             }
         }
@@ -430,15 +538,47 @@ struct IPAResignWorkbenchView: View {
                                 .font(AppFont.monoSmall)
                         }
                     }
+
+                    Divider().padding(.vertical, 2)
+
+                    SettingsToggleRow(
+                        title: "移除嵌套 PlugIns 与 Watch 扩展",
+                        subtitle: "单描述文件企业重签或测试重签推荐开启，避免嵌套扩展缺少独立描述文件导致安装失败",
+                        isOn: $removeExtensionsAndWatch
+                    )
+                    SettingsToggleRow(
+                        title: "开启文件共享（UIFileSharingEnabled）",
+                        subtitle: "允许在 Finder / 「文件」App 中直接访问该 App 的 Documents 沙盒目录",
+                        isOn: $enableFileSharing
+                    )
+                    SettingsToggleRow(
+                        title: "移除 UISupportedDevices 机型限制",
+                        subtitle: "移除旧包中写死的机型白名单，适配更多测试真机安装",
+                        isOn: $removeUISupportedDevices
+                    )
+
+                    HStack(spacing: 8) {
+                        Text("替换 AppIcon PNG（可选）")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("留空保持原图标", text: $customAppIconPNGPath)
+                            .textFieldStyle(.roundedBorder)
+                            .font(AppFont.monoSmall)
+                        Button("选择 PNG") {
+                            chooseCustomIconPNG()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "slider.horizontal.3")
                         .foregroundStyle(store.accentPalette.color)
-                    Text("可选：覆写 Bundle ID / 应用名称 / 版本号")
+                    Text("可选：覆写元信息与高级重签能力（移除扩展 / 共享沙盒 / 换图标）")
                         .font(AppFont.bodyMedium)
                     Spacer()
-                    if !overrideBundleID.isEmpty || !overrideDisplayName.isEmpty || !overrideVersion.isEmpty || !overrideBuildNumber.isEmpty {
+                    if !overrideBundleID.isEmpty || !overrideDisplayName.isEmpty || !overrideVersion.isEmpty || !overrideBuildNumber.isEmpty || removeExtensionsAndWatch || enableFileSharing || removeUISupportedDevices || !customAppIconPNGPath.isEmpty {
                         StatusPill(text: "已启用覆写", tint: .accentColor)
                     }
                 }
@@ -453,7 +593,7 @@ struct IPAResignWorkbenchView: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
                     Button {
-                        startResign(summary: summary)
+                        startResign(summary: summary, installAfterResign: false)
                     } label: {
                         HStack(spacing: 7) {
                             if isResigning {
@@ -461,7 +601,7 @@ struct IPAResignWorkbenchView: View {
                             } else {
                                 Image(systemName: "checkmark.seal.fill")
                             }
-                            Text(isResigning ? "正在递归重签并严格验签..." : "开始深度重签")
+                            Text(isResigning ? "正在递归签名并验签..." : "开始重签名")
                                 .font(AppFont.ui(13.5, weight: .semibold))
                         }
                         .padding(.horizontal, 10)
@@ -469,11 +609,19 @@ struct IPAResignWorkbenchView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-                    .disabled(isResigning || preflight?.canResign != true)
+                    .disabled(isResigning || !canTriggerResign)
 
-                    Text("产物自动输出至沙盒目录 Resigned/，绝不覆盖原始 IPA")
-                        .font(AppFont.captionRegular)
-                        .foregroundStyle(.secondary)
+                    if let dev = activeOnlineDevice, selectedProfile?.profileType != .appStore {
+                        Button {
+                            startResign(summary: summary, installAfterResign: true)
+                        } label: {
+                            Label("重签并直装至「\(DeviceHubService.displayName(for: dev, privacyMode: store.presentationPrivacyMode))」", systemImage: "iphone.and.arrow.forward")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                        .disabled(isResigning || !canTriggerResign)
+                    }
+
                     Spacer()
                 }
 
@@ -649,6 +797,8 @@ struct IPAResignWorkbenchView: View {
         let identity = selectedIdentity
         let profile = selectedProfile
         let bid = overrideBundleID
+        let p12Mode = useExternalP12
+        let stripExt = removeExtensionsAndWatch
 
         preflightTask = Task {
             let result = await IPAResignService.preflightCheck(
@@ -656,15 +806,33 @@ struct IPAResignWorkbenchView: View {
                 signingIdentity: identity,
                 mainProfile: profile,
                 overrideBundleID: bid,
-                extensionProfiles: extMap
+                extensionProfiles: extMap,
+                usingExternalP12: p12Mode,
+                removeExtensionsAndWatch: stripExt
             )
             guard !Task.isCancelled else { return }
             self.preflight = result
         }
     }
 
-    private func startResign(summary: IPAResignBundleSummary) {
-        guard let identity = selectedIdentity, let profile = selectedProfile else { return }
+    private var activeOnlineDevice: ConnectedIOSDevice? {
+        if let primary = store.deviceHub.primaryDevice, primary.isAvailableNow {
+            return primary
+        }
+        return store.deviceHub.availableDevices.first
+    }
+
+    private var canTriggerResign: Bool {
+        guard preflight?.canResign == true, selectedProfile != nil else { return false }
+        if useExternalP12 {
+            return !externalP12Path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return selectedIdentity != nil
+    }
+
+    private func startResign(summary: IPAResignBundleSummary, installAfterResign: Bool = false) {
+        guard let profile = selectedProfile else { return }
+        if !useExternalP12 && selectedIdentity == nil { return }
         isResigning = true
         resignError = nil
         resignResult = nil
@@ -686,13 +854,19 @@ struct IPAResignWorkbenchView: View {
         let req = IPAResignRequest(
             sourceIPAPath: summary.sourceIPAPath,
             outputIPAPath: outPath,
-            signingIdentity: identity,
+            signingIdentity: useExternalP12 ? nil : selectedIdentity,
+            p12FilePath: useExternalP12 ? externalP12Path : nil,
+            p12Password: useExternalP12 ? externalP12Password : nil,
             mainProfile: profile,
             extensionProfiles: extMap,
             overrideBundleID: overrideBundleID,
             overrideDisplayName: overrideDisplayName,
             overrideVersion: overrideVersion,
-            overrideBuildNumber: overrideBuildNumber
+            overrideBuildNumber: overrideBuildNumber,
+            removeExtensionsAndWatch: removeExtensionsAndWatch,
+            removeUISupportedDevices: removeUISupportedDevices,
+            enableFileSharing: enableFileSharing,
+            customAppIconPNGPath: customAppIconPNGPath.isEmpty ? nil : customAppIconPNGPath
         )
 
         Task {
@@ -706,11 +880,42 @@ struct IPAResignWorkbenchView: View {
                 self.resignResult = res
                 self.store.fileAvailability.setKnown(true, forPath: res.outputIPAPath)
                 self.store.showToast("✅ 重签成功：\(res.fileName)")
+                if installAfterResign, let dev = self.activeOnlineDevice {
+                    self.resignLogs.append("📲 正在安装重签产物至真机「\(dev.name)」...")
+                    let installRes = await self.store.installIPA(res.outputIPAPath, to: dev)
+                    self.resignLogs.append(installRes.0 ? "✅ 真机安装成功：\(installRes.1)" : "❌ 真机安装失败：\(installRes.1)")
+                    self.store.showToast(installRes.1, isError: !installRes.0)
+                    if !installRes.0 {
+                        self.resignError = "重签已成功，但直装真机失败：\(installRes.1)"
+                    }
+                }
             } catch {
                 self.isResigning = false
                 self.resignError = error.localizedDescription
                 self.store.showToast("重签失败：\(error.localizedDescription)", isError: true)
             }
+        }
+    }
+
+    private func chooseExternalP12() {
+        let panel = NSOpenPanel()
+        panel.title = "选择独立 .p12 签名证书文件"
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            externalP12Path = url.path
+        }
+    }
+
+    private func chooseCustomIconPNG() {
+        let panel = NSOpenPanel()
+        panel.title = "选择替换用 AppIcon PNG 图片"
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [.png]
+        if panel.runModal() == .OK, let url = panel.url {
+            customAppIconPNGPath = url.path
         }
     }
 

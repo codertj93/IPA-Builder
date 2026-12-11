@@ -791,6 +791,15 @@ struct BuildHistoryView: View {
                             .controlSize(.small)
 
                             Button {
+                                store.exportDeliveryBundle(for: record)
+                            } label: {
+                                Label("交付包 .zip", systemImage: "shippingbox.and.arrow.backward")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("打包 5 件套（IPA + dSYM + 更新日志 + 构建清单 + 安装指南）")
+
+                            Button {
                                 installTarget = DeviceInstallTarget(
                                     ipaPath: ipa,
                                     displayName: record.ipaFileName,
@@ -853,7 +862,7 @@ struct BuildHistoryView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .help("带入 IPA 深度重签工作台，5 秒更换证书与描述文件免重编")
+                            .help("带入 IPA 重签名工作台，无需重新编译即可更换证书与描述文件")
 
                             if store.previousSucceededRecord(before: record) != nil {
                                 Button {

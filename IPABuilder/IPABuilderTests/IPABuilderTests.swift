@@ -1458,6 +1458,52 @@ final class IPABuilderTests: XCTestCase {
             demoStore.buildHistory = [latest, r2, r3]
         }
 
+        // 注入纯合成物理真机与 IPA 体检仪 2.0 演示数据（100% 脱离本机磁盘与真实设备隐私）
+        let showcaseDevice = ConnectedIOSDevice(
+            identifier: "SHOWCASE-DEV-001",
+            udid: "00008140-001A2B3C4D5E6F70",
+            name: "QA iPhone 16 Pro",
+            model: "iPhone 16 Pro",
+            osVersion: "18.5",
+            transport: "wired",
+            isAvailableNow: true,
+            productType: "iPhone17,1",
+            osBuildVersion: "22F76",
+            cpuArchitecture: "arm64e",
+            storageCapacityBytes: 256_000_000_000,
+            ecid: "0x001A2B3C4D5E6F",
+            serialNumber: "C39DEMO12345",
+            biometrics: "Face ID",
+            pairingState: "paired",
+            ddiServicesAvailable: true
+        )
+        demoStore.deviceHub.devices = [showcaseDevice]
+        demoStore.deviceHub.selectedDeviceID = showcaseDevice.id
+        demoStore.deviceHub.hasCompletedInitialScan = true
+        demoStore.deviceHub.isDeviceLocked = false
+        demoStore.deviceHub.installedApps = [
+            DeviceInstalledApp(bundleIdentifier: "com.cloudnotes.ios", name: "CloudNotes", version: "2.4.0", buildNumber: "108", isDeveloperApp: true, isRemovable: true)
+        ]
+        demoStore.deviceHub.installedProfiles = [
+            DeviceProvisioningProfileItem(uuid: "11111111-2222-3333-4444-555555555555", name: "CloudNotes Development", teamName: "CloudNotes Inc.", expirationDate: Date().addingTimeInterval(86400 * 319))
+        ]
+        if var insp = demoStore.ipaInspection {
+            var deep = IPADeepAnalysisReport()
+            deep.healthScore = 96
+            deep.binaryAudit = IPABinaryAuditInfo(cryptStatus: .decrypted, linkedSystemDylibCount: 28, linkedThirdPartyDylibs: ["Alamofire.framework", "Kingfisher.framework"])
+            deep.privacyManifest = IPAPrivacyManifestReport(hasMainManifest: true, declaredTracking: false, trackingDomains: [], accessedAPITypes: ["偏好存储 (UserDefaults) [CA92.1]", "文件时间戳 (FileTimestamp) [C617.1]"], collectedDataTypes: [], sdkManifestNames: ["Alamofire", "Kingfisher"])
+            deep.preSubmissionChecklist = [
+                IPAPreSubmissionCheckItem(key: "arch", title: "真机二进制架构纯净（arm64）", guidelineRef: "ITMS-90087", passed: true, detail: "未发现模拟器切片残留"),
+                IPAPreSubmissionCheckItem(key: "privacy", title: "PrivacyInfo.xcprivacy 隐私清单就绪", guidelineRef: "ITMS-91053", passed: true, detail: "已声明 2 项受限 API 原因"),
+                IPAPreSubmissionCheckItem(key: "secrets", title: "客户端零明文高危密钥", guidelineRef: "Security Guard", passed: true, detail: "未扫描到明文私钥或 AccessKey")
+            ]
+            insp.deepAnalysis = deep
+            if !insp.provisionedUDIDs.contains(showcaseDevice.udid) {
+                insp.provisionedUDIDs.insert(showcaseDevice.udid, at: 0)
+            }
+            demoStore.ipaInspection = insp
+        }
+
         // 1. 工程概览（白天 · 霜白毛玻璃）
         demoStore.selectedTab = .overview
         demoStore.themeMode = .light
@@ -1507,7 +1553,7 @@ final class IPABuilderTests: XCTestCase {
         demoStore.activeBuildProjectID = nil
         demoStore.buildQueue = []
 
-        // 5. IPA 静态体检仪（白天）
+        // 5. IPA 静态体检仪 2.0（白天）
         demoStore.selectedTab = .ipaInspector
         demoStore.themeMode = .light
         try renderShowcaseScreenshot(
@@ -1516,7 +1562,31 @@ final class IPABuilderTests: XCTestCase {
             outputPath: "\(assetsDir)/screenshot_inspector_light.png"
         )
 
-        // 6. 外观主题与流光壁纸设置（白天）
+        // 6. 真机工作台（夜间）
+        demoStore.selectedTab = .devices
+        demoStore.themeMode = .dark
+        try renderShowcaseScreenshot(
+            view: ShowcaseWindowFrame(store: demoStore, colorScheme: .dark),
+            appearance: NSAppearance(named: .darkAqua)!,
+            outputPath: "\(assetsDir)/screenshot_devices_dark.png"
+        )
+
+        // 7. 小白 3 步打包向导（白天）
+        if let pid = demoStore.selectedProjectID {
+            demoStore.updateProject(pid) { $0.workbenchMode = .wizard }
+        }
+        demoStore.selectedTab = .build
+        demoStore.themeMode = .light
+        try renderShowcaseScreenshot(
+            view: ShowcaseWindowFrame(store: demoStore, colorScheme: .light),
+            appearance: NSAppearance(named: .aqua)!,
+            outputPath: "\(assetsDir)/screenshot_wizard_light.png"
+        )
+        if let pid = demoStore.selectedProjectID {
+            demoStore.updateProject(pid) { $0.workbenchMode = .expert }
+        }
+
+        // 8. 外观主题与流光壁纸设置（白天）
         demoStore.selectedTab = .settings
         demoStore.themeMode = .light
         demoStore.toolchainInfo.managedVaultPath = "/Users/dev/Library/Application Support/IPABuilder/Archives"
@@ -4221,7 +4291,8 @@ private struct ShowcaseWindowFrame: View {
                 intensity: store.glassIntensity,
                 accentPalette: store.accentPalette,
                 customImagePath: store.customBackdropPath,
-                isFlowAnimated: false
+                isFlowAnimated: false,
+                resolvedColorScheme: colorScheme
             )
 
             HStack(spacing: 0) {
@@ -4299,6 +4370,8 @@ private struct ShowcaseWindowFrame: View {
                             SigningAssetsView(store: store)
                         case .ipaInspector:
                             IPAInspectorView(store: store)
+                        case .devices:
+                            DeviceWorkbenchView(store: store)
                         case .distribute:
                             DistributionAndBotsView(store: store, project: store.selectedProject, initialSection: distributeSection)
                         case .settings:

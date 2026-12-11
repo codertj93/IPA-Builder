@@ -104,6 +104,7 @@ nonisolated enum KeychainService {
             case .pgyer: return d.pgyerAPIKey.isEmpty
             case .firIm: return d.firAPIToken.isEmpty
             case .customHTTP: return !d.customAuthHeaderName.isEmpty && d.customAuthHeaderValue.isEmpty
+            case .s3OTA: return d.s3SecretAccessKey.isEmpty
             case .testFlight: return false
             }
         })
@@ -159,6 +160,14 @@ nonisolated enum KeychainService {
             if !copy.customAuthHeaderValue.isEmpty {
                 secrets["\(prefix).customAuthHeaderValue"] = copy.customAuthHeaderValue
                 copy.customAuthHeaderValue = ""
+            }
+            if !copy.s3AccessKeyID.isEmpty {
+                secrets["\(prefix).s3AccessKeyID"] = copy.s3AccessKeyID
+                copy.s3AccessKeyID = ""
+            }
+            if !copy.s3SecretAccessKey.isEmpty {
+                secrets["\(prefix).s3SecretAccessKey"] = copy.s3SecretAccessKey
+                copy.s3SecretAccessKey = ""
             }
             return copy
         }
@@ -222,6 +231,8 @@ nonisolated enum KeychainService {
             if copy.pgyerPassword.isEmpty, let v = secrets["\(prefix).pgyerPassword"] { copy.pgyerPassword = v }
             if copy.firAPIToken.isEmpty, let v = secrets["\(prefix).firAPIToken"] { copy.firAPIToken = v }
             if copy.customAuthHeaderValue.isEmpty, let v = secrets["\(prefix).customAuthHeaderValue"] { copy.customAuthHeaderValue = v }
+            if copy.s3AccessKeyID.isEmpty, let v = secrets["\(prefix).s3AccessKeyID"] { copy.s3AccessKeyID = v }
+            if copy.s3SecretAccessKey.isEmpty, let v = secrets["\(prefix).s3SecretAccessKey"] { copy.s3SecretAccessKey = v }
             return copy
         }
 

@@ -58,16 +58,46 @@ struct BuildWorkbenchView: View {
             VStack(spacing: 0) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        compactGitAndPresetsCard
+                        // v1.2.0 双模式工作台切换栏（新手 3 步向导 ↔ 专家全参数配方）
+                        HStack(spacing: 10) {
+                            Picker("", selection: Binding(
+                                get: { project.workbenchMode },
+                                set: { mode in store.updateProject(project.id) { $0.workbenchMode = mode } }
+                            )) {
+                                ForEach(BuildWorkbenchMode.allCases) { mode in
+                                    Label(mode.title, systemImage: mode.iconName).tag(mode)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .fixedSize()
 
-                        if !nonTypeBlockers.isEmpty {
-                            readinessBlockedBanner
+                            Spacer(minLength: 4)
+
+                            if project.environmentTag != .none {
+                                StatusPill(text: project.environmentTag.shortBadge, tint: project.environmentTag.swiftUIColor)
+                            }
                         }
 
-                        packagingTypeSelectorCard
-                        coreBuildAndSigningCard
-                        distributionAndBotCard
-                        changelogAndAdvancedCard
+                        if project.workbenchMode == .wizard {
+                            BuildWizardView(
+                                store: store,
+                                project: project,
+                                readiness: readiness,
+                                availabilities: availabilities
+                            )
+                        } else {
+                            compactGitAndPresetsCard
+
+                            if !nonTypeBlockers.isEmpty {
+                                readinessBlockedBanner
+                            }
+
+                            packagingTypeSelectorCard
+                            coreBuildAndSigningCard
+                            distributionAndBotCard
+                            changelogAndAdvancedCard
+                        }
                     }
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -1471,6 +1501,9 @@ struct BuildWorkbenchView: View {
                         }
                         .padding(.top, 8)
 
+                        BuildGovernancePanelView(store: store, project: project)
+                        Divider()
+
                         VStack(spacing: 0) {
                             if project.selectedPackagingType == .development {
                                 SettingsToggleRow(
@@ -1880,6 +1913,22 @@ struct BuildWorkbenchView: View {
                     BuildStageTimelineBar(timings: store.currentStageTimings, compact: true)
                 }
 
+                if isBuildContextForCurrentProject,
+                   let rec = store.latestBuildRecord,
+                   rec.status == .succeeded,
+                   !rec.buildTimingTopTasks.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("编译耗时剖析 Top \(min(5, rec.buildTimingTopTasks.count))（-showBuildTimingSummary）")
+                            .font(AppFont.caption)
+                            .foregroundStyle(.secondary)
+                        FlowLayout(spacing: 6) {
+                            ForEach(rec.buildTimingTopTasks.prefix(5)) { item in
+                                StatusPill(text: "\(item.taskName) · \(item.formattedDuration)", tint: .indigo)
+                            }
+                        }
+                    }
+                }
+
                 if let err = store.latestBuildError, scopedBuildStatus == .failed {
                     let structured = store.latestBuildDiagnostics.isEmpty
                         ? BuildDiagnosticService.analyze(
@@ -1888,13 +1937,35 @@ struct BuildWorkbenchView: View {
                             failedStage: store.currentBuildStage
                         )
                         : store.latestBuildDiagnostics
-                    BuildDiagnosticsPanel(
-                        diagnostics: structured,
-                        fallbackErrorText: err,
-                        project: project,
-                        store: store,
-                        quickActionTitle: quickActionTitle
-                    )
+                    VStack(alignment: .leading, spacing: 8) {
+                        BuildDiagnosticsPanel(
+                            diagnostics: structured,
+                            fallbackErrorText: err,
+                            project: project,
+                            store: store,
+                            quickActionTitle: quickActionTitle
+                        )
+                        HStack {
+                            Button {
+                                let bundle = BuildGovernanceService.buildAIDiagnosticBundle(
+                                    projectName: project.displayTitle,
+                                    techStack: scan?.dependencyStatus.techStack ?? .nativeIOS,
+                                    stage: store.currentBuildStage,
+                                    errorSummary: err,
+                                    diagnostics: structured,
+                                    logTail: store.logStore.lines.suffix(60).map(\.text)
+                                )
+                                ClipboardHelper.copy(bundle)
+                                store.showToast("已复制脱敏 AI 排障上下文，可直接粘贴给 AI 助手定位")
+                            } label: {
+                                Label("一键复制 AI 脱敏排障包", systemImage: "sparkles.rectangle.stack")
+                                    .font(AppFont.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            Spacer()
+                        }
+                    }
                 }
             }
         }

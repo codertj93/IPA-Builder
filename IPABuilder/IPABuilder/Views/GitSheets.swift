@@ -219,6 +219,8 @@ struct GitBranchSwitcherSheet: View {
         }
         .padding(22)
         .frame(width: 580)
+        .environment(\.colorScheme, store.resolvedColorScheme)
+        .preferredColorScheme(store.resolvedColorScheme)
         .task {
             await reload(fetchRemote: false)
         }
@@ -560,6 +562,8 @@ struct PreBuildGitAlertSheet: View {
         }
         .padding(22)
         .frame(width: 540)
+        .environment(\.colorScheme, store.resolvedColorScheme)
+        .preferredColorScheme(store.resolvedColorScheme)
     }
 
     private func alertCard<Action: View>(

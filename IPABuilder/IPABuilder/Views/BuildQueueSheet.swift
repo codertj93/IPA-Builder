@@ -195,6 +195,8 @@ struct BuildQueueSheet: View {
         .padding(22)
         .frame(width: 640, height: 500)
         .background(Color(nsColor: .windowBackgroundColor))
+        .environment(\.colorScheme, store.resolvedColorScheme)
+        .preferredColorScheme(store.resolvedColorScheme)
         .onAppear {
             selectedProjectID = store.selectedProjectID ?? store.projects.first?.id
             if let proj = targetProject {

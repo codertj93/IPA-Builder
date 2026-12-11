@@ -10,6 +10,35 @@ nonisolated struct ConnectedIOSDevice: Identifiable, Sendable, Hashable {
     var transport: String         // wired / localNetwork / unknown
     var isAvailableNow: Bool      // connected / tunnel ready vs paired-offline
     var developerModeDisabled: Bool = false
+    var productType: String = ""
+    var osBuildVersion: String = ""
+    var cpuArchitecture: String = ""
+    var storageCapacityBytes: Int64 = 0
+    var ecid: String = ""
+    var serialNumber: String = ""
+    var biometrics: String = ""
+    var pairingState: String = ""
+    var ddiServicesAvailable: Bool = false
+    var isSystemReadOnly: Bool = true
+
+    var transportLabel: String {
+        if transport == "wired" { return "USB 有线" }
+        if transport == "localNetwork" { return "Wi-Fi 无线" }
+        return isAvailableNow ? "已连接" : "离线"
+    }
+
+    var formattedStorageCapacity: String {
+        guard storageCapacityBytes > 0 else { return "" }
+        let gb = Double(storageCapacityBytes) / 1_000_000_000.0
+        let standardBuckets: [Double] = [16, 32, 64, 128, 256, 512, 1024, 2048]
+        if let nearest = standardBuckets.min(by: { abs($0 - gb) < abs($1 - gb) }), abs(nearest - gb) / nearest < 0.15 {
+            if nearest >= 1024 {
+                return "\(Int(nearest / 1024)) TB"
+            }
+            return "\(Int(nearest)) GB"
+        }
+        return ByteCountFormatter.string(fromByteCount: storageCapacityBytes, countStyle: .decimal)
+    }
 
     var displaySubtitle: String {
         var parts: [String] = []
@@ -73,40 +102,122 @@ nonisolated enum DeviceInstallService {
             let identifier = (dev["identifier"] as? String) ?? ""
             guard !identifier.isEmpty else { continue }
 
-            // 同时兼容 Xcode 27+ 新版 properties 与 Xcode 15-26 旧版字段
+            // 完整兼容 Xcode 27.2 正式版（properties.connection.state / hardware / software / state）、
+            // Xcode 27 测试版（properties.device）与 Xcode 15-26 经典字段
             let props = dev["properties"] as? [String: Any]
-            let hw = (props?["hardware"] as? [String: Any]) ?? (dev["hardwareProperties"] as? [String: Any]) ?? [:]
-            let dp = (props?["device"] as? [String: Any]) ?? (dev["deviceProperties"] as? [String: Any]) ?? [:]
-            let cp = (props?["connection"] as? [String: Any]) ?? (dev["connectionProperties"] as? [String: Any]) ?? [:]
+            let propsHW = (props?["hardware"] as? [String: Any]) ?? [:]
+            let propsDevice = (props?["device"] as? [String: Any]) ?? [:]
+            let propsSoftware = (props?["software"] as? [String: Any]) ?? [:]
+            let propsState = (props?["state"] as? [String: Any]) ?? [:]
+            let propsConn = (props?["connection"] as? [String: Any]) ?? [:]
+
+            let legacyHW = (dev["hardwareProperties"] as? [String: Any]) ?? [:]
+            let legacyDP = (dev["deviceProperties"] as? [String: Any]) ?? [:]
+            let legacyCP = (dev["connectionProperties"] as? [String: Any]) ?? [:]
 
             // 彻底排除 Xcode 27 devicectl 一并返回的 iOS Simulator（真机 IPA 无法安装至模拟器）
-            let reality = (hw["reality"] as? String ?? "").lowercased()
+            let reality = ((propsHW["reality"] as? String) ?? (legacyHW["reality"] as? String) ?? "").lowercased()
             let visibility = (dev["visibilityClass"] as? String ?? "").lowercased()
-            let transportRaw = (cp["transportType"] as? String ?? "")
+            let transportRaw = (propsConn["transportType"] as? String) ?? (legacyCP["transportType"] as? String) ?? ""
             if reality == "simulated" || visibility == "simulators" || transportRaw.lowercased() == "samemachine" {
                 continue
             }
 
-            let platform = (hw["platform"] as? String ?? "").lowercased()
-            let deviceType = (hw["deviceType"] as? String ?? "").lowercased()
+            let platform = ((propsHW["platform"] as? String) ?? (legacyHW["platform"] as? String) ?? "").lowercased()
+            let deviceType = ((propsHW["deviceType"] as? String) ?? (legacyHW["deviceType"] as? String) ?? "").lowercased()
             let isIOS = platform.contains("ios") || deviceType.contains("iphone") || deviceType.contains("ipad")
             guard isIOS else { continue }
 
-            let name = (dp["name"] as? String) ?? (hw["marketingName"] as? String) ?? "iOS Device"
-            let model = (hw["marketingName"] as? String) ?? (hw["productType"] as? String) ?? ""
-            let osVersion = (dp["osVersionNumber"] as? String) ?? ""
-            let udid = (hw["udid"] as? String) ?? identifier
-            let tunnelState = (cp["tunnelState"] as? String ?? "").lowercased()
-            let pairingState = (cp["pairingState"] as? String ?? "").lowercased()
-            let devModeStatus = (dp["developerModeStatus"] as? String ?? "").lowercased()
+            let model = (propsHW["marketingName"] as? String)
+                ?? (legacyHW["marketingName"] as? String)
+                ?? (propsHW["productType"] as? String)
+                ?? (legacyHW["productType"] as? String)
+                ?? ""
+            let name = (legacyDP["name"] as? String)
+                ?? (propsDevice["name"] as? String)
+                ?? (propsState["name"] as? String)
+                ?? (model.isEmpty ? "iOS Device" : model)
+            let osVersion = (legacyDP["osVersionNumber"] as? String)
+                ?? (propsDevice["osVersionNumber"] as? String)
+                ?? (propsSoftware["osVersionNumber"] as? String)
+                ?? ""
+            // 关键修复：Xcode 27 的 properties.hardware 不含 udid，必须优先读取 hardwareProperties.udid
+            let udid = (legacyHW["udid"] as? String)
+                ?? (propsHW["udid"] as? String)
+                ?? identifier
 
-            let availableNow = tunnelState == "connected"
-                || transportRaw == "wired"
-                || (transportRaw == "localNetwork" && tunnelState != "unavailable" && tunnelState != "disconnected")
+            // 关键修复：Xcode 27 在 properties.connection 中使用 "state"，而旧字段使用 "tunnelState"
+            let tunnelState = (
+                (propsConn["state"] as? String)
+                    ?? (propsConn["tunnelState"] as? String)
+                    ?? (legacyCP["tunnelState"] as? String)
+                    ?? ""
+            ).lowercased()
+            let pairingState = ((propsConn["pairingState"] as? String) ?? (legacyCP["pairingState"] as? String) ?? "").lowercased()
+            let devModeStatus = (
+                (legacyDP["developerModeStatus"] as? String)
+                    ?? (propsDevice["developerModeStatus"] as? String)
+                    ?? (propsState["developerModeStatus"] as? String)
+                    ?? ""
+            ).lowercased()
+
+            let isExplicitlyOffline = tunnelState == "unavailable" || tunnelState == "disconnected"
+            let availableNow: Bool
+            if tunnelState == "connected" {
+                availableNow = true
+            } else if isExplicitlyOffline {
+                availableNow = false
+            } else {
+                // 兼容早期 devicectl 无 state/tunnelState 字段的回退判定
+                availableNow = transportRaw == "wired" && pairingState != "unpaired"
+            }
 
             if pairingState == "unpaired" && !availableNow {
                 continue
             }
+
+            let productType = (propsHW["productType"] as? String)
+                ?? (legacyHW["productType"] as? String)
+                ?? ""
+            let osBuildVersion = (legacyDP["osBuildUpdate"] as? String)
+                ?? (propsDevice["osBuildUpdate"] as? String)
+                ?? ((propsSoftware["osBuildVersions"] as? [String])?.first)
+                ?? ""
+            let cpuDict = (propsHW["cpuType"] as? [String: Any]) ?? (legacyHW["cpuType"] as? [String: Any])
+            let cpuArchitecture = (cpuDict?["name"] as? String) ?? ""
+            let storageCapacityBytes: Int64 = {
+                if let n = propsHW["internalStorageCapacity"] as? Int64 { return n }
+                if let n = propsHW["internalStorageCapacity"] as? Int { return Int64(n) }
+                if let n = propsHW["internalStorageCapacity"] as? Double { return Int64(n) }
+                if let n = legacyHW["internalStorageCapacity"] as? Int64 { return n }
+                if let n = legacyHW["internalStorageCapacity"] as? Int { return Int64(n) }
+                if let n = legacyHW["internalStorageCapacity"] as? Double { return Int64(n) }
+                return 0
+            }()
+            let ecid: String = {
+                let raw = propsHW["ecid"] ?? legacyHW["ecid"]
+                if let num = raw as? Int64 { return String(format: "0x%llX", num) }
+                if let num = raw as? UInt64 { return String(format: "0x%llX", num) }
+                if let num = raw as? Int { return String(format: "0x%llX", Int64(num)) }
+                if let str = raw as? String { return str }
+                return ""
+            }()
+            let serialNumber = (propsHW["serialNumber"] as? String)
+                ?? (legacyHW["serialNumber"] as? String)
+                ?? ""
+            let biometrics: String = {
+                if let bioList = propsHW["supportedBiometrics"] as? [String], !bioList.isEmpty {
+                    let joined = bioList.joined(separator: ", ").lowercased()
+                    if joined.contains("face") { return "Face ID" }
+                    if joined.contains("touch") || joined.contains("pearl") { return joined.contains("pearl") ? "Face ID" : "Touch ID" }
+                    return bioList.joined(separator: " / ")
+                }
+                return ""
+            }()
+            let ddiReady = (legacyDP["ddiServicesAvailable"] as? Bool)
+                ?? (propsDevice["ddiServicesAvailable"] as? Bool)
+                ?? ((propsState["preparednessState"] as? String)?.lowercased() == "ready")
+            let rootWritable = (legacyDP["rootFileSystemIsWritable"] as? Bool) ?? false
 
             parsed.append(ConnectedIOSDevice(
                 identifier: identifier,
@@ -116,7 +227,17 @@ nonisolated enum DeviceInstallService {
                 osVersion: osVersion,
                 transport: transportRaw,
                 isAvailableNow: availableNow,
-                developerModeDisabled: devModeStatus == "disabled"
+                developerModeDisabled: devModeStatus == "disabled",
+                productType: productType,
+                osBuildVersion: osBuildVersion,
+                cpuArchitecture: cpuArchitecture,
+                storageCapacityBytes: storageCapacityBytes,
+                ecid: ecid,
+                serialNumber: serialNumber,
+                biometrics: biometrics,
+                pairingState: pairingState,
+                ddiServicesAvailable: ddiReady,
+                isSystemReadOnly: !rootWritable
             ))
         }
 
@@ -233,8 +354,11 @@ nonisolated enum DeviceInstallService {
             }
         }
         if let policy, !policy.isEnterpriseAllDevices {
-            let udidUpper = device.udid.uppercased()
-            if !policy.provisionedUDIDs.contains(udidUpper) {
+            let udidTrimmed = device.udid.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isAuthorized = policy.provisionedUDIDs.contains {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(udidTrimmed) == .orderedSame
+            }
+            if !isAuthorized {
                 return DeviceInstallEligibility(
                     canInstall: false,
                     badgeText: "UDID 未授权",

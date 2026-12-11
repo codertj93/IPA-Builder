@@ -22,17 +22,9 @@ struct ProjectOverviewView: View {
             VStack(alignment: .leading, spacing: 18) {
                 if let scan = project.lastScan {
                     heroHeaderCard(scan: scan)
-
-                    LazyVGrid(
-                        columns: [
-                            GridItem(.flexible(), spacing: 18, alignment: .top),
-                            GridItem(.flexible(), spacing: 18, alignment: .top)
-                        ],
-                        spacing: 18
-                    ) {
-                        readinessAndSigningCard(scan: scan)
-                        projectStructureAndEcosystemCard(scan: scan)
-                    }
+                    overviewMetricsStripCard(scan: scan)
+                    readinessAndSigningCard(scan: scan)
+                    projectStructureAndEcosystemCard(scan: scan)
 
                     if scan.entitlements.hasAnyDiscoverableConfig || scan.infoPlist.hasAnyDiscoverableConfig {
                         dynamicCapabilitiesAndPlistCard(scan: scan)
@@ -240,13 +232,53 @@ struct ProjectOverviewView: View {
         }
     }
 
-    // MARK: - Card 1: 动态就绪度诊断与签名详情
+    // MARK: - 4-Column Symmetrical KPI Strip
+
+    private func overviewMetricsStripCard(scan: ProjectScanResult) -> some View {
+        let dep = scan.dependencyStatus
+        return LazyVGrid(
+            columns: [
+                GridItem(.flexible(), spacing: 14),
+                GridItem(.flexible(), spacing: 14),
+                GridItem(.flexible(), spacing: 14),
+                GridItem(.flexible(), spacing: 14)
+            ],
+            spacing: 14
+        ) {
+            overviewBentoMetricTile(
+                label: "Schemes",
+                value: "\(scan.primarySchemes.count)",
+                badge: scan.configurations.contains(where: { $0.lowercased().contains("release") }) ? "Release 就绪" : "\(scan.configurations.count) 配置",
+                tint: store.accentPalette.readableForeground(for: colorScheme)
+            )
+            overviewBentoMetricTile(
+                label: "Targets",
+                value: "\(max(1, scan.targets.count))",
+                badge: !scan.extensionTargets.isEmpty ? "含 \(scan.extensionTargets.count) 扩展" : (scan.targets.count > 1 ? "多 Target" : "主应用"),
+                tint: colorScheme == .dark ? Color(red: 0.72, green: 0.62, blue: 1.0) : .indigo
+            )
+            overviewBentoMetricTile(
+                label: "CocoaPods",
+                value: dep.usesCocoaPods ? "\(dep.podCount)" : "—",
+                badge: dep.usesCocoaPods ? (dep.cocoaPodsHealth == .healthy ? "已同步" : "待更新") : "未集成",
+                tint: dep.usesCocoaPods ? (dep.cocoaPodsHealth == .healthy ? .green : .orange) : .secondary
+            )
+            overviewBentoMetricTile(
+                label: "SwiftPM",
+                value: dep.usesSPM ? "\(max(1, dep.spmPackageNames.count))" : "—",
+                badge: dep.usesSPM ? "Package.resolved" : "未集成",
+                tint: dep.usesSPM ? .orange : .secondary
+            )
+        }
+    }
+
+    // MARK: - Card 1: 动态就绪度诊断与签名详情（全宽对称布局，零空缺留白）
 
     private func readinessAndSigningCard(scan: ProjectScanResult) -> some View {
         let validProfiles = scan.matchedProfiles.filter { !$0.isExpired }
 
         return SurfaceCard {
-            VStack(alignment: .leading, spacing: 13) {
+            VStack(alignment: .leading, spacing: 14) {
                 SectionHeaderRow(
                     title: "打包就绪度与签名状态",
                     subtitle: "依赖与签名环境体检，点击描述文件可查看详情",
@@ -257,7 +289,13 @@ struct ProjectOverviewView: View {
 
                 Divider()
 
-                VStack(spacing: 8) {
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 10),
+                        GridItem(.flexible(), spacing: 10)
+                    ],
+                    spacing: 10
+                ) {
                     ForEach(readiness.items) { item in
                         HStack(alignment: .top, spacing: 10) {
                             StudioStatusMedallion(severity: item.severity, size: 22)
@@ -283,7 +321,8 @@ struct ProjectOverviewView: View {
                                 .disabled(store.repairingProjectIDs.contains(project.id))
                             }
                         }
-                        .padding(10)
+                        .padding(11)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .background {
                             ZStack {
                                 if colorScheme == .light {
@@ -359,8 +398,14 @@ struct ProjectOverviewView: View {
                 }
 
                 if !scan.matchedProfiles.isEmpty {
-                    VStack(alignment: .leading, spacing: 5) {
-                        ForEach(scan.matchedProfiles.prefix(4)) { prof in
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 10),
+                            GridItem(.flexible(), spacing: 10)
+                        ],
+                        spacing: 8
+                    ) {
+                        ForEach(scan.matchedProfiles.prefix(6)) { prof in
                             Button {
                                 inspectingProfile = prof
                             } label: {
@@ -385,7 +430,7 @@ struct ProjectOverviewView: View {
                                         .foregroundStyle(.tertiary)
                                 }
                                 .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
+                                .padding(.vertical, 7.5)
                                 .hoverHighlight(cornerRadius: AppRadius.input)
                                 .background(
                                     ElevatedInnerWellBackground(cornerRadius: AppRadius.input)
@@ -405,73 +450,50 @@ struct ProjectOverviewView: View {
         }
     }
 
-    // MARK: - Card 2: 工程编译结构与已集成生态
+    // MARK: - Card 2: 工程编译结构与已集成生态（全宽对称排布，彻底消除右侧空洞）
 
     private func projectStructureAndEcosystemCard(scan: ProjectScanResult) -> some View {
         let dep = scan.dependencyStatus
 
         return SurfaceCard {
-            VStack(alignment: .leading, spacing: 13) {
+            VStack(alignment: .leading, spacing: 14) {
                 SectionHeaderRow(
                     title: "工程结构与已集成生态",
-                    subtitle: "Schemes、配置环境、依赖组件与扩展 Target",
+                    subtitle: "Schemes、构建配置、依赖管理与扩展组件明细",
                     icon: "square.stack.3d.up.fill"
                 )
 
                 Divider()
 
-                // V2 旗舰 2×2 Bento 指标卡（所有数字严格来自真实工程扫描结果）
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: 10),
-                        GridItem(.flexible(), spacing: 10)
-                    ],
-                    spacing: 10
-                ) {
-                    overviewBentoMetricTile(
-                        label: "Schemes",
-                        value: "\(scan.primarySchemes.count)",
-                        badge: scan.configurations.contains(where: { $0.lowercased().contains("release") }) ? "Release 就绪" : "\(scan.configurations.count) 配置",
-                        tint: store.accentPalette.readableForeground(for: colorScheme)
-                    )
-                    overviewBentoMetricTile(
-                        label: "Targets",
-                        value: "\(max(1, scan.targets.count))",
-                        badge: !scan.extensionTargets.isEmpty ? "含 \(scan.extensionTargets.count) 扩展" : (scan.targets.count > 1 ? "多 Target" : "主应用"),
-                        tint: colorScheme == .dark ? Color(red: 0.72, green: 0.62, blue: 1.0) : .indigo
-                    )
-                    overviewBentoMetricTile(
-                        label: "CocoaPods",
-                        value: dep.usesCocoaPods ? "\(dep.podCount)" : "—",
-                        badge: dep.usesCocoaPods ? (dep.cocoaPodsHealth == .healthy ? "已同步" : "待更新") : "未集成",
-                        tint: dep.usesCocoaPods ? (dep.cocoaPodsHealth == .healthy ? .green : .orange) : .secondary
-                    )
-                    overviewBentoMetricTile(
-                        label: "SwiftPM",
-                        value: dep.usesSPM ? "\(max(1, dep.spmPackageNames.count))" : "—",
-                        badge: dep.usesSPM ? "Package.resolved" : "未集成",
-                        tint: dep.usesSPM ? .orange : .secondary
-                    )
-                }
-
-                if !scan.primarySchemes.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("主工程 Schemes")
-                            .font(AppFont.caption)
-                            .foregroundStyle(.secondary)
-                        FlowChipWrap(items: scan.primarySchemes) { s in
-                            StatusPill(text: s, icon: "hammer", tint: .teal)
+                // 对称双列：主工程 Schemes 与 Build Configurations 并排对齐
+                if !scan.primarySchemes.isEmpty || !scan.configurations.isEmpty {
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 18, alignment: .top),
+                            GridItem(.flexible(), spacing: 18, alignment: .top)
+                        ],
+                        spacing: 12
+                    ) {
+                        if !scan.primarySchemes.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("主工程 Schemes")
+                                    .font(AppFont.caption)
+                                    .foregroundStyle(.secondary)
+                                FlowChipWrap(items: scan.primarySchemes) { s in
+                                    StatusPill(text: s, icon: "hammer", tint: .teal)
+                                }
+                            }
                         }
-                    }
-                }
 
-                if !scan.configurations.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Build Configurations")
-                            .font(AppFont.caption)
-                            .foregroundStyle(.secondary)
-                        FlowChipWrap(items: scan.configurations) { cfg in
-                            StatusPill(text: cfg, icon: "gearshape", tint: cfg.lowercased().contains("release") ? .indigo : .blue)
+                        if !scan.configurations.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Build Configurations")
+                                    .font(AppFont.caption)
+                                    .foregroundStyle(.secondary)
+                                FlowChipWrap(items: scan.configurations) { cfg in
+                                    StatusPill(text: cfg, icon: "gearshape", tint: cfg.lowercased().contains("release") ? .indigo : .blue)
+                                }
+                            }
                         }
                     }
                 }
@@ -503,7 +525,7 @@ struct ProjectOverviewView: View {
                 if dep.hasAnyEcosystemIntegration || !scan.discoveredP8Paths.isEmpty {
                     Divider()
 
-                    VStack(alignment: .leading, spacing: 9) {
+                    VStack(alignment: .leading, spacing: 10) {
                         Text("已识别依赖与集成组件")
                             .font(AppFont.caption)
                             .foregroundStyle(.secondary)
@@ -556,28 +578,6 @@ struct ProjectOverviewView: View {
                             }
                         }
 
-                        if !dep.localFrameworks.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("本地嵌入 Frameworks / SDKs (\(dep.localFrameworks.count))")
-                                    .font(AppFont.caption)
-                                    .foregroundStyle(.secondary)
-                                FlowChipWrap(items: Array(dep.localFrameworks.prefix(12))) { fw in
-                                    StatusPill(text: fw, tint: .secondary)
-                                }
-                            }
-                        }
-
-                        if !dep.spmPackageNames.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("Swift Packages (\(dep.spmPackageNames.count))")
-                                    .font(AppFont.caption)
-                                    .foregroundStyle(.secondary)
-                                FlowChipWrap(items: Array(dep.spmPackageNames.prefix(10))) { pkg in
-                                    StatusPill(text: pkg, tint: .blue)
-                                }
-                            }
-                        }
-
                         if !dep.fastlaneLanes.isEmpty {
                             HStack(spacing: 6) {
                                 Text("Fastlane Lanes:")
@@ -588,23 +588,48 @@ struct ProjectOverviewView: View {
                                     .lineLimit(1)
                             }
                         }
+
+                        if !dep.spmPackageNames.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Swift Packages (\(dep.spmPackageNames.count))")
+                                    .font(AppFont.caption)
+                                    .foregroundStyle(.secondary)
+                                FlowChipWrap(items: Array(dep.spmPackageNames.prefix(16))) { pkg in
+                                    StatusPill(text: pkg, tint: .blue)
+                                }
+                            }
+                        }
+
+                        if !dep.localFrameworks.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("本地嵌入 Frameworks / SDKs (\(dep.localFrameworks.count))")
+                                    .font(AppFont.caption)
+                                    .foregroundStyle(.secondary)
+                                FlowChipWrap(items: Array(dep.localFrameworks.prefix(16))) { fw in
+                                    StatusPill(text: fw, tint: .secondary)
+                                }
+                            }
+                        }
                     }
                 }
 
                 if !scan.extensionTargets.isEmpty {
                     Divider()
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("已识别 App Extensions / 伴生 Target (\(scan.extensionTargets.count))")
+                        Text("App Extensions / 伴生 Target (\(scan.extensionTargets.count))")
                             .font(AppFont.caption)
                             .foregroundStyle(.secondary)
 
-                        VStack(spacing: 6) {
+                        LazyVGrid(
+                            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                            spacing: 8
+                        ) {
                             ForEach(scan.extensionTargets) { ext in
                                 HStack(spacing: 8) {
                                     Image(systemName: "puzzlepiece.extension.fill")
                                         .font(.system(size: 12))
                                         .foregroundStyle(.blue)
-                                    VStack(alignment: .leading, spacing: 1) {
+                                    VStack(alignment: .leading, spacing: 1.5) {
                                         HStack(spacing: 6) {
                                             Text(ext.name)
                                                 .font(AppFont.bodyMedium)
@@ -617,13 +642,11 @@ struct ProjectOverviewView: View {
                                             .lineLimit(1)
                                             .truncationMode(.middle)
                                     }
-                                    Spacer()
+                                    Spacer(minLength: 0)
                                 }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .background(
-                                    ElevatedInnerWellBackground(cornerRadius: AppRadius.input)
-                                )
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(ElevatedInnerWellBackground(cornerRadius: AppRadius.input))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
                                         .strokeBorder(colorScheme == .light ? Color(red: 0.08, green: 0.15, blue: 0.30).opacity(0.11) : Color.primary.opacity(0.07), lineWidth: AppStroke.hairline)

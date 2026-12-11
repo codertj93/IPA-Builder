@@ -19,6 +19,8 @@ nonisolated struct IPAResignBundleSummary: Sendable, Hashable {
     var extensions: [IPAResignExtensionTarget]
     var frameworkCount: Int
     var dylibCount: Int
+    var cryptStatus: IPACryptStatus = .unknown
+    var hasWatchApp: Bool = false
 
     var formattedFileSize: String {
         ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
@@ -37,13 +39,21 @@ nonisolated struct IPAResignPreflightResult: Sendable, Hashable {
 nonisolated struct IPAResignRequest: Sendable {
     var sourceIPAPath: String
     var outputIPAPath: String
-    var signingIdentity: SigningIdentityInfo
+    var signingIdentity: SigningIdentityInfo?
+    var p12FilePath: String? = nil
+    var p12Password: String? = nil
     var mainProfile: ProvisioningProfileInfo
     var extensionProfiles: [String: ProvisioningProfileInfo] = [:]
     var overrideBundleID: String? = nil
     var overrideDisplayName: String? = nil
     var overrideVersion: String? = nil
     var overrideBuildNumber: String? = nil
+    // v1.2.0 高级重签选项
+    var removeExtensionsAndWatch: Bool = false
+    var removeUISupportedDevices: Bool = false
+    var enableFileSharing: Bool = false
+    var customAppIconPNGPath: String? = nil
+    var injectDylibPaths: [String] = []
 }
 
 nonisolated struct IPAResignResult: Sendable, Hashable {
@@ -120,6 +130,18 @@ nonisolated enum IPAResignService {
         let extensions = discoverExtensions(in: appURL)
         let fwCount = countBundles(in: appURL.appendingPathComponent("Frameworks"), suffix: ".framework")
         let dylibCount = countFiles(in: appURL.appendingPathComponent("Frameworks"), suffix: ".dylib")
+        let hasWatch = fm.fileExists(atPath: appURL.appendingPathComponent("Watch").path)
+
+        var cryptStatus: IPACryptStatus = .unknown
+        if let execName = plist["CFBundleExecutable"] as? String, !execName.isEmpty {
+            let execPath = appURL.appendingPathComponent(execName).path
+            if fm.fileExists(atPath: execPath) {
+                let otool = await ShellRunner.run(executable: "/usr/bin/otool", arguments: ["-l", execPath])
+                if otool.succeeded {
+                    cryptStatus = IPAInspectorDeepAnalyzer.parseOtoolCryptID(stdout: otool.stdout)
+                }
+            }
+        }
 
         return IPAResignBundleSummary(
             sourceIPAPath: ipaPath,
@@ -131,22 +153,36 @@ nonisolated enum IPAResignService {
             buildNumber: buildNum,
             extensions: extensions,
             frameworkCount: fwCount,
-            dylibCount: dylibCount
+            dylibCount: dylibCount,
+            cryptStatus: cryptStatus,
+            hasWatchApp: hasWatch
         )
     }
 
-    /// 前置密码学校验：确认所选证书 SHA-1 真实存在于目标 .mobileprovision 的 DeveloperCertificates 中，且未过期
+    /// 前置密码学校验：含 FairPlay 加密拦截 + 证书 SHA-1 与描述文件匹配 + Bundle ID / 扩展校验
     static func preflightCheck(
         summary: IPAResignBundleSummary,
         signingIdentity: SigningIdentityInfo?,
         mainProfile: ProvisioningProfileInfo?,
         overrideBundleID: String?,
-        extensionProfiles: [String: ProvisioningProfileInfo]
+        extensionProfiles: [String: ProvisioningProfileInfo],
+        usingExternalP12: Bool = false,
+        removeExtensionsAndWatch: Bool = false
     ) async -> IPAResignPreflightResult {
-        guard let identity = signingIdentity else {
+        if summary.cryptStatus == .fairPlayEncrypted {
             return IPAResignPreflightResult(
                 canResign: false,
-                blockingReason: "请先选择本机可用的签名证书",
+                blockingReason: "检测到该 IPA 主二进制带有 App Store FairPlay 加密保护 (cryptid=1)，重签后在真机启动会立即闪退。请使用源码构建包、企业包或未加密的开发测试包 (cryptid=0)。",
+                warnings: [],
+                profileCertificateSHA1s: [],
+                exactProfileBundleID: nil,
+                entitlementKeys: []
+            )
+        }
+        if !usingExternalP12 && signingIdentity == nil {
+            return IPAResignPreflightResult(
+                canResign: false,
+                blockingReason: "请先选择本机可用的签名证书，或切换为独立 .p12 证书文件导入模式",
                 warnings: [],
                 profileCertificateSHA1s: [],
                 exactProfileBundleID: nil,
@@ -200,16 +236,18 @@ nonisolated enum IPAResignService {
         let entKeys = entDict.keys.sorted()
         let exactBundleID = extractExactBundleID(fromAppIDPattern: profile.appIDPattern)
 
-        let targetIdentitySHA1 = identity.sha1.uppercased().replacingOccurrences(of: " ", with: "")
-        if !certSHA1s.isEmpty && !certSHA1s.contains(targetIdentitySHA1) {
-            return IPAResignPreflightResult(
-                canResign: false,
-                blockingReason: "证书不匹配：所选证书未包含在「\(profile.name)」授权证书列表中（重签后真机将拒绝安装）",
-                warnings: [],
-                profileCertificateSHA1s: certSHA1s,
-                exactProfileBundleID: exactBundleID,
-                entitlementKeys: entKeys
-            )
+        if let identity = signingIdentity, !usingExternalP12 {
+            let targetIdentitySHA1 = identity.sha1.uppercased().replacingOccurrences(of: " ", with: "")
+            if !certSHA1s.isEmpty && !certSHA1s.contains(targetIdentitySHA1) {
+                return IPAResignPreflightResult(
+                    canResign: false,
+                    blockingReason: "证书不匹配：所选证书未包含在「\(profile.name)」授权证书列表中（重签后真机将拒绝安装）",
+                    warnings: [],
+                    profileCertificateSHA1s: certSHA1s,
+                    exactProfileBundleID: exactBundleID,
+                    entitlementKeys: entKeys
+                )
+            }
         }
 
         var warnings: [String] = []
@@ -237,20 +275,22 @@ nonisolated enum IPAResignService {
             warnings.append("目标描述文件为 App Store / TestFlight 类型，重签产物仅可用于提交审核，无法直接侧载到真机。")
         }
 
-        for ext in summary.extensions {
-            if let extProf = extensionProfiles[ext.relativePath] {
-                if extProf.isExpired {
-                    return IPAResignPreflightResult(
-                        canResign: false,
-                        blockingReason: "扩展「\(ext.name)」绑定的描述文件已过期",
-                        warnings: warnings,
-                        profileCertificateSHA1s: certSHA1s,
-                        exactProfileBundleID: exactBundleID,
-                        entitlementKeys: entKeys
-                    )
+        if !removeExtensionsAndWatch {
+            for ext in summary.extensions {
+                if let extProf = extensionProfiles[ext.relativePath] {
+                    if extProf.isExpired {
+                        return IPAResignPreflightResult(
+                            canResign: false,
+                            blockingReason: "扩展「\(ext.name)」绑定的描述文件已过期",
+                            warnings: warnings,
+                            profileCertificateSHA1s: certSHA1s,
+                            exactProfileBundleID: exactBundleID,
+                            entitlementKeys: entKeys
+                        )
+                    }
+                } else {
+                    warnings.append("检测到扩展「\(ext.name)」(\(ext.bundleIdentifier)) 未单独指定描述文件；若非通配符 Profile 建议开启「移除 PlugIns/Watch 扩展」。")
                 }
-            } else {
-                warnings.append("检测到扩展「\(ext.name)」(\(ext.bundleIdentifier)) 未单独指定描述文件，将回退使用主描述文件签名（若非通配符 Profile 可能导致安装失败）。")
             }
         }
 
@@ -275,12 +315,15 @@ nonisolated enum IPAResignService {
 
         onLog("🔍 正在剖析目标 IPA 与核验签名合法性...")
         let summary = try await inspectBundle(at: request.sourceIPAPath)
+        let usingExternalP12 = !(request.p12FilePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let preflight = await preflightCheck(
             summary: summary,
             signingIdentity: request.signingIdentity,
             mainProfile: request.mainProfile,
             overrideBundleID: request.overrideBundleID,
-            extensionProfiles: request.extensionProfiles
+            extensionProfiles: request.extensionProfiles,
+            usingExternalP12: usingExternalP12,
+            removeExtensionsAndWatch: request.removeExtensionsAndWatch
         )
         if !preflight.canResign {
             throw IPAResignError.preflightBlocked(preflight.blockingReason ?? "签名配置校验未通过")
@@ -290,6 +333,67 @@ nonisolated enum IPAResignService {
         let workDir = fm.temporaryDirectory.appendingPathComponent("ipabuilder-resign-work-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: workDir) }
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+        // 若采用独立 .p12 导入模式：构建零污染临时隔离 Keychain，用完 defer 立即销毁
+        var tempKeychainPath: String? = nil
+        var signIdentity = request.signingIdentity?.sha1 ?? ""
+        defer {
+            if let kc = tempKeychainPath {
+                // 在独立后台队列异步销毁临时钥匙串，绝不阻塞 Swift 协作线程池
+                DispatchQueue.global(qos: .utility).async {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+                    proc.arguments = ["delete-keychain", kc]
+                    proc.standardOutput = FileHandle.nullDevice
+                    proc.standardError = FileHandle.nullDevice
+                    try? proc.run()
+                    proc.waitUntilExit()
+                    try? FileManager.default.removeItem(atPath: kc)
+                }
+            }
+        }
+
+        if usingExternalP12, let p12Path = request.p12FilePath {
+            onLog("🔐 正在创建临时隔离钥匙串并导入 .p12 证书（完成后自动销毁）...")
+            let kcPath = workDir.appendingPathComponent("ephemeral-\(UUID().uuidString).keychain-db").path
+            let kcPass = UUID().uuidString
+            let createRes = await ShellRunner.run(executable: "/usr/bin/security", arguments: ["create-keychain", "-p", kcPass, kcPath])
+            guard createRes.succeeded else {
+                throw IPAResignError.signingFailed("创建临时钥匙串失败：\(createRes.combinedOutput)")
+            }
+            tempKeychainPath = kcPath
+            _ = await ShellRunner.run(executable: "/usr/bin/security", arguments: ["unlock-keychain", "-p", kcPass, kcPath])
+            _ = await ShellRunner.run(executable: "/usr/bin/security", arguments: ["set-keychain-settings", "-t", "600", "-u", kcPath])
+
+            let importRes = await ShellRunner.run(
+                executable: "/usr/bin/security",
+                arguments: ["import", p12Path, "-k", kcPath, "-P", request.p12Password ?? "", "-T", "/usr/bin/codesign", "-T", "/usr/bin/security"]
+            )
+            guard importRes.succeeded else {
+                throw IPAResignError.signingFailed("导入 .p12 失败（请检查密码是否正确）：\(importRes.combinedOutput)")
+            }
+            _ = await ShellRunner.run(
+                executable: "/usr/bin/security",
+                arguments: ["set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", kcPass, kcPath]
+            )
+
+            let findRes = await ShellRunner.run(
+                executable: "/usr/bin/security",
+                arguments: ["find-identity", "-v", "-p", "codesigning", kcPath]
+            )
+            if let sha1 = extractFirstIdentitySHA1(from: findRes.stdout) {
+                signIdentity = sha1
+                if !preflight.profileCertificateSHA1s.isEmpty && !preflight.profileCertificateSHA1s.contains(sha1.uppercased()) {
+                    throw IPAResignError.preflightBlocked("导入的 .p12 证书 SHA-1 (\(sha1.prefix(8))...) 不在所选描述文件的授权证书列表中。")
+                }
+                onLog("✅ 临时钥匙串已就绪，命中证书指纹：\(sha1.prefix(12))...")
+            } else {
+                throw IPAResignError.signingFailed("未在导入的 .p12 中找到有效的代码签名身份，请确认证书未过期且包含私钥。")
+            }
+        }
+        guard !signIdentity.isEmpty else {
+            throw IPAResignError.preflightBlocked("未指定有效的签名证书身份")
+        }
 
         onLog("📦 正在解包源 IPA：\(summary.fileName)...")
         let unpackRes = await ShellRunner.run(
@@ -303,6 +407,30 @@ nonisolated enum IPAResignService {
             throw IPAResignError.invalidIPA("未在解包目录中找到 Payload/*.app")
         }
         if cancellationBox.isCancelled { throw IPAResignError.cancelled }
+
+        // 高级选项：一键移除 PlugIns 与 Watch 扩展（企业重签 / 个人签高成功率必备）
+        if request.removeExtensionsAndWatch {
+            for folder in ["PlugIns", "Watch", "WatchKit"] {
+                let targetDir = appURL.appendingPathComponent(folder)
+                if fm.fileExists(atPath: targetDir.path) {
+                    try? fm.removeItem(at: targetDir)
+                    onLog("🧹 已按选项移除嵌套目录：\(folder)/")
+                }
+            }
+        }
+
+        // 高级选项：注入用户自带调试 .dylib 到 Frameworks/
+        if !request.injectDylibPaths.isEmpty {
+            let fwDir = appURL.appendingPathComponent("Frameworks")
+            try? fm.createDirectory(at: fwDir, withIntermediateDirectories: true)
+            for dylibPath in request.injectDylibPaths where fm.fileExists(atPath: dylibPath) {
+                let name = URL(fileURLWithPath: dylibPath).lastPathComponent
+                let dest = fwDir.appendingPathComponent(name)
+                try? fm.removeItem(at: dest)
+                try fm.copyItem(atPath: dylibPath, toPath: dest.path)
+                onLog("🧩 已复制用户调试动态库：Frameworks/\(name)")
+            }
+        }
 
         // 应用主 App Info.plist 可选覆写
         let mainPlistURL = appURL.appendingPathComponent("Info.plist")
@@ -333,22 +461,42 @@ nonisolated enum IPAResignService {
             mainPlist["CFBundleVersion"] = trimmedBuild
             onLog("✏️ 更新 Build 号 → \(trimmedBuild)")
         }
+        if request.removeUISupportedDevices {
+            mainPlist.removeValue(forKey: "UISupportedDevices")
+            onLog("✏️ 已移除 UISupportedDevices 机型限制键")
+        }
+        if request.enableFileSharing {
+            mainPlist["UIFileSharingEnabled"] = true
+            mainPlist["LSSupportsOpeningDocumentsInPlace"] = true
+            onLog("✏️ 已开启文件共享（UIFileSharingEnabled = YES）")
+        }
+        if let customIconPath = request.customAppIconPNGPath,
+           !customIconPath.isEmpty,
+           fm.fileExists(atPath: customIconPath) {
+            let replaced = replaceLooseAppIcons(in: appURL, withPNGAt: customIconPath)
+            if replaced > 0 {
+                onLog("🎨 已替换 \(replaced) 个包内 AppIcon PNG 文件")
+            }
+        }
         try writePlistDictionary(mainPlist, to: mainPlistURL)
 
-        // 替换主 App embedded.mobileprovision 并导出合法 Entitlements
+        // 替换主 App embedded.mobileprovision 并导出展开通配符后的合法 Entitlements
         let embeddedProfileURL = appURL.appendingPathComponent("embedded.mobileprovision")
         try? fm.removeItem(at: embeddedProfileURL)
         try fm.copyItem(at: URL(fileURLWithPath: request.mainProfile.filePath), to: embeddedProfileURL)
 
         let mainEntitlementsURL = workDir.appendingPathComponent("main.entitlements.plist")
         guard let mainProfilePlist = await decodeProvisioningProfilePlist(at: request.mainProfile.filePath),
-              let mainEntDict = mainProfilePlist["Entitlements"] as? [String: Any] else {
+              let rawMainEntDict = mainProfilePlist["Entitlements"] as? [String: Any] else {
             throw IPAResignError.signingFailed("无法从主描述文件提取 Entitlements")
         }
+        let teamPrefix = (mainProfilePlist["ApplicationIdentifierPrefix"] as? [String])?.first
+            ?? (mainProfilePlist["TeamIdentifier"] as? [String])?.first
+            ?? request.mainProfile.teamID
+        let mainEntDict = expandWildcardEntitlements(rawMainEntDict, teamPrefix: teamPrefix, bundleID: finalBundleID)
         try writePlistDictionary(mainEntDict, to: mainEntitlementsURL)
 
         var signedCount = 0
-        let signIdentity = request.signingIdentity.sha1
 
         // 1. 递归签名所有嵌套 .dylib 与 .framework（含 PlugIns 内部嵌套库）
         let nestedLibraries = discoverNestedSignables(in: appURL)
@@ -356,51 +504,56 @@ nonisolated enum IPAResignService {
             if cancellationBox.isCancelled { throw IPAResignError.cancelled }
             removeOldCodeSignature(in: libURL)
             onLog("🔏 签名依赖库：\(libURL.lastPathComponent)")
-            let res = await runCodesign(targetPath: libURL.path, identity: signIdentity, entitlementsPath: nil)
+            let res = await runCodesign(targetPath: libURL.path, identity: signIdentity, entitlementsPath: nil, keychainPath: tempKeychainPath)
             guard res.succeeded else {
                 throw IPAResignError.signingFailed("签名依赖库 \(libURL.lastPathComponent) 失败：\(res.combinedOutput)")
             }
             signedCount += 1
         }
 
-        // 2. 签名所有 PlugIns/*.appex 扩展
-        for ext in summary.extensions {
-            if cancellationBox.isCancelled { throw IPAResignError.cancelled }
-            let extURL = appURL.appendingPathComponent(ext.relativePath)
-            guard fm.fileExists(atPath: extURL.path) else { continue }
-            removeOldCodeSignature(in: extURL)
+        // 2. 签名所有保留的 PlugIns/*.appex 扩展
+        if !request.removeExtensionsAndWatch {
+            for ext in summary.extensions {
+                if cancellationBox.isCancelled { throw IPAResignError.cancelled }
+                let extURL = appURL.appendingPathComponent(ext.relativePath)
+                guard fm.fileExists(atPath: extURL.path) else { continue }
+                removeOldCodeSignature(in: extURL)
 
-            // 若主 Bundle ID 已修改且扩展原 Bundle ID 继承自旧前缀，自动同步更新扩展前缀
-            if !trimmedNewBundleID.isEmpty,
-               !originalBundleID.isEmpty,
-               ext.bundleIdentifier.hasPrefix(originalBundleID + ".") {
-                let suffix = String(ext.bundleIdentifier.dropFirst(originalBundleID.count))
-                let extPlistURL = extURL.appendingPathComponent("Info.plist")
-                if var extPlist = readPlistDictionary(at: extPlistURL) {
-                    extPlist["CFBundleIdentifier"] = trimmedNewBundleID + suffix
-                    try writePlistDictionary(extPlist, to: extPlistURL)
+                var extFinalBundleID = ext.bundleIdentifier
+                if !trimmedNewBundleID.isEmpty,
+                   !originalBundleID.isEmpty,
+                   ext.bundleIdentifier.hasPrefix(originalBundleID + ".") {
+                    let suffix = String(ext.bundleIdentifier.dropFirst(originalBundleID.count))
+                    let extPlistURL = extURL.appendingPathComponent("Info.plist")
+                    if var extPlist = readPlistDictionary(at: extPlistURL) {
+                        extFinalBundleID = trimmedNewBundleID + suffix
+                        extPlist["CFBundleIdentifier"] = extFinalBundleID
+                        try writePlistDictionary(extPlist, to: extPlistURL)
+                    }
                 }
-            }
 
-            let chosenExtProfile = request.extensionProfiles[ext.relativePath] ?? request.mainProfile
-            let extEmbedded = extURL.appendingPathComponent("embedded.mobileprovision")
-            try? fm.removeItem(at: extEmbedded)
-            try fm.copyItem(at: URL(fileURLWithPath: chosenExtProfile.filePath), to: extEmbedded)
+                let chosenExtProfile = request.extensionProfiles[ext.relativePath] ?? request.mainProfile
+                let extEmbedded = extURL.appendingPathComponent("embedded.mobileprovision")
+                try? fm.removeItem(at: extEmbedded)
+                try fm.copyItem(at: URL(fileURLWithPath: chosenExtProfile.filePath), to: extEmbedded)
 
-            let extEntURL = workDir.appendingPathComponent("ext-\(UUID().uuidString).entitlements.plist")
-            if let extProfPlist = await decodeProvisioningProfilePlist(at: chosenExtProfile.filePath),
-               let extEntDict = extProfPlist["Entitlements"] as? [String: Any] {
-                try writePlistDictionary(extEntDict, to: extEntURL)
-            } else {
-                try writePlistDictionary(mainEntDict, to: extEntURL)
-            }
+                let extEntURL = workDir.appendingPathComponent("ext-\(UUID().uuidString).entitlements.plist")
+                if let extProfPlist = await decodeProvisioningProfilePlist(at: chosenExtProfile.filePath),
+                   let extEntRaw = extProfPlist["Entitlements"] as? [String: Any] {
+                    let extPrefix = (extProfPlist["ApplicationIdentifierPrefix"] as? [String])?.first ?? teamPrefix
+                    let expandedExt = expandWildcardEntitlements(extEntRaw, teamPrefix: extPrefix, bundleID: extFinalBundleID)
+                    try writePlistDictionary(expandedExt, to: extEntURL)
+                } else {
+                    try writePlistDictionary(mainEntDict, to: extEntURL)
+                }
 
-            onLog("🔏 签名扩展 Target：\(ext.name)")
-            let res = await runCodesign(targetPath: extURL.path, identity: signIdentity, entitlementsPath: extEntURL.path)
-            guard res.succeeded else {
-                throw IPAResignError.signingFailed("签名扩展 \(ext.name) 失败：\(res.combinedOutput)")
+                onLog("🔏 签名扩展 Target：\(ext.name)")
+                let res = await runCodesign(targetPath: extURL.path, identity: signIdentity, entitlementsPath: extEntURL.path, keychainPath: tempKeychainPath)
+                guard res.succeeded else {
+                    throw IPAResignError.signingFailed("签名扩展 \(ext.name) 失败：\(res.combinedOutput)")
+                }
+                signedCount += 1
             }
-            signedCount += 1
         }
 
         // 3. 签名主 .app
@@ -410,7 +563,8 @@ nonisolated enum IPAResignService {
         let mainSignRes = await runCodesign(
             targetPath: appURL.path,
             identity: signIdentity,
-            entitlementsPath: mainEntitlementsURL.path
+            entitlementsPath: mainEntitlementsURL.path,
+            keychainPath: tempKeychainPath
         )
         guard mainSignRes.succeeded else {
             throw IPAResignError.signingFailed("主应用签名失败：\(mainSignRes.combinedOutput)")
@@ -484,6 +638,56 @@ nonisolated enum IPAResignService {
         return stripped
     }
 
+    /// 展开通配符 Entitlements（例如将 `TEAMID.*` 替换为精确 `TEAMID.com.example.app`，防止现代 iOS 启动闪退）
+    static func expandWildcardEntitlements(
+        _ rawEntitlements: [String: Any],
+        teamPrefix: String,
+        bundleID: String
+    ) -> [String: Any] {
+        var result = rawEntitlements
+        let cleanPrefix = teamPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBundle = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPrefix.isEmpty, !cleanBundle.isEmpty else { return result }
+
+        let exactAppID = "\(cleanPrefix).\(cleanBundle)"
+        if let appID = result["application-identifier"] as? String, appID.contains("*") {
+            result["application-identifier"] = exactAppID
+        }
+        if let groups = result["keychain-access-groups"] as? [String] {
+            result["keychain-access-groups"] = groups.map { item in
+                item.contains("*") ? exactAppID : item
+            }
+        }
+        return result
+    }
+
+    static func extractFirstIdentitySHA1(from findIdentityOutput: String) -> String? {
+        for line in findIdentityOutput.split(separator: "\n") {
+            let parts = line.trimmingCharacters(in: .whitespaces).split(whereSeparator: { $0.isWhitespace })
+            if parts.count >= 2 {
+                let candidate = String(parts[1])
+                if candidate.count == 40 && candidate.allSatisfy({ $0.isHexDigit }) {
+                    return candidate.uppercased()
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func replaceLooseAppIcons(in appURL: URL, withPNGAt pngPath: String) -> Int {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(atPath: appURL.path) else { return 0 }
+        var replaced = 0
+        for item in items where item.lowercased().contains("appicon") && item.lowercased().hasSuffix(".png") {
+            let dest = appURL.appendingPathComponent(item)
+            try? fm.removeItem(at: dest)
+            if (try? fm.copyItem(atPath: pngPath, toPath: dest.path)) != nil {
+                replaced += 1
+            }
+        }
+        return replaced
+    }
+
     private static func decodeProvisioningProfilePlist(at path: String) async -> [String: Any]? {
         await ProjectScanner.decodeProvisioningProfilePlist(at: path)
     }
@@ -491,9 +695,13 @@ nonisolated enum IPAResignService {
     private static func runCodesign(
         targetPath: String,
         identity: String,
-        entitlementsPath: String?
+        entitlementsPath: String?,
+        keychainPath: String? = nil
     ) async -> ShellResult {
         var args = ["--force", "--sign", identity, "--timestamp=none"]
+        if let kc = keychainPath, !kc.isEmpty {
+            args.append(contentsOf: ["--keychain", kc])
+        }
         if let entitlementsPath {
             args.append(contentsOf: ["--entitlements", entitlementsPath])
         }

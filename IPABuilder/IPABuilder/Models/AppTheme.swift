@@ -40,22 +40,70 @@ enum AppThemeMode: String, CaseIterable, Identifiable, Codable, Sendable {
         }
     }
 
+    /// 对应的 AppKit NSAppearance（nil 表示跟随系统）
+    var targetNSAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    /// 探测当前 macOS 系统级真实明暗色板（用于将 `.system` 解析为确定性的 `.light` 或 `.dark`）
+    static func detectSystemColorScheme() -> ColorScheme {
+        if let style = UserDefaults.standard.string(forKey: "AppleInterfaceStyle"),
+           style.caseInsensitiveCompare("Dark") == .orderedSame {
+            return .dark
+        }
+        if let app = NSApp, app.appearance == nil {
+            let match = app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+            return match == .darkAqua ? .dark : .light
+        }
+        return .light
+    }
+
+    /// 解析出确定性的 ColorScheme（永不为 nil），彻底消除 macOS 嵌套 NSHostingView 传 nil 回退残留问题
+    func resolveColorScheme(systemScheme: ColorScheme = AppThemeMode.detectSystemColorScheme()) -> ColorScheme {
+        switch self {
+        case .system: return systemScheme
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
     func applyToApplication() {
         guard let app = NSApp else { return }
-        let targetAppearance: NSAppearance?
-        switch self {
-        case .system:
-            targetAppearance = nil
-        case .light:
-            targetAppearance = NSAppearance(named: .aqua)
-        case .dark:
-            targetAppearance = NSAppearance(named: .darkAqua)
-        }
+        let targetAppearance = self.targetNSAppearance
         app.appearance = targetAppearance
-        // macOS 14–27 已知问题：仅改 app.appearance 时，曾被 preferredColorScheme 覆写过的 NSWindow
-        // 在切回「跟随系统 (nil)」时可能残留旧外观；必须同步重置所有窗口的 window.appearance
+        Self.applyAppearanceToAllWindows(app: app, targetAppearance: targetAppearance)
+        // macOS 26/27 Liquid Glass NSToolbar 会在下一帧懒合成标题栏图层，补一帧主线程重绘彻底杜绝白底白字残留
+        DispatchQueue.main.async {
+            guard let appNow = NSApp else { return }
+            Self.applyAppearanceToAllWindows(app: appNow, targetAppearance: targetAppearance)
+        }
+    }
+
+    private static func applyAppearanceToAllWindows(app: NSApplication, targetAppearance: NSAppearance?) {
         for window in app.windows {
             window.appearance = targetAppearance
+            if let rootFrame = window.contentView?.superview {
+                rootFrame.appearance = targetAppearance
+                invalidateSubtree(rootFrame)
+            } else if let content = window.contentView {
+                content.appearance = targetAppearance
+                invalidateSubtree(content)
+            }
+            window.toolbar?.validateVisibleItems()
+            window.invalidateShadow()
+            window.displayIfNeeded()
+        }
+    }
+
+    private static func invalidateSubtree(_ view: NSView) {
+        view.needsLayout = true
+        view.needsDisplay = true
+        for sub in view.subviews {
+            invalidateSubtree(sub)
         }
     }
 }
@@ -127,6 +175,32 @@ nonisolated enum AppAccentPalette: String, CaseIterable, Identifiable, Codable, 
     func readableForeground(for colorScheme: ColorScheme) -> Color {
         let c = colorScheme == .dark ? darkForegroundComponents : lightComponents
         return Color(red: c.r, green: c.g, blue: c.b)
+    }
+
+    /// 按确定性 ColorScheme 返回纯 SwiftUI 强调色（零匿名 NSColor 缓存滞后，主题热切瞬时刷新）
+    func resolvedColor(for colorScheme: ColorScheme) -> Color {
+        let c = colorScheme == .dark ? darkComponents : lightComponents
+        return Color(red: c.r, green: c.g, blue: c.b)
+    }
+
+    /// 按确定性 ColorScheme 返回纯 SwiftUI 次级渐变色
+    func resolvedSecondaryGradientColor(for colorScheme: ColorScheme) -> Color {
+        let pair: (Double, Double, Double) = {
+            switch (self, colorScheme) {
+            case (.oceanBlue, .light):    return (0.08, 0.68, 0.92)
+            case (.oceanBlue, .dark):     return (0.34, 0.90, 1.00)
+            case (.auroraPurple, .light): return (0.68, 0.32, 0.94)
+            case (.auroraPurple, .dark):  return (0.86, 0.62, 1.00)
+            case (.emeraldMint, .light):  return (0.10, 0.74, 0.62)
+            case (.emeraldMint, .dark):   return (0.42, 0.96, 0.84)
+            case (.amberGold, .light):    return (0.96, 0.62, 0.16)
+            case (.amberGold, .dark):     return (1.00, 0.82, 0.44)
+            case (.crimsonRose, .light):  return (0.94, 0.34, 0.50)
+            case (.crimsonRose, .dark):   return (1.00, 0.64, 0.74)
+            @unknown default:             return (0.08, 0.68, 0.92)
+            }
+        }()
+        return Color(red: pair.0, green: pair.1, blue: pair.2)
     }
 
     /// 动态双态系统级强调色：随当前窗口浅色/深色外观自动切换明度，确保任何背景与控件下均清晰锐利

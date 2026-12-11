@@ -45,6 +45,17 @@ nonisolated enum DistributionService {
                 profile: profile,
                 onLog: onLog
             )
+        case .s3OTA:
+            return await S3OTADistributionService.upload(
+                ipaPath: ipaPath,
+                bundleID: bundleID,
+                appName: appName,
+                version: version,
+                buildNumber: buildNumber,
+                changelog: changelog,
+                profile: profile,
+                onLog: onLog
+            )
         case .customHTTP:
             return await uploadToCustomHTTP(
                 ipaPath: ipaPath,

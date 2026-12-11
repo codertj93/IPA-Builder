@@ -2390,6 +2390,7 @@ nonisolated enum ProjectScanner {
             expirationDate: expirationDate,
             profileType: profileType,
             provisionedDeviceCount: devices.count,
+            provisionedDeviceUDIDs: devices,
             filePath: path
         )
         if fileSize >= 0 {

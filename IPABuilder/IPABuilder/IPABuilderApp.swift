@@ -13,6 +13,9 @@ struct IPABuilderApp: App {
         WindowGroup("IPA Builder") {
             ContentView(store: store)
                 .frame(minWidth: 1060, minHeight: 700)
+                .onOpenURL { url in
+                    store.handleIncomingURL(url)
+                }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)
@@ -53,6 +56,25 @@ struct IPABuilderApp: App {
                 Button("多任务批量打包队列...") { store.showBuildQueueSheet = true }
                     .keyboardShortcut("q", modifiers: [.command, .shift])
 
+                Button("真机工作台") { store.openDeviceHub() }
+                    .keyboardShortcut("d", modifiers: [.command, .shift])
+
+                Button(store.presentationPrivacyMode ? "关闭演示隐私模式" : "开启演示隐私模式") {
+                    store.presentationPrivacyMode.toggle()
+                    store.showToast(store.presentationPrivacyMode ? "已开启演示隐私模式（遮蔽设备名与路径）" : "已关闭演示隐私模式")
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+
+                if let pid = store.selectedProjectID {
+                    Button("切换向导 / 专家打包模式") {
+                        store.updateProject(pid) { p in
+                            p.workbenchMode = (p.workbenchMode == .wizard) ? .expert : .wizard
+                        }
+                        store.navigate(to: .build, projectID: pid)
+                    }
+                    .keyboardShortcut("w", modifiers: [.command, .shift])
+                }
+
                 Divider()
 
                 Button("返回上一页") { store.goBack() }
@@ -89,7 +111,11 @@ struct IPABuilderApp: App {
             CommandMenu("外观主题") {
                 ForEach(AppThemeMode.allCases) { mode in
                     Button(mode.title) {
-                        store.themeMode = mode
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) {
+                            store.themeMode = mode
+                        }
                     }
                 }
                 Divider()
@@ -110,14 +136,20 @@ struct IPABuilderApp: App {
             }
         }
 
-        // macOS 顶部菜单栏液态玻璃微型控制台：切回 Xcode 写代码时也能实时看阶段进度、一键开打或快捷拷贝链接
+        // v1.2.0 多态感知菜单栏图标：实时透传打包进度 / TestFlight 云端处理 / 队列 / 过期提醒
         MenuBarExtra(isInserted: $store.showMenuBarExtra) {
             MenuBarConsoleView(store: store)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
         } label: {
             if store.isBuilding {
                 Label("\(Int(store.buildProgress * 100))% · \(store.currentBuildStage.title)", systemImage: "shippingbox.fill")
+            } else if store.ascTracker.activeProcessingCount > 0 {
+                Label("TF 处理中", systemImage: "airplane")
+            } else if store.pendingQueueCount > 0 {
+                Label("队列 \(store.pendingQueueCount)", systemImage: "square.stack.3d.down.right")
             } else {
-                Image(systemName: "shippingbox.fill")
+                Image(systemName: store.expiredProvisioningProfiles.isEmpty ? "shippingbox.fill" : "shippingbox.badge.exclamationmark")
             }
         }
         .menuBarExtraStyle(.window)
@@ -125,7 +157,8 @@ struct IPABuilderApp: App {
         Settings {
             SettingsView(store: store)
                 .frame(width: 680, height: 580)
-                .preferredColorScheme(store.themeMode.preferredColorScheme)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
         }
     }
 }

@@ -152,6 +152,8 @@ struct StudioModuleIcon: View {
             return [Color(red: 0.12, green: 0.78, blue: 0.58), Color(red: 0.04, green: 0.50, blue: 0.44)]
         case .ipaInspector:
             return [Color(red: 0.12, green: 0.72, blue: 0.98), Color(red: 0.06, green: 0.42, blue: 0.76)]
+        case .devices:
+            return [Color(red: 0.16, green: 0.80, blue: 0.48), Color(red: 0.04, green: 0.52, blue: 0.32)]
         case .signingAssets:
             return [Color(red: 0.98, green: 0.68, blue: 0.20), Color(red: 0.78, green: 0.40, blue: 0.08)]
         case .distribute:
@@ -177,6 +179,13 @@ struct StudioModuleIcon: View {
                     .resizable()
                     .scaledToFit()
                     .fontWeight(.bold)
+                    .foregroundStyle(.white)
+                    .padding(1)
+            case .devices:
+                Image(systemName: "iphone")
+                    .resizable()
+                    .scaledToFit()
+                    .fontWeight(.semibold)
                     .foregroundStyle(.white)
                     .padding(1)
             case .signingAssets:
@@ -558,6 +567,16 @@ struct DistributionPlatformBadge: View {
             ) {
                 DeltaGliderShape()
                     .fill(.white)
+            }
+        case .s3OTA:
+            OriginalVectorBadge(
+                gradientColors: [Color(red: 0.08, green: 0.72, blue: 0.68), Color(red: 0.06, green: 0.44, blue: 0.78)],
+                size: size
+            ) {
+                Image(systemName: "externaldrive.badge.icloud")
+                    .resizable()
+                    .scaledToFit()
+                    .foregroundStyle(.white)
             }
         case .customHTTP:
             OriginalVectorBadge(

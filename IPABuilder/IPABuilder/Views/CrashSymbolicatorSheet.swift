@@ -51,13 +51,20 @@ struct CrashSymbolicatorSheet: View {
         }
         .frame(width: 860, height: 640)
         .background(Color(nsColor: .windowBackgroundColor))
-        .preferredColorScheme(store.themeMode.preferredColorScheme)
+        .environment(\.colorScheme, store.resolvedColorScheme)
+        .preferredColorScheme(store.resolvedColorScheme)
         .onAppear {
             if let preferred = store.pendingCrashSymbolicatorDSYMPath, !preferred.isEmpty {
                 selectedDSYMPath = preferred
                 store.pendingCrashSymbolicatorDSYMPath = nil
             } else if selectedDSYMPath.isEmpty, let first = dsymHistoryRecords.first?.dsymZipPath {
                 selectedDSYMPath = first
+            }
+            if let pendingRaw = store.pendingCrashLogRawText, !pendingRaw.isEmpty {
+                inputMode = 0
+                rawCrashText = pendingRaw
+                store.pendingCrashLogRawText = nil
+                parseCurrentInput()
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
@@ -79,7 +86,7 @@ struct CrashSymbolicatorSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("dSYM 崩溃日志符号化工作台")
                     .font(AppFont.sectionTitle)
-                Text("拖入 .ips / .crash 日志自动按 UUID 反查沙盒归档 .dSYM.zip，调用原生 atos 秒级还原源码行号")
+                Text("拖入 .ips / .crash 日志自动按 UUID 反查沙盒归档 .dSYM.zip，调用原生 atos 还原源码行号")
                     .font(AppFont.captionRegular)
                     .foregroundStyle(.secondary)
             }
@@ -112,6 +119,30 @@ struct CrashSymbolicatorSheet: View {
                     Spacer()
 
                     if inputMode == 0 {
+                        if let dev = store.deviceHub.availableDevices.first {
+                            Button {
+                                Task {
+                                    let logs = await DeviceHubService.listCrashLogs(device: dev)
+                                    guard let newest = logs.first else {
+                                        symbolicatorError = "真机「\(dev.name)」未发现新的 .ips 崩溃报告"
+                                        return
+                                    }
+                                    let pulled = await DeviceHubService.pullCrashLog(remotePath: newest.remotePath, from: dev)
+                                    if pulled.succeeded {
+                                        rawCrashText = pulled.content
+                                        parseCurrentInput()
+                                        store.showToast("已拉取真机最新崩溃日志：\(newest.fileName)")
+                                    } else {
+                                        symbolicatorError = pulled.error
+                                    }
+                                }
+                            } label: {
+                                Label("从真机直拉", systemImage: "iphone.and.arrow.right.outward")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
                         Button {
                             chooseCrashLogFile()
                         } label: {

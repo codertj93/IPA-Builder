@@ -9,6 +9,7 @@ enum WorkspaceTab: String, CaseIterable, Identifiable {
     case build
     case history
     case ipaInspector
+    case devices
     case signingAssets
     case distribute
     case settings
@@ -21,6 +22,7 @@ enum WorkspaceTab: String, CaseIterable, Identifiable {
         case .build: return "打包与日志"
         case .history: return "产物与历史"
         case .ipaInspector: return "IPA 体检仪"
+        case .devices: return "真机工作台"
         case .signingAssets: return "证书与描述文件"
         case .distribute: return "分发与通知"
         case .settings: return "环境与设置"
@@ -33,6 +35,7 @@ enum WorkspaceTab: String, CaseIterable, Identifiable {
         case .build: return "shippingbox.fill"
         case .history: return "archivebox.fill"
         case .ipaInspector: return "magnifyingglass.circle.fill"
+        case .devices: return "iphone"
         case .signingAssets: return "checkmark.seal.fill"
         case .distribute: return "paperplane.fill"
         case .settings: return "gearshape.fill"
@@ -40,7 +43,7 @@ enum WorkspaceTab: String, CaseIterable, Identifiable {
     }
 
     static var projectTabs: [WorkspaceTab] { [.overview, .build, .history] }
-    static var globalTabs: [WorkspaceTab] { [.ipaInspector, .signingAssets, .distribute, .settings] }
+    static var globalTabs: [WorkspaceTab] { [.ipaInspector, .devices, .signingAssets, .distribute, .settings] }
 }
 
 nonisolated struct NavigationRoute: Equatable, Hashable, Sendable {
@@ -159,10 +162,24 @@ final class AppStore {
 
     var themeMode: AppThemeMode = .system {
         didSet {
+            syncResolvedColorScheme()
             themeMode.applyToApplication()
             persist()
         }
     }
+
+    /// v1.2.0 确定性实时解析外观（永不为 nil）：由 themeMode + 系统级外观 KVO 实时同步，彻底根治 macOS 嵌套视图与状态栏主题残留
+    var resolvedColorScheme: ColorScheme = AppThemeMode.detectSystemColorScheme()
+
+    /// v1.2.0 可选「演示 / 录屏隐私模式」（默认关闭，仅投屏/录屏时按需一键遮蔽设备名与路径，绝不牺牲日常便利性）
+    var presentationPrivacyMode: Bool = false
+
+    /// v1.2.0 隔离式领域子 Store（严格与主侧边栏/背景层渲染隔离，保 120Hz 流畅度）
+    let deviceHub = DeviceHubStore()
+    let ascTracker = ASCTrackerStore()
+
+    @ObservationIgnored private var systemAppearanceObservation: NSKeyValueObservation?
+    @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
 
     var accentPalette: AppAccentPalette = .oceanBlue {
         didSet {
@@ -205,6 +222,7 @@ final class AppStore {
     var pendingResignIPAPath: String? = nil
     var showCrashSymbolicatorSheet: Bool = false
     var pendingCrashSymbolicatorDSYMPath: String? = nil
+    var pendingCrashLogRawText: String? = nil
     var pendingDSYMFocusID: UUID? = nil
     var isReuploadingDSYM: Bool = false
 
@@ -298,9 +316,15 @@ final class AppStore {
     var ipaDiffReport: IPADiffReport?
     var isComparingIPA: Bool = false
 
-    // v1.0.1: 已连接真机一键安装 & 历史 IPA 补传分发状态
-    var connectedDevices: [ConnectedIOSDevice] = []
-    var isScanningDevices: Bool = false
+    // v1.0.1 / v1.2.0: 统一托管至独立隔离子 Store `deviceHub`，避免设备状态变更牵连主窗口无关子树重绘
+    var connectedDevices: [ConnectedIOSDevice] {
+        get { deviceHub.devices }
+        set { deviceHub.devices = newValue }
+    }
+    var isScanningDevices: Bool {
+        get { deviceHub.isScanning }
+        set { deviceHub.isScanning = newValue }
+    }
     var isInstallingToDevice: Bool = false
     var isRedistributing: Bool = false
     var redistributionProgressMessage: String = ""
@@ -348,24 +372,80 @@ final class AppStore {
             if selectedProjectID == nil {
                 selectedProjectID = projects.first?.id
             }
+            syncResolvedColorScheme()
             themeMode.applyToApplication()
             if storageDirectory == nil {
                 NotificationService.requestAuthorizationIfNeeded()
-                willTerminateObserver = NotificationCenter.default.addObserver(
-                    forName: NSApplication.willTerminateNotification,
-                    object: nil,
-                    queue: .main
-                ) { [weak self] _ in
-                    let weakStore = self
-                    Task { @MainActor in
-                        weakStore?.flushPendingPersist()
+                setupAppearanceAndLifecycleObservers()
+                deviceHub.onDeviceConnectionEvent = { [weak self] event in
+                    guard let self else { return }
+                    switch event {
+                    case .connected(let dev):
+                        let name = DeviceHubService.displayName(for: dev, privacyMode: self.presentationPrivacyMode)
+                        let mode = dev.transport == "wired" ? "USB" : "Wi-Fi"
+                        self.showToast("📱 真机已连接：\(name)（\(mode)）")
+                    case .disconnected(let dev):
+                        let name = DeviceHubService.displayName(for: dev, privacyMode: self.presentationPrivacyMode)
+                        self.showToast("⚠️ 真机已断开连接：\(name)", isError: true)
                     }
                 }
+                deviceHub.startHotPlugMonitoring()
 
                 Task {
                     await refreshToolchain()
                     await refreshSigningAssets()
+                    await deviceHub.refreshDevices(force: true, silent: true)
                     await checkForUpdates(userInitiated: false)
+                }
+            }
+        } else {
+            syncResolvedColorScheme()
+        }
+    }
+
+    /// 同步计算确定性 ColorScheme（永不为 nil），供主窗口、缓存 Tab、工具栏与状态栏弹窗统一消费
+    func syncResolvedColorScheme(systemOverride: ColorScheme? = nil) {
+        let sys = systemOverride ?? AppThemeMode.detectSystemColorScheme()
+        let next = themeMode.resolveColorScheme(systemScheme: sys)
+        if resolvedColorScheme != next {
+            resolvedColorScheme = next
+        }
+    }
+
+    private func setupAppearanceAndLifecycleObservers() {
+        willTerminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            let weakStore = self
+            Task { @MainActor in
+                weakStore?.deviceHub.stopHotPlugMonitoring()
+                weakStore?.deviceHub.cleanupTempMediaFiles()
+                weakStore?.ascTracker.stopAll()
+                weakStore?.flushPendingPersist()
+            }
+        }
+
+        // 仅在窗口激活时轻检物理真机，杜绝高频后台死循环轮询耗电
+        appActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            let weakStore = self
+            Task { @MainActor in
+                await weakStore?.deviceHub.refreshDevices(force: false, silent: true)
+            }
+        }
+
+        if let app = NSApp {
+            systemAppearanceObservation = app.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+                let weakStore = self
+                Task { @MainActor in
+                    guard let weakStore, weakStore.themeMode == .system else { return }
+                    weakStore.syncResolvedColorScheme()
+                    weakStore.themeMode.applyToApplication()
                 }
             }
         }
@@ -473,10 +553,19 @@ final class AppStore {
         navigate(to: .ipaInspector)
     }
 
-    /// 一键打开 dSYM 崩溃日志符号化工具弹窗（可选预绑定指定历史 .dSYM.zip）
-    func openCrashSymbolicator(preferredDSYMPath dsymPath: String? = nil) {
+    /// 一键打开 dSYM 崩溃日志符号化工具弹窗（可选预绑定指定历史 .dSYM.zip 或真机拉取的原始崩溃日志）
+    func openCrashSymbolicator(preferredDSYMPath dsymPath: String? = nil, rawCrashText: String? = nil) {
         pendingCrashSymbolicatorDSYMPath = dsymPath
+        if let rawCrashText, !rawCrashText.isEmpty {
+            pendingCrashLogRawText = rawCrashText
+        }
         showCrashSymbolicatorSheet = true
+    }
+
+    /// 直接切换至完整全屏「真机工作台」并刷新物理真机状态
+    func openDeviceHub() {
+        navigate(to: .devices)
+        Task { await deviceHub.refreshDevices(force: true) }
     }
 
     /// 查找指定构建记录之前最近一次同工程成功且 IPA 仍存在于磁盘的记录（用于一键对比 Diff）
@@ -1402,7 +1491,7 @@ final class AppStore {
 
     func presentOpenIPAPanel() {
         let panel = NSOpenPanel()
-        panel.title = "选择要深度体检的 .ipa 安装包"
+        panel.title = "选择要分析体检的 .ipa 安装包"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowedContentTypes = [.item]
@@ -1835,7 +1924,16 @@ final class AppStore {
             dsymUploadConfigs: selectedDSYMs,
             discoveredGoogleServicePlistPath: scan.discoveredGoogleServicePlistPath,
             discoveredFirebaseUploadSymbolsPath: scan.discoveredFirebaseUploadSymbolsPath,
-            forceDwarfWithDSYM: !selectedDSYMs.isEmpty
+            forceDwarfWithDSYM: !selectedDSYMs.isEmpty,
+            customDeveloperDir: proj.preferredXcodeDeveloperDir,
+            buildIncrementStrategy: proj.buildIncrementStrategy,
+            environmentTag: proj.environmentTag,
+            iconBadge: proj.iconBadge,
+            flutterFlavor: proj.flutterFlavor,
+            flutterDartDefineFile: proj.flutterDartDefineFile,
+            flutterObfuscate: proj.flutterObfuscate,
+            runUnitTestsBeforeBuild: proj.runUnitTestsBeforeBuild,
+            useIsolatedSPMCache: proj.useIsolatedSPMCache
         )
 
         let cancelBox = ProcessCancellationBox()
@@ -1884,11 +1982,22 @@ final class AppStore {
         )
 
         Task {
-            let record = await BuildEngine.execute(
+            var record = await BuildEngine.execute(
                 request: request,
                 cancellationBox: cancelBox,
                 callbacks: callbacks
             )
+            // 计算与同工程上一次成功产物的体积增减（用于自动包体膨胀预警）
+            var sizeAlert: SizeRegressionAlert? = nil
+            if record.status == .succeeded, let currBytes = record.ipaSizeBytes {
+                let prevBytes = self.buildHistory.first {
+                    $0.projectID == projectID && $0.status == .succeeded && ($0.ipaSizeBytes ?? 0) > 0
+                }?.ipaSizeBytes
+                if let prevBytes {
+                    record.sizeDeltaFromPreviousBytes = currBytes - prevBytes
+                    sizeAlert = BuildGovernanceService.evaluateSizeRegression(currentBytes: currBytes, previousBytes: prevBytes)
+                }
+            }
             self.logStore.flushBufferedLines()
             self.activeCancellationBox = nil
             self.activeBuildProjectID = nil
@@ -1925,10 +2034,13 @@ final class AppStore {
                     self.showToast("⚠️ 打包成功，但「\(failedBot.botName)」推送失败：\(failedBot.message)", isError: true)
                 } else if let failedEmail = record.emailOutcomes.first(where: { !$0.succeeded }) {
                     self.showToast("⚠️ 打包成功，但邮件「\(failedEmail.configName)」发送失败：\(failedEmail.message)", isError: true)
+                } else if let alert = sizeAlert, alert.isRegression {
+                    self.showToast(alert.summary, isError: true)
                 } else {
                     self.showToast("🎉 \(record.ipaFileName) 打包成功 (\(record.formattedFileSize))")
                 }
-                if proj.autoIncrementBuild {
+                self.startTrackingTestFlightBuildIfNeeded(record: record, request: request)
+                if proj.buildIncrementStrategy == .writeToSource || (proj.buildIncrementStrategy == .none && proj.autoIncrementBuild) {
                     await self.rescanProject(id: projectID)
                 }
             case .failed:
@@ -2463,12 +2575,10 @@ final class AppStore {
         return res
     }
 
-    // MARK: - v1.0.1: 已连接 iPhone 一键安装 IPA
+    // MARK: - v1.0.1 / v1.2.0: 已连接 iPhone 一键安装与多机并发装机
 
     func refreshConnectedDevices() async {
-        isScanningDevices = true
-        defer { isScanningDevices = false }
-        connectedDevices = await DeviceInstallService.listConnectedDevices()
+        await deviceHub.refreshDevices(force: true)
     }
 
     func installIPA(_ ipaPath: String, to device: ConnectedIOSDevice) async -> (Bool, String) {
@@ -2477,6 +2587,20 @@ final class AppStore {
         let res = await DeviceInstallService.installIPA(ipaPath: ipaPath, to: device)
         showToast(res.succeeded ? "📱 \(res.message)" : "❌ \(res.message)", isError: !res.succeeded)
         return res
+    }
+
+    func batchInstallIPA(_ ipaPath: String, to devices: [ConnectedIOSDevice]) async -> [BatchInstallDeviceOutcome] {
+        isInstallingToDevice = true
+        defer { isInstallingToDevice = false }
+        let outcomes = await deviceHub.batchInstall(ipaPath: ipaPath, to: devices)
+        let okCount = outcomes.filter(\.succeeded).count
+        let failCount = outcomes.count - okCount
+        if failCount == 0 {
+            showToast("📱 已并发安装成功至全部 \(okCount) 台真机")
+        } else {
+            showToast("并发安装完成：\(okCount) 台成功，\(failCount) 台失败", isError: okCount == 0)
+        }
+        return outcomes
     }
 
     // MARK: - v1.0.1: 历史 IPA 一键补传分发（无需重新编译）
@@ -3070,7 +3194,275 @@ final class AppStore {
     func refreshToolchain(forceRefresh: Bool = false) async {
         isRefreshingToolchain = true
         defer { isRefreshingToolchain = false }
-        toolchainInfo = await ProjectScanner.inspectToolchainEnvironment(forceRefresh: forceRefresh)
+        async let baseInfo = ProjectScanner.inspectToolchainEnvironment(forceRefresh: forceRefresh)
+        async let xcodes = BuildGovernanceService.discoverInstalledXcodes()
+        var info = await baseInfo
+        info.installedXcodes = await xcodes
+        toolchainInfo = info
+    }
+
+    // MARK: - v1.2.0 App Store Connect 原生自动化（TestFlight 处理追踪、免合规、What to Test、一键注册 UDID）
+
+    var activeASCCredentials: ASCCredentials? {
+        guard let prof = distributionProfiles.first(where: {
+            $0.platform == .testFlight
+                && !$0.ascKeyID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.ascIssuerID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.ascP8FilePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else { return nil }
+        return ASCCredentials(keyID: prof.ascKeyID, issuerID: prof.ascIssuerID, p8KeyPath: prof.ascP8FilePath)
+    }
+
+    func startTrackingTestFlightBuildIfNeeded(record: BuildRecord, request: BuildRequest) {
+        guard record.status == .succeeded,
+              record.packagingType == .testFlight,
+              let tfProfile = request.distributions.first(where: { $0.platform == .testFlight && $0.ascTrackProcessing }),
+              record.distributionOutcomes.contains(where: { $0.platform == .testFlight && $0.succeeded }) else {
+            return
+        }
+        let creds = ASCCredentials(keyID: tfProfile.ascKeyID, issuerID: tfProfile.ascIssuerID, p8KeyPath: tfProfile.ascP8FilePath)
+        guard creds.isValid else { return }
+
+        let recordID = record.id
+        ascTracker.updateState(
+            recordID: recordID,
+            appName: record.projectName,
+            bundleID: record.bundleIdentifier,
+            version: record.version,
+            buildNumber: record.buildNumber,
+            state: .uploaded,
+            note: "已上传至 App Store Connect，等待 Apple 处理中..."
+        )
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let started = Date()
+            var pollIndex = 0
+            while !Task.isCancelled && Date().timeIntervalSince(started) < 45 * 60 {
+                let waitSecs: UInt64 = pollIndex == 0 ? 30 : (pollIndex < 4 ? 60 : 120)
+                try? await Task.sleep(nanoseconds: waitSecs * 1_000_000_000)
+                if Task.isCancelled { break }
+                pollIndex += 1
+
+                guard let token = try? AppStoreConnectAPIService.makeAuthorizationToken(credentials: creds),
+                      let appID = await AppStoreConnectAPIService.findAppID(bundleID: record.bundleIdentifier, token: token),
+                      let lookup = await AppStoreConnectAPIService.fetchBuildState(appID: appID, buildNumber: record.buildNumber, token: token) else {
+                    continue
+                }
+
+                await MainActor.run {
+                    self.ascTracker.updateState(
+                        recordID: recordID,
+                        appName: record.projectName,
+                        bundleID: record.bundleIdentifier,
+                        version: record.version,
+                        buildNumber: record.buildNumber,
+                        state: lookup.processingState,
+                        ascBuildID: lookup.buildID,
+                        note: lookup.processingState.title
+                    )
+                    if let idx = self.buildHistory.firstIndex(where: { $0.id == recordID }) {
+                        self.buildHistory[idx].ascProcessingState = lookup.processingState
+                        self.buildHistory[idx].ascBuildID = lookup.buildID
+                        self.persist()
+                    }
+                }
+
+                if lookup.processingState == .valid {
+                    var autoNotes: [String] = []
+                    if tfProfile.ascAutoExportCompliance {
+                        if await AppStoreConnectAPIService.setExportCompliance(buildID: lookup.buildID, usesNonExemptEncryption: false, token: token) {
+                            autoNotes.append("已声明免加密合规")
+                        }
+                    }
+                    if tfProfile.ascAutoSyncWhatsNew && !record.changelog.isEmpty {
+                        if await AppStoreConnectAPIService.syncWhatToTest(buildID: lookup.buildID, whatsNew: record.changelog, token: token) {
+                            autoNotes.append("已同步 What to Test")
+                        }
+                    }
+                    let groupNames = tfProfile.ascDefaultBetaGroupName
+                        .split(separator: ",")
+                        .map { String($0).trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
+                    if !groupNames.isEmpty {
+                        let count = await AppStoreConnectAPIService.dispatchToBetaGroups(buildID: lookup.buildID, appID: appID, groupNames: groupNames, token: token)
+                        if count > 0 { autoNotes.append("已分发至 \(count) 个测试组") }
+                    }
+
+                    let summaryNote = autoNotes.isEmpty ? "TestFlight 已就绪可测试" : autoNotes.joined(separator: " · ")
+                    await MainActor.run {
+                        self.ascTracker.updateState(
+                            recordID: recordID,
+                            appName: record.projectName,
+                            bundleID: record.bundleIdentifier,
+                            version: record.version,
+                            buildNumber: record.buildNumber,
+                            state: .valid,
+                            ascBuildID: lookup.buildID,
+                            note: summaryNote
+                        )
+                        self.showToast("✈️ \(record.projectName) v\(record.version) (\(record.buildNumber)) TestFlight 已就绪：\(summaryNote)")
+                    }
+                    break
+                } else if lookup.processingState.isTerminal {
+                    await MainActor.run {
+                        self.showToast("⚠️ TestFlight 处理状态异常：\(lookup.processingState.title)", isError: true)
+                    }
+                    break
+                }
+            }
+        }
+        ascTracker.registerTask(task, for: recordID)
+    }
+
+    func registerDeviceUDIDToASC(device: ConnectedIOSDevice) async -> (Bool, String) {
+        guard let creds = activeASCCredentials else {
+            return (false, "请先在「分发与通知 → TestFlight」配置 App Store Connect API Key (.p8)")
+        }
+        let res = await AppStoreConnectAPIService.registerDeviceUDID(name: device.name, udid: device.udid, credentials: creds)
+        showToast(res.message, isError: !res.succeeded)
+        if res.succeeded {
+            let syncRes = await AppStoreConnectAPIService.syncActiveProfilesToLocalXcode(credentials: creds)
+            if syncRes.succeeded && syncRes.count > 0 {
+                await refreshSigningAssets()
+            }
+        }
+        return (res.succeeded, res.message)
+    }
+
+    func syncCloudProfilesFromASC() async {
+        guard let creds = activeASCCredentials else {
+            showToast("请先在「分发与通知 → TestFlight」配置 App Store Connect API Key (.p8)", isError: true)
+            return
+        }
+        let res = await AppStoreConnectAPIService.syncActiveProfilesToLocalXcode(credentials: creds)
+        showToast(res.message, isError: !res.succeeded)
+        if res.succeeded {
+            await refreshSigningAssets()
+        }
+    }
+
+    // MARK: - v1.2.0 静默绿灯开打、URL Scheme 调度与定时构建引擎
+
+    /// 供状态栏控制台使用：若当前工程完全绿灯且无 Git 脏工作区/落后提交，则在后台直接启动构建而不打断用户当前窗口
+    func startSilentBuildIfGreenLight(for projectID: UUID) -> Bool {
+        guard !isBuilding, let proj = projects.first(where: { $0.id == projectID }), let scan = proj.lastScan else {
+            return false
+        }
+        let report = readinessReport(for: proj)
+        guard report.blockers.isEmpty else { return false }
+        if scan.gitInfo.isGitRepo && (scan.gitInfo.hasUncommittedChanges || scan.gitInfo.behindCount > 0 || scan.gitInfo.hasOngoingGitOperation) {
+            return false
+        }
+        startBuild(for: projectID)
+        return true
+    }
+
+    func handleIncomingURL(_ url: URL) {
+        guard let action = CLIBridgeService.parseURL(url) else { return }
+        switch action {
+        case .build(let projectQuery, let presetName):
+            let targetProj: IOSProjectRecord? = {
+                if let q = projectQuery?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+                    return projects.first {
+                        $0.displayTitle.localizedCaseInsensitiveContains(q)
+                            || $0.id.uuidString.caseInsensitiveCompare(q) == .orderedSame
+                    }
+                }
+                return selectedProject ?? projects.first
+            }()
+            guard let proj = targetProj else {
+                showToast("CLI 调度未找到匹配工程", isError: true)
+                return
+            }
+            if let presetName, let preset = proj.presets.first(where: { $0.name.localizedCaseInsensitiveContains(presetName) }) {
+                applyPreset(preset, for: proj.id)
+            }
+            navigate(to: .build, projectID: proj.id)
+            requestStartBuild(for: proj.id)
+
+        case .inspect(let ipaPath):
+            inspectIPA(at: ipaPath)
+
+        case .resign(let ipaPath):
+            openResignWorkbench(forIPAPath: ipaPath)
+
+        case .openDeviceHub:
+            openDeviceHub()
+
+        case .setTheme(let mode):
+            themeMode = mode
+            showToast("已通过 CLI 切换外观为「\(mode.title)」")
+
+        case .openTab(let tab):
+            navigate(to: tab)
+        }
+    }
+
+    /// 导出 5 件套标准交付压缩包（IPA + dSYM + RELEASE_NOTES + BUILD_MANIFEST + INSTALL_GUIDE）
+    func exportDeliveryBundle(for record: BuildRecord) {
+        let panel = NSSavePanel()
+        panel.title = "导出 5 件套交付压缩包"
+        panel.nameFieldStringValue = "\(record.projectName)-v\(record.version)-b\(record.buildNumber)-Delivery.zip"
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        Task {
+            let res = await BuildGovernanceService.exportDeliveryBundle(record: record, destinationZipURL: dest)
+            showToast(res.1, isError: !res.0)
+            if res.0 {
+                NSWorkspace.shared.activateFileViewerSelecting([dest])
+            }
+        }
+    }
+
+    /// 同步工程仓库级脱敏模板 (.ipabuilder.json)
+    func exportRepoTeamTemplate(for projectID: UUID) {
+        guard let proj = projects.first(where: { $0.id == projectID }) else { return }
+        let tpl = BuildGovernanceService.buildRepoTemplate(from: proj)
+        do {
+            let url = try BuildGovernanceService.saveRepoTemplate(tpl, toProjectRoot: proj.rootPath)
+            showToast("已生成脱敏团队模板 \(url.lastPathComponent)（可安全提交 Git）")
+        } catch {
+            showToast("写入 .ipabuilder.json 失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func importRepoTeamTemplate(for projectID: UUID) {
+        guard let proj = projects.first(where: { $0.id == projectID }),
+              let tpl = BuildGovernanceService.loadRepoTemplate(atProjectRoot: proj.rootPath) else {
+            showToast("工程根目录未找到 .ipabuilder.json 团队模板", isError: true)
+            return
+        }
+        updateProject(projectID) { p in
+            for lane in tpl.lanes {
+                if !p.presets.contains(where: { $0.name == lane.name }) {
+                    p.presets.append(BuildPreset(
+                        name: lane.name,
+                        packagingType: lane.packagingType,
+                        scheme: lane.scheme.isEmpty ? p.selectedScheme : lane.scheme,
+                        configuration: lane.configuration,
+                        signingMode: p.signingMode,
+                        fastPackForDev: p.fastPackForDev,
+                        cleanBeforeBuild: p.cleanBeforeBuild,
+                        autoIncrementBuild: lane.buildIncrementStrategy == .writeToSource,
+                        namingRule: p.namingRule,
+                        selectedDistributionID: p.selectedDistributionID,
+                        selectedBotIDs: p.selectedBotIDs,
+                        environmentTag: lane.environmentTag,
+                        buildIncrementStrategy: lane.buildIncrementStrategy,
+                        extraXcodebuildArgs: lane.extraXcodebuildArgs,
+                        flutterFlavor: lane.flutterFlavor,
+                        flutterDartDefineFile: lane.flutterDartDefineFile,
+                        flutterObfuscate: lane.flutterObfuscate,
+                        iconBadge: lane.iconBadge,
+                        runUnitTestsBeforeBuild: lane.runUnitTestsBeforeBuild
+                    ))
+                }
+            }
+            for dl in tpl.deepLinks where !p.deepLinkTemplates.contains(where: { $0.urlTemplate == dl.urlTemplate }) {
+                p.deepLinkTemplates.append(dl)
+            }
+        }
+        showToast("已导入团队模板：\(tpl.lanes.count) 条发版配方，\(tpl.deepLinks.count) 条 DeepLink")
     }
 
     /// 极速刷新沙盒产物库体积（仅 2ms，避免每次打包后重复拉起 Ruby/Flutter 进程检查工具链版本）

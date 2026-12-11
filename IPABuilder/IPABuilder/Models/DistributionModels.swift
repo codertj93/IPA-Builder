@@ -4,6 +4,7 @@ nonisolated enum DistributionPlatform: String, CaseIterable, Identifiable, Codab
     case pgyer
     case firIm
     case testFlight
+    case s3OTA
     case customHTTP
 
     var id: String { rawValue }
@@ -13,6 +14,7 @@ nonisolated enum DistributionPlatform: String, CaseIterable, Identifiable, Codab
         case .pgyer: return "蒲公英 (Pgyer)"
         case .firIm: return "fir.im (BetaApp)"
         case .testFlight: return "TestFlight / App Store Connect"
+        case .s3OTA: return "私有云 HTTPS OTA (OSS / COS / R2 / S3)"
         case .customHTTP: return "自定义 HTTP 分发接口"
         }
     }
@@ -22,6 +24,7 @@ nonisolated enum DistributionPlatform: String, CaseIterable, Identifiable, Codab
         case .pgyer: return "蒲公英"
         case .firIm: return "fir.im"
         case .testFlight: return "TestFlight"
+        case .s3OTA: return "私有云 OTA"
         case .customHTTP: return "自定义上传"
         }
     }
@@ -31,6 +34,7 @@ nonisolated enum DistributionPlatform: String, CaseIterable, Identifiable, Codab
         case .pgyer: return "cloud.fill"
         case .firIm: return "flame.fill"
         case .testFlight: return "airplane.departure"
+        case .s3OTA: return "externaldrive.badge.icloud"
         case .customHTTP: return "network"
         }
     }
@@ -39,8 +43,9 @@ nonisolated enum DistributionPlatform: String, CaseIterable, Identifiable, Codab
         switch self {
         case .pgyer: return "使用蒲公英 API v2 上传 IPA 并自动获取下载链接与二维码"
         case .firIm: return "使用 fir.im 开放接口上传内测包并获取短链"
-        case .testFlight: return "通过 App Store Connect API Key (.p8) 原生上传至 TestFlight"
-        case .customHTTP: return "通过 Multipart POST 上传至企业自建分发平台 / OSS 网关"
+        case .testFlight: return "通过 App Store Connect API Key (.p8) 原生上传至 TestFlight 并追踪处理状态"
+        case .s3OTA: return "纯 Swift SigV4 直传阿里云 OSS / 腾讯云 COS / R2 / S3，自动生成 manifest.plist 与扫码安装页"
+        case .customHTTP: return "通过 Multipart POST 上传至企业自建分发平台 / 网关"
         }
     }
 
@@ -54,7 +59,7 @@ nonisolated enum DistributionPlatform: String, CaseIterable, Identifiable, Codab
             return (false, "TestFlight / App Store 签名包仅支持上传至 TestFlight（或本地导出），无法通过\(shortTitle)安装")
         case .development, .adHoc, .enterprise:
             if self == .testFlight {
-                return (false, "\(packagingType.title) 签名包无法上传至 TestFlight，请选择蒲公英、fir.im、自定义分发或仅本地导出")
+                return (false, "\(packagingType.title) 签名包无法上传至 TestFlight，请选择蒲公英、fir.im、私有云 OTA、自定义分发或仅本地导出")
             }
             return (true, nil)
         }
@@ -66,7 +71,7 @@ nonisolated enum DistributionPlatform: String, CaseIterable, Identifiable, Codab
         case .testFlight:
             return [.testFlight]
         case .development, .adHoc, .enterprise:
-            return [.pgyer, .firIm, .customHTTP]
+            return [.pgyer, .firIm, .s3OTA, .customHTTP]
         }
     }
 }
@@ -105,6 +110,23 @@ nonisolated struct DistributionProfile: Identifiable, Codable, Sendable, Hashabl
     var ascKeyID: String = ""
     var ascIssuerID: String = ""
     var ascP8FilePath: String = ""
+    /// v1.2.0: TestFlight ASC 自动化闭环选项
+    var ascTrackProcessing: Bool = true
+    var ascAutoExportCompliance: Bool = false
+    var ascAutoSyncWhatsNew: Bool = true
+    var ascDefaultBetaGroupName: String = ""
+    var ascDelayBotUntilProcessed: Bool = true
+
+    // v1.2.0: 私有云 S3 兼容 HTTPS OTA 配置 (阿里云 OSS / 腾讯云 COS / Cloudflare R2 / AWS S3 / MinIO)
+    var s3Provider: S3ProviderPreset = .aliyunOSS
+    var s3Endpoint: String = ""
+    var s3Region: String = "oss-cn-hangzhou"
+    var s3Bucket: String = ""
+    var s3AccessKeyID: String = ""
+    var s3SecretAccessKey: String = ""
+    var s3PublicBaseURL: String = ""
+    var s3PathPrefix: String = "ios-ota"
+    var s3UsePathStyle: Bool = false
 
     // 自定义 HTTP 上传配置
     var customUploadURL: String = ""
@@ -112,6 +134,114 @@ nonisolated struct DistributionProfile: Identifiable, Codable, Sendable, Hashabl
     var customAuthHeaderName: String = "Authorization"
     var customAuthHeaderValue: String = ""
     var customDownloadURLJSONKey: String = "url"
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, platform, isEnabled
+        case pgyerAPIKey, pgyerInstallType, pgyerPassword
+        case firAPIToken
+        case ascKeyID, ascIssuerID, ascP8FilePath
+        case ascTrackProcessing, ascAutoExportCompliance, ascAutoSyncWhatsNew, ascDefaultBetaGroupName, ascDelayBotUntilProcessed
+        case s3Provider, s3Endpoint, s3Region, s3Bucket, s3AccessKeyID, s3SecretAccessKey, s3PublicBaseURL, s3PathPrefix, s3UsePathStyle
+        case customUploadURL, customFileFieldName, customAuthHeaderName, customAuthHeaderValue, customDownloadURLJSONKey
+    }
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        platform: DistributionPlatform,
+        isEnabled: Bool = true,
+        pgyerAPIKey: String = "",
+        pgyerInstallType: PgyerInstallType = .publicInstall,
+        pgyerPassword: String = "",
+        firAPIToken: String = "",
+        ascKeyID: String = "",
+        ascIssuerID: String = "",
+        ascP8FilePath: String = "",
+        ascTrackProcessing: Bool = true,
+        ascAutoExportCompliance: Bool = false,
+        ascAutoSyncWhatsNew: Bool = true,
+        ascDefaultBetaGroupName: String = "",
+        ascDelayBotUntilProcessed: Bool = true,
+        s3Provider: S3ProviderPreset = .aliyunOSS,
+        s3Endpoint: String = "",
+        s3Region: String = "oss-cn-hangzhou",
+        s3Bucket: String = "",
+        s3AccessKeyID: String = "",
+        s3SecretAccessKey: String = "",
+        s3PublicBaseURL: String = "",
+        s3PathPrefix: String = "ios-ota",
+        s3UsePathStyle: Bool = false,
+        customUploadURL: String = "",
+        customFileFieldName: String = "file",
+        customAuthHeaderName: String = "Authorization",
+        customAuthHeaderValue: String = "",
+        customDownloadURLJSONKey: String = "url"
+    ) {
+        self.id = id
+        self.name = name
+        self.platform = platform
+        self.isEnabled = isEnabled
+        self.pgyerAPIKey = pgyerAPIKey
+        self.pgyerInstallType = pgyerInstallType
+        self.pgyerPassword = pgyerPassword
+        self.firAPIToken = firAPIToken
+        self.ascKeyID = ascKeyID
+        self.ascIssuerID = ascIssuerID
+        self.ascP8FilePath = ascP8FilePath
+        self.ascTrackProcessing = ascTrackProcessing
+        self.ascAutoExportCompliance = ascAutoExportCompliance
+        self.ascAutoSyncWhatsNew = ascAutoSyncWhatsNew
+        self.ascDefaultBetaGroupName = ascDefaultBetaGroupName
+        self.ascDelayBotUntilProcessed = ascDelayBotUntilProcessed
+        self.s3Provider = s3Provider
+        self.s3Endpoint = s3Endpoint
+        self.s3Region = s3Region
+        self.s3Bucket = s3Bucket
+        self.s3AccessKeyID = s3AccessKeyID
+        self.s3SecretAccessKey = s3SecretAccessKey
+        self.s3PublicBaseURL = s3PublicBaseURL
+        self.s3PathPrefix = s3PathPrefix
+        self.s3UsePathStyle = s3UsePathStyle
+        self.customUploadURL = customUploadURL
+        self.customFileFieldName = customFileFieldName
+        self.customAuthHeaderName = customAuthHeaderName
+        self.customAuthHeaderValue = customAuthHeaderValue
+        self.customDownloadURLJSONKey = customDownloadURLJSONKey
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        platform = try c.decodeIfPresent(DistributionPlatform.self, forKey: .platform) ?? .pgyer
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        pgyerAPIKey = try c.decodeIfPresent(String.self, forKey: .pgyerAPIKey) ?? ""
+        pgyerInstallType = try c.decodeIfPresent(PgyerInstallType.self, forKey: .pgyerInstallType) ?? .publicInstall
+        pgyerPassword = try c.decodeIfPresent(String.self, forKey: .pgyerPassword) ?? ""
+        firAPIToken = try c.decodeIfPresent(String.self, forKey: .firAPIToken) ?? ""
+        ascKeyID = try c.decodeIfPresent(String.self, forKey: .ascKeyID) ?? ""
+        ascIssuerID = try c.decodeIfPresent(String.self, forKey: .ascIssuerID) ?? ""
+        ascP8FilePath = try c.decodeIfPresent(String.self, forKey: .ascP8FilePath) ?? ""
+        ascTrackProcessing = try c.decodeIfPresent(Bool.self, forKey: .ascTrackProcessing) ?? true
+        ascAutoExportCompliance = try c.decodeIfPresent(Bool.self, forKey: .ascAutoExportCompliance) ?? false
+        ascAutoSyncWhatsNew = try c.decodeIfPresent(Bool.self, forKey: .ascAutoSyncWhatsNew) ?? true
+        ascDefaultBetaGroupName = try c.decodeIfPresent(String.self, forKey: .ascDefaultBetaGroupName) ?? ""
+        ascDelayBotUntilProcessed = try c.decodeIfPresent(Bool.self, forKey: .ascDelayBotUntilProcessed) ?? true
+        s3Provider = try c.decodeIfPresent(S3ProviderPreset.self, forKey: .s3Provider) ?? .aliyunOSS
+        s3Endpoint = try c.decodeIfPresent(String.self, forKey: .s3Endpoint) ?? ""
+        s3Region = try c.decodeIfPresent(String.self, forKey: .s3Region) ?? "oss-cn-hangzhou"
+        s3Bucket = try c.decodeIfPresent(String.self, forKey: .s3Bucket) ?? ""
+        s3AccessKeyID = try c.decodeIfPresent(String.self, forKey: .s3AccessKeyID) ?? ""
+        s3SecretAccessKey = try c.decodeIfPresent(String.self, forKey: .s3SecretAccessKey) ?? ""
+        s3PublicBaseURL = try c.decodeIfPresent(String.self, forKey: .s3PublicBaseURL) ?? ""
+        s3PathPrefix = try c.decodeIfPresent(String.self, forKey: .s3PathPrefix) ?? "ios-ota"
+        s3UsePathStyle = try c.decodeIfPresent(Bool.self, forKey: .s3UsePathStyle) ?? false
+        customUploadURL = try c.decodeIfPresent(String.self, forKey: .customUploadURL) ?? ""
+        customFileFieldName = try c.decodeIfPresent(String.self, forKey: .customFileFieldName) ?? "file"
+        customAuthHeaderName = try c.decodeIfPresent(String.self, forKey: .customAuthHeaderName) ?? "Authorization"
+        customAuthHeaderValue = try c.decodeIfPresent(String.self, forKey: .customAuthHeaderValue) ?? ""
+        customDownloadURLJSONKey = try c.decodeIfPresent(String.self, forKey: .customDownloadURLJSONKey) ?? "url"
+    }
 
     var configurationWarning: String? {
         switch platform {
@@ -141,6 +271,27 @@ nonisolated struct DistributionProfile: Identifiable, Codable, Sendable, Hashabl
             }
             if !FileManager.default.fileExists(atPath: p8) {
                 return "找不到 .p8 私钥文件，请重新选择"
+            }
+            return nil
+        case .s3OTA:
+            let ep = s3Endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = URL(string: ep), let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http", url.host != nil else {
+                return "请输入有效的 S3 / OSS / COS Endpoint 地址"
+            }
+            if s3Bucket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "请填写 Bucket 存储桶名称"
+            }
+            if s3AccessKeyID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+               s3SecretAccessKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "缺少 AccessKey ID 或 SecretAccessKey"
+            }
+            let pub = s3PublicBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !pub.isEmpty {
+                guard let pubURL = URL(string: pub), pubURL.scheme?.lowercased() == "https", pubURL.host != nil else {
+                    return "公开访问域名必须使用 https://（iOS OTA 安装强制要求 HTTPS）"
+                }
+            } else if scheme != "https" {
+                return "Endpoint 非 HTTPS 时必须填写 https:// 公开访问域名"
             }
             return nil
         case .customHTTP:

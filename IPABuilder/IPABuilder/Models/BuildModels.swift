@@ -265,6 +265,17 @@ nonisolated struct BuildRequest: Sendable {
     var discoveredGoogleServicePlistPath: String? = nil
     var discoveredFirebaseUploadSymbolsPath: String? = nil
     var forceDwarfWithDSYM: Bool = false
+
+    // v1.2.0 增强构建参数（多版本 Xcode、零脏 Git Build 注入、图标角标、混编与单测门禁）
+    var customDeveloperDir: String = ""
+    var buildIncrementStrategy: BuildIncrementStrategy = .none
+    var environmentTag: ReleaseEnvironmentTag = .none
+    var iconBadge: BuildIconBadgeConfig = BuildIconBadgeConfig()
+    var flutterFlavor: String = ""
+    var flutterDartDefineFile: String = ""
+    var flutterObfuscate: Bool = false
+    var runUnitTestsBeforeBuild: Bool = false
+    var useIsolatedSPMCache: Bool = false
 }
 
 nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
@@ -295,6 +306,15 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
     var diagnostics: [BuildDiagnosticItem] = []
     var dsymUUIDs: [String] = []
     var dsymUploadOutcomes: [DSYMUploadOutcome] = []
+    // v1.2.0 新增追踪与归档元数据（全部向下兼容 decodeIfPresent）
+    var ascProcessingState: ASCBuildProcessingState = .unknown
+    var ascBuildID: String? = nil
+    var buildTimingTopTasks: [BuildTimingTaskEntry] = []
+    var sizeDeltaFromPreviousBytes: Int64? = nil
+    var dartSymbolsPath: String? = nil
+    var jsSourceMapPath: String? = nil
+    var environmentTag: ReleaseEnvironmentTag = .none
+    var iconBadged: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case id, projectID, projectName, bundleIdentifier, scheme, configuration
@@ -303,6 +323,8 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         case dsymZipPath, dsymSizeBytes, errorSummary
         case distributionOutcomes, botOutcomes, emailOutcomes, logSnippet
         case stageTimings, diagnostics, dsymUUIDs, dsymUploadOutcomes
+        case ascProcessingState, ascBuildID, buildTimingTopTasks, sizeDeltaFromPreviousBytes
+        case dartSymbolsPath, jsSourceMapPath, environmentTag, iconBadged
     }
 
     init(
@@ -332,7 +354,15 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         stageTimings: [BuildStageTiming] = [],
         diagnostics: [BuildDiagnosticItem] = [],
         dsymUUIDs: [String] = [],
-        dsymUploadOutcomes: [DSYMUploadOutcome] = []
+        dsymUploadOutcomes: [DSYMUploadOutcome] = [],
+        ascProcessingState: ASCBuildProcessingState = .unknown,
+        ascBuildID: String? = nil,
+        buildTimingTopTasks: [BuildTimingTaskEntry] = [],
+        sizeDeltaFromPreviousBytes: Int64? = nil,
+        dartSymbolsPath: String? = nil,
+        jsSourceMapPath: String? = nil,
+        environmentTag: ReleaseEnvironmentTag = .none,
+        iconBadged: Bool = false
     ) {
         self.id = id
         self.projectID = projectID
@@ -361,6 +391,14 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         self.diagnostics = diagnostics
         self.dsymUUIDs = dsymUUIDs
         self.dsymUploadOutcomes = dsymUploadOutcomes
+        self.ascProcessingState = ascProcessingState
+        self.ascBuildID = ascBuildID
+        self.buildTimingTopTasks = buildTimingTopTasks
+        self.sizeDeltaFromPreviousBytes = sizeDeltaFromPreviousBytes
+        self.dartSymbolsPath = dartSymbolsPath
+        self.jsSourceMapPath = jsSourceMapPath
+        self.environmentTag = environmentTag
+        self.iconBadged = iconBadged
     }
 
     init(from decoder: Decoder) throws {
@@ -392,6 +430,14 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         diagnostics = try c.decodeIfPresent([BuildDiagnosticItem].self, forKey: .diagnostics) ?? []
         dsymUUIDs = try c.decodeIfPresent([String].self, forKey: .dsymUUIDs) ?? []
         dsymUploadOutcomes = try c.decodeIfPresent([DSYMUploadOutcome].self, forKey: .dsymUploadOutcomes) ?? []
+        ascProcessingState = try c.decodeIfPresent(ASCBuildProcessingState.self, forKey: .ascProcessingState) ?? .unknown
+        ascBuildID = try c.decodeIfPresent(String.self, forKey: .ascBuildID)
+        buildTimingTopTasks = try c.decodeIfPresent([BuildTimingTaskEntry].self, forKey: .buildTimingTopTasks) ?? []
+        sizeDeltaFromPreviousBytes = try c.decodeIfPresent(Int64.self, forKey: .sizeDeltaFromPreviousBytes)
+        dartSymbolsPath = try c.decodeIfPresent(String.self, forKey: .dartSymbolsPath)
+        jsSourceMapPath = try c.decodeIfPresent(String.self, forKey: .jsSourceMapPath)
+        environmentTag = try c.decodeIfPresent(ReleaseEnvironmentTag.self, forKey: .environmentTag) ?? .none
+        iconBadged = try c.decodeIfPresent(Bool.self, forKey: .iconBadged) ?? false
     }
 
     var formattedDSYMSize: String {

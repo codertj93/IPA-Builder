@@ -136,6 +136,8 @@ struct VaultPruneSheet: View {
         }
         .padding(22)
         .frame(width: 500)
+        .environment(\.colorScheme, store.resolvedColorScheme)
+        .preferredColorScheme(store.resolvedColorScheme)
         .onAppear {
             // 智能默认选中首个「确实有可清理内容」的策略，避免一打开就落在 0 项死胡同
             if let actionable = policies.first(where: { policy in

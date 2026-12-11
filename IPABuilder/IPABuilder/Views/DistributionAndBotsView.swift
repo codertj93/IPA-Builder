@@ -676,6 +676,95 @@ struct DistributionAndBotsView: View {
                                 }
                             }
                         }
+                        GridRow {
+                            Text("云端处理追踪")
+                            Toggle("上传后后台自动追踪 TestFlight 处理状态（Valid 即通知）", isOn: Binding(
+                                get: { draftDistribution?.ascTrackProcessing ?? current.ascTrackProcessing },
+                                set: { draftDistribution?.ascTrackProcessing = $0 }
+                            ))
+                            .toggleStyle(.switch)
+                        }
+                        GridRow {
+                            Text("免手动出口合规")
+                            Toggle("处理就绪后自动声明 usesNonExemptEncryption = false", isOn: Binding(
+                                get: { draftDistribution?.ascAutoExportCompliance ?? current.ascAutoExportCompliance },
+                                set: { draftDistribution?.ascAutoExportCompliance = $0 }
+                            ))
+                            .toggleStyle(.switch)
+                        }
+                        GridRow {
+                            Text("同步测试说明")
+                            Toggle("自动将本次更新日志写入 TestFlight「What to Test」", isOn: Binding(
+                                get: { draftDistribution?.ascAutoSyncWhatsNew ?? current.ascAutoSyncWhatsNew },
+                                set: { draftDistribution?.ascAutoSyncWhatsNew = $0 }
+                            ))
+                            .toggleStyle(.switch)
+                        }
+                        GridRow {
+                            Text("默认分发测试组")
+                            TextField("可选，多个测试组用英文逗号分隔，如 QA, Internal", text: strBinding(\.ascDefaultBetaGroupName))
+                                .textFieldStyle(.roundedBorder)
+                                .font(AppFont.monoSmall)
+                        }
+
+                    case .s3OTA:
+                        GridRow {
+                            Text("对象存储预设")
+                            Picker("", selection: Binding(
+                                get: { draftDistribution?.s3Provider ?? current.s3Provider },
+                                set: { preset in
+                                    draftDistribution?.s3Provider = preset
+                                    if (draftDistribution?.s3Region ?? "").isEmpty {
+                                        draftDistribution?.s3Region = preset.defaultRegion
+                                    }
+                                }
+                            )) {
+                                ForEach(S3ProviderPreset.allCases) { preset in
+                                    Text(preset.title).tag(preset)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        GridRow {
+                            Text("Endpoint 地址")
+                            TextField(current.s3Provider.endpointPlaceholder, text: strBinding(\.s3Endpoint))
+                                .textFieldStyle(.roundedBorder)
+                                .font(AppFont.monoSmall)
+                        }
+                        GridRow {
+                            Text("Region 地域")
+                            TextField(current.s3Provider.defaultRegion, text: strBinding(\.s3Region))
+                                .textFieldStyle(.roundedBorder)
+                                .font(AppFont.monoSmall)
+                        }
+                        GridRow {
+                            Text("Bucket 存储桶")
+                            TextField("例如：my-ios-ota-bucket", text: strBinding(\.s3Bucket))
+                                .textFieldStyle(.roundedBorder)
+                                .font(AppFont.monoSmall)
+                        }
+                        GridRow {
+                            Text("AccessKey ID")
+                            RevealableSecretField("输入 S3 / OSS / COS AccessKey ID", text: strBinding(\.s3AccessKeyID), defaultRevealed: true)
+                        }
+                        GridRow {
+                            Text("SecretAccessKey")
+                            RevealableSecretField("输入 SecretAccessKey（本机 AES-256-GCM 加密托管）", text: strBinding(\.s3SecretAccessKey), defaultRevealed: false)
+                        }
+                        GridRow {
+                            Text("公开 HTTPS 域名")
+                            TextField("可选，例如：https://ota.company.com", text: strBinding(\.s3PublicBaseURL))
+                                .textFieldStyle(.roundedBorder)
+                                .font(AppFont.monoSmall)
+                        }
+                        GridRow {
+                            Text("存储路径前缀")
+                            TextField("ios-ota", text: strBinding(\.s3PathPrefix))
+                                .textFieldStyle(.roundedBorder)
+                                .font(AppFont.monoSmall)
+                        }
 
                     case .customHTTP:
                         GridRow {

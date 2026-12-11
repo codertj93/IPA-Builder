@@ -110,6 +110,29 @@ struct CommandPaletteSheet: View {
 
         // 4. 全局工具与外观
         list.append(PaletteCommand(
+            id: "act-device-hub",
+            title: "打开真机工作台",
+            subtitle: store.deviceHub.availableDevices.isEmpty
+                ? "查看物理真机硬件信息、IPA 直装、高清截屏、崩溃符号化与描述文件治理 (⇧⌘D)"
+                : "当前已连接 \(store.deviceHub.availableDevices.count) 台真机，点击进入真机工作台 (⇧⌘D)",
+            icon: "iphone.radiowaves.left.and.right",
+            tint: .green,
+            keywords: "device iphone ipad udid crash screenshot deeplink profile 真机 设备 工作台 截屏",
+            action: { store.openDeviceHub() }
+        ))
+        list.append(PaletteCommand(
+            id: "act-privacy-mode",
+            title: store.presentationPrivacyMode ? "关闭演示隐私模式" : "开启演示/录屏隐私模式",
+            subtitle: "默认明文展示完整 UDID；仅在共享屏幕/录屏时按需开启遮蔽 (⇧⌘P)",
+            icon: store.presentationPrivacyMode ? "eye.fill" : "eye.slash.fill",
+            tint: .orange,
+            keywords: "privacy mask presentation 隐私 演示 录屏 脱敏",
+            action: {
+                store.presentationPrivacyMode.toggle()
+                store.showToast(store.presentationPrivacyMode ? "已开启演示隐私模式" : "已关闭演示隐私模式")
+            }
+        ))
+        list.append(PaletteCommand(
             id: "act-build-queue",
             title: "打开多任务批量打包队列",
             subtitle: store.pendingQueueCount > 0 ? "当前有 \(store.pendingQueueCount) 项排队任务等待执行 (⇧⌘Q)" : "连续排队执行多个打包类型或工程 (⇧⌘Q)",
@@ -120,8 +143,8 @@ struct CommandPaletteSheet: View {
         ))
         list.append(PaletteCommand(
             id: "act-ipa-resign",
-            title: "打开 IPA 深度重签工作台",
-            subtitle: "5 秒原生替换证书、描述文件与 Bundle ID，免重编源码",
+            title: "打开 IPA 重签名工作台",
+            subtitle: "无需重新编译源码，直接替换证书、描述文件与 Bundle ID",
             icon: "signature",
             tint: .indigo,
             keywords: "resign sign ipa 重签 签名 描述文件",
@@ -340,6 +363,8 @@ struct CommandPaletteSheet: View {
             .padding(.vertical, 9)
         }
         .frame(width: 520)
+        .environment(\.colorScheme, store.resolvedColorScheme)
+        .preferredColorScheme(store.resolvedColorScheme)
         .onChange(of: query) { _, _ in
             selectedIndex = 0
         }
