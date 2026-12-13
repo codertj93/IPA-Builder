@@ -209,7 +209,7 @@ struct IPAInspectorView: View {
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeaderRow(
                     title: "已连接真机安装兼容性预检（\(onlineDevices.count) 台在线）",
-                    subtitle: "结合包内描述文件白名单、有效期与最低系统版本，实时判定当前手头真机能否直接安装",
+                    subtitle: "结合白名单、有效期与最低系统版本，判定真机能否直接安装",
                     icon: "iphone.and.arrow.forward"
                 )
 
@@ -379,7 +379,7 @@ struct IPAInspectorView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     SectionHeaderRow(
                         title: "双版本 IPA 差异对比",
-                        subtitle: "当前主包：\(result.fileName)（v\(result.version) · \(result.formattedIPASize)），请选择更早的基线版本进行体积与权限 Diff",
+                        subtitle: "当前主包 v\(result.version) · \(result.formattedIPASize)；选择基线版本对比体积与权限",
                         icon: "arrow.left.arrow.right"
                     ) {
                         Button {
@@ -660,7 +660,7 @@ struct IPAInspectorView: View {
             VStack(alignment: .leading, spacing: 14) {
                 SectionHeaderRow(
                     title: "双版本 IPA 体积与配置对比",
-                    subtitle: "基线 \(diff.baseline.fileName) (v\(diff.baseline.version)) → 当前 \(diff.current.fileName) (v\(diff.current.version))",
+                    subtitle: "基线 v\(diff.baseline.version) → 当前 v\(diff.current.version)，逐项对比体积与权限",
                     icon: "arrow.left.arrow.right.circle.fill"
                 ) {
                     Button {
@@ -835,7 +835,7 @@ struct IPAInspectorView: View {
                         GridRow {
                             Text("过期时间").foregroundStyle(.secondary)
                             HStack(spacing: 6) {
-                                Text(exp.formatted(date: .abbreviated, time: .shortened))
+                                Text(AppDateFormat.formatDateTime(exp))
                                 if let days = result.daysUntilExpiration {
                                     StatusPill(
                                         text: result.isProfileExpired ? "已过期" : "剩 \(days) 天",
@@ -975,7 +975,7 @@ struct IPAInspectorView: View {
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeaderRow(
                     title: "注册测试设备 UDID 核验（共 \(result.provisionedUDIDs.count) 台）",
-                    subtitle: "粘贴 UDID 检索，或直接一键核验当前通过 USB / Wi-Fi 连接的 iPhone，支持批量导出白名单",
+                    subtitle: "粘贴 UDID 检索，或一键核验 USB / Wi-Fi 连接的真机，支持批量导出白名单",
                     icon: "iphone.gen3.radiowaves.left.and.right"
                 ) {
                     HStack(spacing: 7) {

@@ -181,7 +181,7 @@ struct BuildWizardView: View {
                 // 若选择「装到我自己的测试 iPhone」，实时联动校验物理真机连接状态，形成直观闭环
                 if project.selectedPackagingType == .development {
                     Divider()
-                    if let dev = store.deviceHub.availableDevices.first {
+                    if let dev = store.deviceHub.primaryDevice {
                         HStack(spacing: 8) {
                             Image(systemName: "iphone.and.arrow.forward")
                                 .foregroundStyle(.green)

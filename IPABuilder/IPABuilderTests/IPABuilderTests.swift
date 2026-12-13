@@ -1,6 +1,7 @@
 import XCTest
 import SwiftUI
 import AppKit
+import OSLog
 @testable import IPABuilder
 
 final class IPABuilderTests: XCTestCase {
@@ -1066,12 +1067,55 @@ final class IPABuilderTests: XCTestCase {
             }
         }
 
+        let legacy = ConnectedIOSDevice(identifier: "demo", udid: "fixture", name: "测试机", model: "iPhone X",
+            osVersion: "", transport: "wired", isAvailableNow: true, connectionState: .legacyUSBConnected)
+        let legacyStore = AppStore(inMemoryOnly: true)
+        legacyStore.deviceHub.devices = [legacy]
+        legacyStore.deviceHub.hasCompletedInitialScan = true
+        for dark in [false, true] {
+            for section in [DeviceWorkbenchView.WorkbenchSection.overview, .apps, .captureDiagnostics] {
+                let workbench = DeviceWorkbenchView(store: legacyStore, initialSection: section, disableAutoRefreshOnAppear: true)
+                    .environment(legacyStore)
+                    .environment(\.colorScheme, dark ? .dark : .light)
+                    .background(dark ? Color.black : Color.white)
+                renderCheck(workbench, size: NSSize(width: dark ? 1440 : 1060, height: 1020), auditName: "legacy_\(section)_\(dark)")
+            }
+            let guide = DeviceControlGuide(reason: legacy.controlBlockReason)
+                .environment(\.colorScheme, dark ? .dark : .light)
+                .background(dark ? Color.black : Color.white)
+            renderCheck(guide, size: NSSize(width: 340, height: 430), auditName: "control_help_\(dark)")
+        }
+        for update in [false, true] {
+            for dark in [false, true] {
+                let guide = DeviceHelperGuide(deviceName: "测试用 iPhone", updating: update, cancel: {}, approve: {})
+                    .environment(\.colorScheme, dark ? .dark : .light)
+                    .background(dark ? Color.black : Color.white)
+                renderCheck(guide, size: NSSize(width: 340, height: 304), auditName: "control_guide_\(update)_\(dark)")
+            }
+        }
         renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "overview_1060")
+        // 整页高度快照：工程概览的下降卡片（工程结构、依赖生态、Info.plist）只有在长图里才可见，
+        // 用于检查固定标签折行这类排版问题。
+        renderCheck(
+            MainWorkbenchView(store: store),
+            size: NSSize(width: 1440, height: 1700),
+            auditName: "overview_tall"
+        )
+        // 最小窗口宽度下的长图：双列标签最容易在这里被挤到折行。
+        renderCheck(
+            MainWorkbenchView(store: store),
+            size: NSSize(width: 1060, height: 1700),
+            auditName: "overview_tall_1060"
+        )
         store.selectedTab = .build
         store.themeMode = .dark
         renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1280, height: 820), auditName: "build_redesign_dark_1280")
+        // 宽窗口左右分栏：日志台必须吃满右栏剩余高度，不能被滚动容器挖出大块空白。
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1600, height: 1000), auditName: "build_split_1600")
         store.themeMode = .light
         renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1280, height: 820), auditName: "build_redesign_light_1280")
+        // 白天模式下的宽窗口分栏：日志内容区是浅色直角背景，最容易在圆角卡片四角露出毛边。
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1600, height: 1000), auditName: "build_split_1600_light")
         store.themeMode = .dark
         if !store.projects.isEmpty {
             store.projects[0].signingMode = .manual
@@ -2542,6 +2586,7 @@ final class IPABuilderTests: XCTestCase {
         XCTAssertEqual(devices.count, 2, "必须过滤掉 Xcode 27 返回的 Simulator 设备")
         XCTAssertEqual(devices[0].name, "Dev_iPhone_USB")
         XCTAssertTrue(devices[0].isAvailableNow)
+        XCTAssertEqual(devices[0].handheldFamily, .iphone)
         XCTAssertTrue(devices[0].displaySubtitle.contains("USB 有线"))
         XCTAssertEqual(devices[1].name, "Dev_iPhone_Offline")
         XCTAssertFalse(devices[1].isAvailableNow)
@@ -3037,6 +3082,16 @@ final class IPABuilderTests: XCTestCase {
         let storeReloaded = AppStore(inMemoryOnly: false, storageDirectory: tmpDir)
         XCTAssertEqual(storeReloaded.accentPalette, .auroraPurple)
         XCTAssertEqual(storeReloaded.themeMode, .dark)
+    }
+
+    @MainActor
+    func testSkippingGitWarningCannotBypassBuildBlockers() throws {
+        let store = AppStore(inMemoryOnly: true)
+        let project = IOSProjectRecord(rootPath: "/tmp/ipabuilder-unscanned")
+        store.projects = [project]
+        store.requestStartBuild(for: project.id, bypassWarnings: true)
+        XCTAssertTrue(store.showReadinessBlockerSheet)
+        XCTAssertFalse(store.isBuilding)
     }
 
     @MainActor
@@ -4395,5 +4450,1297 @@ private struct ShowcaseWindowFrame: View {
         .font(AppFont.body)
         .accentColor(store.accentPalette.color)
         .preferredColorScheme(colorScheme)
+    }
+}
+
+@MainActor
+final class DeviceInteractionRegressionTests: XCTestCase {
+    private final class InputRecorder: DeviceInputChannel {
+        var ready = true
+        var events: [DeviceInputEvent] = []
+        func acceptsInput(for identity: String) -> Bool { ready && identity == "phone" }
+        func receive(_ event: DeviceInputEvent) { events.append(event) }
+    }
+
+    func testPreviewInputTracksContinuousMotionAndHome() {
+        let channel = InputRecorder()
+        let input = DeviceInputService(channel: channel)
+        let size = CGSize(width: 200, height: 400)
+        input.pointer(.press, at: CGPoint(x: 100, y: 100), size: size, for: "phone")
+        input.home(for: "phone")
+        input.pointer(.move, at: CGPoint(x: 50, y: 200), size: size, for: "phone")
+        input.pointer(.release, at: CGPoint(x: -1, y: 410), size: size, for: "phone")
+        input.home(for: "phone")
+        XCTAssertEqual(channel.events, [.press(CGPoint(x: 0.5, y: 0.25), size),
+                                        .move(CGPoint(x: 0.25, y: 0.5)),
+                                        .release(CGPoint(x: 0, y: 1)), .home])
+    }
+
+    func testPreviewInputCancelsStaleContactsAndRejectsPartialGestures() {
+        let channel = InputRecorder()
+        let input = DeviceInputService(channel: channel)
+        let size = CGSize(width: 200, height: 400)
+        channel.ready = false
+        input.pointer(.press, at: .zero, size: size, for: "phone")
+        channel.ready = true
+        input.pointer(.move, at: .zero, size: size, for: "phone")
+        input.pointer(.release, at: .zero, size: size, for: "phone")
+        input.pointer(.press, at: CGPoint(x: CGFloat.nan, y: 0), size: size, for: "phone")
+        input.pointer(.press, at: CGPoint(x: -1, y: 0), size: size, for: "phone")
+        input.home(for: "other")
+        XCTAssertTrue(channel.events.isEmpty)
+        input.pointer(.press, at: .zero, size: size, for: "phone")
+        input.pointer(.release, at: .zero, size: size, for: "other")
+        input.pointer(.press, at: .zero, size: size, for: "phone")
+        input.pointer(.move, at: .zero, size: CGSize(width: 400, height: 200), for: "phone")
+        input.pointer(.release, at: .zero, size: size, for: "phone")
+        XCTAssertEqual(channel.events, [.press(.zero, size), .cancel, .press(.zero, size), .cancel])
+    }
+
+    func testLivePreviewDoesNotStartSigningOnPresentation() async throws {
+        let phone = makeDevice(identifier: "preview-fixture", name: "测试机", isAvailableNow: true)
+        let frames = DeviceLiveFrames.makeStream()
+        let preview = DeviceLivePreviewStore(liveFrameProvider: { _ in frames.stream })
+        preview.start(for: phone)
+        defer { preview.stop(); frames.continuation.finish() }
+        let context = try XCTUnwrap(CGContext(data: nil, width: 120, height: 260, bitsPerComponent: 8,
+                                               bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                               bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(red: 0.1, green: 0.2, blue: 0.35, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 120, height: 260))
+        frames.continuation.yield(try XCTUnwrap(context.makeImage()))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while !preview.isLive && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(preview.isLive)
+        let app = AppStore(inMemoryOnly: true)
+        for width in [1060, 1280] {
+            for dark in [false, true] {
+                let root = HStack(spacing: 0) {
+                    DeviceLiveMirrorCard(device: phone, displayName: phone.name, previewStore: preview,
+                        latestScreenshot: nil, isCapturingScreenshot: false, onCaptureScreenshot: {},
+                        onOpenScreenshot: { _ in }, onOpenFullscreen: {}).frame(width: 300)
+                    DeviceLiveMirrorFullscreenSheet(device: phone, displayName: phone.name,
+                                                    privacyMode: false, previewStore: preview)
+                }
+                .frame(width: CGFloat(width), height: 820)
+                .background(dark ? Color.black : Color.white)
+                .environment(app)
+                .environment(\.colorScheme, dark ? .dark : .light)
+                let host = NSHostingView(rootView: root)
+                host.frame = CGRect(x: 0, y: 0, width: CGFloat(width), height: 820)
+                let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                defer { window.contentView = nil; window.orderOut(nil) }
+                try await Task.sleep(for: .milliseconds(75))
+                host.layoutSubtreeIfNeeded()
+                XCTAssertEqual(preview.wiredControl.phase, .idle)
+                XCTAssertNil(preview.wiredControl.targetID)
+                let directory = URL(fileURLWithPath: "/tmp/ipabuilder-preview-check", isDirectory: true)
+                if FileManager.default.fileExists(atPath: directory.path) {
+                    let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                    host.cacheDisplay(in: host.bounds, to: rep)
+                    try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                        .write(to: directory.appendingPathComponent("preview-\(width)-\(dark).png"))
+                }
+            }
+        }
+    }
+
+    /// 用临时应答进程模拟手机，检查操控态不会降低画面亮度，且关闭输入后视频继续刷新。
+    func testControlKeepsPreviewBrightnessAndReturnsToViewingAfterIdle() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent("fixture.py")
+        let fixture = """
+        import sys, pathlib
+        print('{"state":"ready","message":""}',flush=True)
+        for line in sys.stdin:
+            print('{"state":"ack","message":""}',flush=True)
+        pathlib.Path(__file__).with_suffix(".closed").touch()
+        """
+        try fixture.write(to: script, atomically: true, encoding: .utf8)
+        let session = DeviceWiredControl(idleTimeout: .seconds(1), bridgeURL: script)
+        let phone = makeDevice(identifier: "control-fixture", name: "测试机", isAvailableNow: true)
+        let frames = DeviceLiveFrames.makeStream()
+        let preview = DeviceLivePreviewStore(liveFrameProvider: { _ in frames.stream }, wiredControl: session)
+        let app = AppStore(inMemoryOnly: true)
+        preview.start(for: phone)
+        defer { preview.stop(); frames.continuation.finish() }
+        let bitmap = try XCTUnwrap(CGContext(data: nil, width: 120, height: 260, bitsPerComponent: 8,
+                                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        bitmap.setFillColor(red: 0.8, green: 0.7, blue: 0.4, alpha: 1)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 120, height: 260))
+        let first = try XCTUnwrap(bitmap.makeImage())
+        frames.continuation.yield(first)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        while !preview.isLive && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let root = DeviceLiveMirrorCard(device: phone, displayName: phone.name, previewStore: preview,
+            latestScreenshot: nil, isCapturingScreenshot: false, onCaptureScreenshot: {},
+            onOpenScreenshot: { _ in }, onOpenFullscreen: {}).frame(width: 300, height: 740).environment(app)
+        let host = NSHostingView(rootView: root)
+        host.frame = CGRect(x: 0, y: 0, width: 300, height: 740)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.orderOut(nil) }
+        func centerColor(_ state: String) throws -> NSColor {
+            host.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let folder = URL(fileURLWithPath: "/tmp/ipabuilder-preview-check", isDirectory: true)
+            if FileManager.default.fileExists(atPath: folder.path) {
+                try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                    .write(to: folder.appendingPathComponent("brightness-\(state).png"))
+            }
+            return try XCTUnwrap(rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+        }
+        try await Task.sleep(for: .milliseconds(75))
+        let before = try centerColor("before")
+        XCTAssertGreaterThan(before.redComponent, 0.7)
+        preview.startControl(for: phone, team: "AAAAAAAAAA", apps: [])
+        while session.phase == .starting && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(preview.isControlling)
+        try await Task.sleep(for: .milliseconds(100))
+        let during = try centerColor("during")
+        XCTAssertEqual(before.redComponent, during.redComponent, accuracy: 0.005)
+        XCTAssertEqual(before.greenComponent, during.greenComponent, accuracy: 0.005)
+        XCTAssertEqual(before.blueComponent, during.blueComponent, accuracy: 0.005)
+        try await Task.sleep(for: .milliseconds(450))
+        frames.continuation.yield(first)
+        preview.sendHome(to: phone)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(preview.isControlling, "真实操作应重置空闲时间")
+        let marker = directory.appendingPathComponent("fixture.closed")
+        while !FileManager.default.fileExists(atPath: marker.path) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertEqual(session.phase, .idle)
+        XCTAssertTrue(preview.isLive)
+        XCTAssertEqual(preview.requestedDeviceID, phone.id)
+        let layoutChange = expectation(description: "同尺寸视频帧不应改变外层布局")
+        layoutChange.isInverted = true
+        withObservationTracking {
+            XCTAssertEqual(preview.frameSize, CGSize(width: 120, height: 260))
+        } onChange: { layoutChange.fulfill() }
+        let next = try XCTUnwrap(bitmap.makeImage())
+        frames.continuation.yield(next)
+        while preview.frame !== next && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(preview.frame === next)
+        await fulfillment(of: [layoutChange], timeout: 0.05)
+        preview.stop()
+        XCTAssertNil(preview.frameSize)
+    }
+
+    /// 前一条指令完成时，尚未松手的滑动应保留起点，已经结束的输入不得重放。
+    func testOverlappingGesturesOnlySubmitLiveDrags() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent("fixture.py")
+        let fixture = """
+        import sys, json, pathlib, time
+        print('{"state":"ready","message":""}', flush=True)
+        for line in sys.stdin:
+            with pathlib.Path(__file__).with_suffix(".log").open("a") as output:
+                print(json.loads(line)["action"], file=output)
+            time.sleep(0.05)
+            print('{"state":"ack","message":""}', flush=True)
+        """
+        try fixture.write(to: script, atomically: true, encoding: .utf8)
+        let session = DeviceWiredControl(bridgeURL: script)
+        let phone = makeDevice(identifier: "gesture-fixture", name: "测试机", isAvailableNow: true)
+        session.start(device: phone, team: "AAAAAAAAAA", apps: [])
+        defer { session.stop() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        func waitUntilReady() async throws {
+            while (session.phase == .starting || session.busy) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(session.phase, .active)
+            XCTAssertFalse(session.busy)
+        }
+        try await waitUntilReady()
+        let input = DeviceInputService(channel: session)
+        func pointer(_ phase: DeviceInputService.Phase, _ x: CGFloat) {
+            input.pointer(phase, at: CGPoint(x: x, y: 100), size: CGSize(width: 200, height: 400),
+                          for: phone.physicalIdentityKey)
+        }
+        pointer(.press, 150)
+        pointer(.release, 50)
+        XCTAssertTrue(session.busy)
+        pointer(.press, 150)
+        pointer(.release, 50)
+        input.home(for: phone.physicalIdentityKey)
+        pointer(.press, 150)
+        try await waitUntilReady()
+        pointer(.release, 50)
+        XCTAssertTrue(session.busy)
+        pointer(.press, 100)
+        try await waitUntilReady()
+        pointer(.release, 100)
+        XCTAssertFalse(session.busy)
+        let log = try String(contentsOf: directory.appendingPathComponent("fixture.log"), encoding: .utf8)
+        XCTAssertEqual(log.split(separator: "\n"), ["drag", "drag"])
+    }
+
+    func testControlPrioritizesRunningAppsWithoutDroppingOtherCandidates() {
+        let inactive = DeviceInstalledApp(bundleIdentifier: "sample.idle", name: "未运行", version: "1", buildNumber: "1",
+                                          isDeveloperApp: false, isRemovable: true)
+        var active = inactive
+        active.bundleIdentifier = "sample.active"
+        active.appURL = "file:///private/var/mobile/Example.app/"
+        let processes = [DeviceRunningProcess(pid: 1, executablePath: "/var/mobile/Example.app/Example")]
+        XCTAssertEqual(DeviceWiredControl.orderedApps([inactive, active], processes: processes),
+                       ["sample.active", "sample.idle"])
+    }
+
+    func testWiredControlPrefersDeviceRunnerOverBusinessProject() {
+        func profile(_ team: String, _ pattern: String) -> ProvisioningProfileInfo {
+            ProvisioningProfileInfo(uuid: UUID().uuidString, name: "测试", teamID: team, teamName: team,
+                                    appIDPattern: team + "." + pattern, creationDate: nil,
+                                    expirationDate: .distantFuture, profileType: .development,
+                                    provisionedDeviceCount: 1, provisionedDeviceUDIDs: ["00000001-ABCDEF0123456789"],
+                                    filePath: "")
+        }
+        let runner = profile("BBBBBBBBBB", "com.ipabuilder.devicecontrol.tbbbbbbbbbb.xctrunner")
+        let business = profile("AAAAAAAAAA", "com.example.business")
+        var expired = profile("CCCCCCCCCC", "*")
+        expired.expirationDate = .distantPast
+        var distribution = profile("DDDDDDDDDD", "*")
+        distribution.profileType = .adHoc
+        let profiles = [business, expired, distribution, runner, runner]
+        let options = DeviceWiredControl.localRunnerTeams(udid: "00000001abcdef0123456789",
+                                                          profiles: profiles + [profile("CCCCCCCCCC", "*")])
+        XCTAssertEqual(options, ["BBBBBBBBBB"])
+        XCTAssertTrue(DeviceWiredControl.localRunnerTeams(udid: "other", profiles: profiles).isEmpty)
+        var outdated = runner
+        outdated.expirationDate = .distantPast
+        var wrongType = runner
+        wrongType.profileType = .adHoc
+        XCTAssertTrue(DeviceWiredControl.localRunnerTeams(udid: "00000001-ABCDEF0123456789",
+                                                          profiles: [business, outdated, wrongType]).isEmpty)
+    }
+
+    /// 复现 Xcode 27 的独立测试宿主配置，确保启动阶段不会再次安装测试包。
+    func testWiredControlUsesInstalledRunnerAndPreservesUnderlyingErrors() async throws {
+        let resource = try XCTUnwrap(Bundle.main.url(forResource: "USBControl", withExtension: "bundle"))
+        let script = """
+        import sys, tempfile, plistlib
+        from pathlib import Path
+        sys.path.insert(0, sys.argv[1])
+        import bridge
+        identifier = "com.ipabuilder.devicecontrol.tabcdefghij.xctrunner"
+        appInfo = dict(bundleIdentifier=identifier, version="1.0", bundleVersion=bridge.HELPER_BUILD, builtByDeveloper=True)
+        assert bridge.compatible_runner([appInfo], identifier)
+        assert not bridge.compatible_runner([], identifier)
+        assert not bridge.compatible_runner([appInfo], "another")
+        assert not bridge.compatible_runner([dict(appInfo, bundleVersion="1")], identifier)
+        assert not bridge.compatible_runner([dict(appInfo, builtByDeveloper=False)], identifier)
+        import threading, json, subprocess
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(prefix="ipabuilder-consent-") as tmp:
+            for build in ["1", "2", bridge.HELPER_BUILD, "999"]:
+                data = json.dumps({"result":{"apps":[dict(appInfo, bundleVersion=build)]}})
+                result = subprocess.CompletedProcess([], 0, stdout=data)
+                with patch.object(bridge.subprocess, "run", return_value=result):
+                    try:
+                        path, updating = bridge.existing_test(Path(tmp), "fixture", "ABCDEFGHIJ", {})
+                    except ValueError:
+                        assert build == "999"
+                    else:
+                        assert build != "999"
+                        if build == bridge.HELPER_BUILD:
+                            assert not updating and path.is_file()
+                            assert plistlib.loads(path.read_bytes())["DeviceControlProbe"]["SystemAttachmentLifetime"] == "keepNever"
+                        else:
+                            assert updating and path is None
+            project = bridge.prepare(Path(tmp))
+            for updating in [True, False]:
+                with patch.object(bridge, "existing_test", return_value=(None, updating)), patch.object(bridge, "run_stage") as stage, patch.object(bridge, "emit") as emit:
+                    bridge.control(project, "platform=iOS,id=fixture", "", 1, None, "ABCDEFGHIJ", [], threading.Event(), 1)
+                    stage.assert_not_called()
+                    emit.assert_called_once_with("needsInstall", "update" if updating else "install")
+        with tempfile.TemporaryDirectory(prefix="ipabuilder-runner-test-") as directory:
+            products = Path(directory)
+            app = products / "Debug-iphoneos/DeviceControlProbe-Runner.app"
+            (app / "PlugIns/DeviceControlProbe.xctest").mkdir(parents=True)
+            bundle = "com.ipabuilder.devicecontrol.tabcdefghij.xctrunner"
+            (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": bundle}))
+            manifest = products / "Control.xctestrun"
+            target = dict(TestHostPath="host", TestBundlePath="bundle", DependentProductPaths=["host"],
+                          TestHostBundleIdentifier=bundle)
+            manifest.write_bytes(plistlib.dumps(dict(TestConfigurations=[dict(TestTargets=[target])])))
+            try:
+                bridge.prepare_installed_test(products, "AAAAAAAAAA", {})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("不应启动其他团队的运行器")
+            assert bridge.prepare_installed_test(products, "ABCDEFGHIJ", {"IPA_CONTROL_PORT":"51000"}) == (app, manifest)
+            target = plistlib.loads(manifest.read_bytes())["TestConfigurations"][0]["TestTargets"][0]
+            assert target["UseDestinationArtifacts"]
+            assert target["SystemAttachmentLifetime"] == "keepNever"
+            assert target["TestBundleDestinationRelativePath"] == "__TESTHOST__/PlugIns/DeviceControlProbe.xctest"
+            assert not {"TestHostPath", "TestBundlePath", "DependentProductPaths"}.intersection(target)
+            assert target["EnvironmentVariables"]["IPA_CONTROL_PORT"] == "51000"
+            wrapper = "Failed to install or launch the test runner. "
+            assert "安装方式" in bridge.build_failure(wrapper + "Root install style is not supported on this device")
+            assert "信任" in bridge.build_failure(wrapper + "Developer App Certificate is not trusted")
+            assert "解锁" in bridge.build_failure(wrapper + "The device is locked")
+        """
+        let result = await ShellRunner.run(executable: "/usr/bin/xcrun",
+                                           arguments: ["python3", "-I", "-B", "-c", script, resource.path])
+        XCTAssertTrue(result.succeeded, result.stderr)
+    }
+
+    func testWiredControlShipsRunnerAndRejectsMissingHardwareIdentity() async throws {
+        let resource = try XCTUnwrap(Bundle.main.url(forResource: "USBControl", withExtension: "bundle"))
+        for name in ["bridge.py", "Runner.swift", "Runner.pbxproj", "Helper60@2x.png", "Helper60@3x.png", "Helper76@2x.png", "Helper83.5@2x.png"] {
+            XCTAssertTrue(FileManager.default.isReadableFile(atPath: resource.appendingPathComponent(name).path))
+        }
+        var target = makeDevice(identifier: "fixture", name: "测试设备", isAvailableNow: true)
+        target.udid = ""
+        let session = DeviceWiredControl()
+        session.start(device: target, team: "", apps: [])
+        defer { session.stop() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while session.phase == .starting, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(session.phase, .failed("当前设备缺少有效的硬件 UDID"))
+        XCTAssertNil(session.targetID)
+    }
+
+    func testDeviceActionScopeStillResolvesOriginalDeviceAfterSelectionChanges() {
+        let original = makeDevice(identifier: "device-a", name: "iPhone A", isAvailableNow: true)
+        let replacement = makeDevice(identifier: "device-b", name: "iPhone B", isAvailableNow: true)
+        let scope = DeviceActionScope(device: original)
+
+        XCTAssertEqual(scope.resolve(in: [replacement, original])?.id, original.id)
+        XCTAssertNil(scope.resolve(in: [replacement]))
+    }
+
+    func testProfileRemovalSummaryOnlyReportsSuccessWhenEveryRequestedProfileWasRemoved() {
+        let partial = DeviceProfileRemovalSummary(requestedCount: 2, removedCount: 1)
+        let complete = DeviceProfileRemovalSummary(requestedCount: 2, removedCount: 2)
+
+        XCTAssertFalse(partial.succeeded)
+        XCTAssertEqual(partial.failedCount, 1)
+        XCTAssertTrue(complete.succeeded)
+        XCTAssertEqual(complete.failedCount, 0)
+    }
+
+    func testSandboxDirectoryLoadGuardRejectsResultsFromSupersededDirectory() {
+        var guardState = DeviceSandboxDirectoryLoadGuard()
+        let documentsRequest = guardState.begin(directory: "Documents")
+        let libraryRequest = guardState.begin(directory: "Library")
+
+        XCTAssertFalse(guardState.shouldApply(documentsRequest))
+        XCTAssertTrue(guardState.shouldApply(libraryRequest))
+    }
+
+    func testSandboxPreviewFilesCleanupRemovesTrackedTemporaryDirectory() throws {
+        var previewFiles = DeviceSandboxPreviewFiles()
+        let directory = previewFiles.createDirectory()
+        let sample = directory.appendingPathComponent("preview.txt")
+        try Data("preview".utf8).write(to: sample)
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sample.path))
+        previewFiles.cleanup()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    func testBuildWorkbenchUsesStackedLayoutForMinimumWindowWidth() {
+        XCTAssertEqual(BuildWorkbenchLayoutMode.resolve(availableWidth: 780), .stacked)
+        XCTAssertEqual(BuildWorkbenchLayoutMode.resolve(availableWidth: 800), .split)
+        XCTAssertEqual(BuildWorkbenchLayoutMode.resolve(availableWidth: 1_200), .split)
+    }
+
+    func testToastTextNormalizerStripsLeadingEmojiOnly() {
+        XCTAssertEqual(ToastTextNormalizer.normalized("⚠️ 真机已断开连接：QA_iPhoneX"), "真机已断开连接：QA_iPhoneX")
+        XCTAssertEqual(ToastTextNormalizer.normalized("✅ 重签成功"), "重签成功")
+        XCTAssertEqual(ToastTextNormalizer.normalized("  ❌  推送失败"), "推送失败")
+        // 正文中的数字、书名号、普通中文不能被误删。
+        XCTAssertEqual(ToastTextNormalizer.normalized("3 台真机安装成功"), "3 台真机安装成功")
+        XCTAssertEqual(ToastTextNormalizer.normalized("「COOLFLY」打包成功"), "「COOLFLY」打包成功")
+        XCTAssertEqual(ToastTextNormalizer.normalized(""), "")
+    }
+
+    /// 采集会话闸门必须严格串行：新会话要等旧会话彻底释放。
+    func testCaptureSessionGateSerializesSessions() async {
+        let gate = CaptureSessionGate()
+        let first = await gate.acquire()
+        XCTAssertTrue(first)
+
+        let grantedBeforeRelease = expectation(description: "释放前不应获得闸门")
+        grantedBeforeRelease.isInverted = true
+        let second = Task { () -> Bool in
+            let granted = await gate.acquire()
+            if granted { grantedBeforeRelease.fulfill() }
+            return granted
+        }
+
+        await fulfillment(of: [grantedBeforeRelease], timeout: 0.4)
+        gate.release()
+
+        let granted = await second.value
+        XCTAssertTrue(granted, "旧会话释放后，新会话应获得闸门")
+        gate.release()
+    }
+
+    func testLiveOverviewOnConnectedDeviceWhenRequested() async throws {
+        guard let identifier = ProcessInfo.processInfo.environment["IPABUILDER_TEST_PREVIEW_DEVICE"],
+              !identifier.isEmpty else {
+            throw XCTSkip("设置目标真机后运行连续取帧验证。")
+        }
+        let store = DeviceLivePreviewStore()
+        let devices = await DeviceInstallService.listConnectedDevices()
+        let device = try XCTUnwrap(devices.first { device in
+            device.isAvailableNow && [device.identifier, device.udid, device.name].contains(identifier)
+        })
+        store.start(for: device)
+        defer { store.stop() }
+        let startupDeadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while store.hasIntent, store.frame == nil, ContinuousClock.now < startupDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        var previous = try XCTUnwrap(store.frame, "当前实况状态为 \(store.phase)")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        var updates = 0
+        while ContinuousClock.now < deadline {
+            if let frame = store.frame, frame !== previous {
+                previous = frame
+                updates += 1
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        Logger(subsystem: "IPABuilderTests", category: "LivePreview").notice("工作台实况两秒更新帧数 \(updates)")
+        XCTAssertGreaterThanOrEqual(updates, 24, "请在真机播放动态画面后执行连续取帧验证。")
+    }
+
+    /// 实测 macOS 27 + iPhone X：CoreMediaIO 的 localizedName 是设备真实名 "QA_iPhoneX"，
+    /// 而列表里老机型只能用型号名 "iPhone X" 兜底，两者必须互为子串才能匹配上。
+    func testScreenSourceNameKeyMatchesRenamedDeviceAndModelFallback() {
+        let renamed = DeviceNativeScreenStream.nameKey("QA_iPhoneX")
+        let modelFallback = DeviceNativeScreenStream.nameKey("iPhone X")
+        XCTAssertTrue(renamed.contains(modelFallback))
+        XCTAssertTrue(
+            DeviceNativeScreenStream.nameKey("QA_iPhone17")
+                .contains(DeviceNativeScreenStream.nameKey("iPhone 17"))
+        )
+        XCTAssertFalse(modelFallback.contains(DeviceNativeScreenStream.nameKey("iPhone 17")))
+    }
+
+    /// ECID 需要同时支持十六进制与十进制两种 uniqueID 形态。
+    func testEcidIdentifiersCoverHexAndDecimalForms() {
+        let keys = DeviceNativeScreenStream.ecidIdentifiers("0x123456789ABCD")
+        XCTAssertEqual(keys, ["123456789abcd", "320255973501901"])
+        XCTAssertTrue(DeviceNativeScreenStream.ecidIdentifiers("").isEmpty)
+        XCTAssertTrue(DeviceNativeScreenStream.ecidIdentifiers("not-an-ecid").isEmpty)
+    }
+
+    /// 实测 iPhone X（iOS 16）对 devicectl process 一律返回 1014：能力缺失，不能提示用户重试。
+    func testLegacyDeviceProcessControlErrorExplainsMissingCapability() {
+        let device = makeDevice(identifier: "legacy", name: "iPhone X", isAvailableNow: true)
+        let message = DeviceHubService.friendlyProcessControlError(
+            rawOutput: "ERROR: This device does not support acquiring a usage assertion. (com.apple.dt.CoreDeviceError error 1014 (0x3F6))",
+            exitCode: 1,
+            device: device
+        )
+        XCTAssertTrue(message.contains("iOS 17"), "应说明能力下限，实际：\(message)")
+        XCTAssertFalse(message.lowercased().contains("retry"), "能力缺失不应提示重试")
+    }
+
+    /// iOS 17+ 锁屏返回 4016：这是可恢复状态，提示解锁即可。
+    func testLockedCoreDeviceProcessErrorAsksUserToUnlock() {
+        let device = makeDevice(identifier: "modern", name: "iPhone 17", isAvailableNow: true)
+        let message = DeviceHubService.friendlyProcessControlError(
+            rawOutput: "ERROR: The device is not able to fulfill the requested usage assertion requirements. (com.apple.dt.CoreDeviceError error 4016 (0xFB0))",
+            exitCode: 1,
+            device: device
+        )
+        XCTAssertTrue(message.contains("解锁"), "应提示解锁，实际：\(message)")
+    }
+
+    func testControlChecksConnectionBeforeSigningOrLaunchingBridge() throws {
+        var phone = makeDevice(identifier: "legacy", name: "旧手机", isAvailableNow: true)
+        XCTAssertNil(phone.controlBlockReason)
+        phone.osVersion = "16.7"
+        XCTAssertNotNil(phone.controlBlockReason)
+        phone.osVersion = ""
+        phone.connectionState = .legacyUSBConnected
+        let reason = try XCTUnwrap(phone.controlBlockReason)
+        XCTAssertTrue(reason.contains("传统 USB"))
+        let session = DeviceWiredControl(bridgeURL: nil)
+        session.start(device: phone, team: "ABCDEFGHIJ", apps: [], install: true)
+        XCTAssertEqual(session.phase, .failed(reason))
+        phone.connectionState = .usbNeedsTrust
+        XCTAssertTrue(phone.controlBlockReason?.contains("信任") == true)
+        phone.connectionState = .usbLocked
+        XCTAssertTrue(phone.controlBlockReason?.contains("解锁") == true)
+        phone.connectionState = .coreDeviceReady
+        phone.developerModeDisabled = true
+        XCTAssertTrue(phone.controlBlockReason?.contains("开发者模式") == true)
+        phone.developerModeDisabled = false
+        phone.transport = "localNetwork"
+        XCTAssertNotNil(phone.controlBlockReason)
+    }
+
+    func testLegacyScreenshotUsesOnlyCurrentDeviceLiveFrame() async throws {
+        var phone = makeDevice(identifier: "legacy", name: "测试机", isAvailableNow: true)
+        phone.connectionState = .legacyUSBConnected
+        phone.udid = String(repeating: "1", count: 40)
+        let hub = DeviceHubStore()
+        hub.devices = [phone]
+        let frames = DeviceLiveFrames.makeStream()
+        let preview = DeviceLivePreviewStore(transientPreviewProvider: { _ in
+            XCTFail("传统 USB 不应调用系统截屏")
+            return DeviceTransientPreviewResult(succeeded: false, data: nil, message: "不支持")
+        }, liveFrameProvider: { _ in frames.stream })
+        hub.livePreview = preview
+        await preview.loadIdlePreviewIfNeeded(for: phone, force: true)
+        XCTAssertFalse(preview.isRefreshingIdlePreview)
+        preview.start(for: phone)
+        defer {
+            preview.stop()
+            frames.continuation.finish()
+            hub.clearScreenshots(forDeviceID: phone.id)
+        }
+        let context = try XCTUnwrap(CGContext(data: nil, width: 12, height: 24, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        frames.continuation.yield(try XCTUnwrap(context.makeImage()))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !preview.isLive && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        var other = phone
+        other.udid = String(repeating: "2", count: 40)
+        XCTAssertNil(preview.currentFrame(for: other))
+        let mismatch = await hub.captureScreenshot(for: other)
+        XCTAssertFalse(mismatch.0)
+        let result = await hub.captureScreenshot(for: phone)
+        XCTAssertTrue(result.0, result.1)
+        let shot = try XCTUnwrap(hub.latestScreenshot(forDeviceID: phone.id))
+        XCTAssertEqual(NSImage(contentsOfFile: shot.filePath)?.size, CGSize(width: 12, height: 24))
+        preview.stop()
+        let stopped = await hub.captureScreenshot(for: phone)
+        XCTAssertFalse(stopped.0)
+        XCTAssertEqual(hub.capturedScreenshots.count, 1)
+    }
+
+    /// 老机型必须被 UI 判定为不支持远程进程控制。
+    func testLegacyDeviceDoesNotAdvertiseRemoteProcessControl() {
+        var legacy = makeDevice(identifier: "usb:legacy", name: "iPhone X", isAvailableNow: true)
+        legacy.transport = "wired"
+        legacy.connectionState = .legacyUSBConnected
+        XCTAssertFalse(legacy.supportsRemoteProcessControl)
+
+        let modern = makeDevice(identifier: "modern", name: "iPhone 17", isAvailableNow: true)
+        XCTAssertTrue(modern.supportsRemoteProcessControl)
+    }
+
+    func testInspectionBoundsSlowProcessesAndKeepsSuccessfulOutput() async {
+        let normal = await ShellRunner.inspect(executable: "/usr/bin/printf", arguments: ["配置完成"], timeout: .seconds(3))
+        XCTAssertTrue(normal.succeeded)
+        XCTAssertEqual(normal.stdout, "配置完成")
+        let start = ContinuousClock.now
+        let slow = await ShellRunner.inspect(executable: "/bin/sleep", arguments: ["10"], timeout: .milliseconds(120))
+        XCTAssertEqual(slow.exitCode, 124)
+        XCTAssertLessThan(start.duration(to: .now), .seconds(3))
+        let work = Task { await ShellRunner.inspect(executable: "/bin/sleep", arguments: ["10"], timeout: .seconds(20)) }
+        work.cancel()
+        let result = await work.value
+        XCTAssertEqual(result.exitCode, 130)
+    }
+
+    func testConflictingDeviceHandlesAndOverlappingInstallsAreRejected() async throws {
+        let hub = DeviceHubStore()
+        var first = makeDevice(identifier: "collision", name: "测试一", isAvailableNow: true)
+        first.udid = "11111111-1111111111111111"
+        var other = first
+        other.udid = "22222222-2222222222222222"
+        let rejected = await hub.batchInstall(ipaPath: "", to: [first, other])
+        XCTAssertEqual(rejected.count, 2)
+        XCTAssertTrue(rejected.allSatisfy { !$0.succeeded && $0.message.contains("标识冲突") })
+        hub.isBatchInstalling = true
+        let duplicate = await hub.batchInstall(ipaPath: "", to: [first, first])
+        XCTAssertEqual(duplicate.count, 1)
+        XCTAssertTrue(try XCTUnwrap(duplicate.first).message.contains("等待完成"))
+        XCTAssertTrue(hub.isBatchInstalling)
+        XCTAssertTrue(hub.batchInstallStatuses.isEmpty)
+    }
+
+    func testSourceSelectionRejectsAmbiguousAndUnrelatedScreens() throws {
+        let sources = [("random", "Test Phone"), ("target", "Test_Phone")]
+        XCTAssertThrowsError(try DeviceNativeScreenStream.matchingSource(
+            in: sources, udid: "unknown", ecidKeys: [], name: "testphone"))
+        XCTAssertEqual(try DeviceNativeScreenStream.matchingSource(
+            in: sources, udid: "target", ecidKeys: [], name: "testphone"), 1)
+        XCTAssertNil(try DeviceNativeScreenStream.matchingSource(
+            in: [("random", "Phone 17 Pro")], udid: "unknown", ecidKeys: [], name: "phone17"))
+        XCTAssertEqual(try DeviceNativeScreenStream.matchingSource(
+            in: [("random", "Test Phone")], udid: "unknown", ecidKeys: [], name: "testphone"), 0)
+    }
+
+    func testPreviewRequiresAvailableUSBDeviceAndAcceptsOlderSnapshots() {
+        var phone = makeDevice(identifier: "old", name: "测试机", isAvailableNow: true)
+        phone.connectionState = .offline
+        XCTAssertTrue(phone.supportsLiveStream)
+        phone.transport = "localNetwork"
+        XCTAssertFalse(phone.supportsLiveStream)
+        phone.transport = "wired"
+        phone.connectionState = .coreDeviceReady
+        phone.isAvailableNow = false
+        XCTAssertFalse(phone.supportsLiveStream)
+    }
+
+    func testLivePreviewAudioIsOptIn() {
+        XCTAssertFalse(DeviceLivePreviewStore().isAudioEnabled)
+        let control = LivePreviewAudioControl()
+        XCTAssertFalse(control.isEnabled)
+        control.setEnabled(false)
+        XCTAssertFalse(control.isEnabled)
+        control.setEnabled(true)
+        XCTAssertTrue(control.isEnabled)
+    }
+
+    /// 模拟连续换机启停，验证采集任务全部退出且旧画面不会被展示。
+    func testThirtyPreviewSessionsReleaseEveryStream() async throws {
+        let finished = expectation(description: "全部视频流收到结束通知")
+        finished.expectedFulfillmentCount = 30
+        let frame = try XCTUnwrap(CGContext(data: nil, width: 12, height: 24, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage())
+        let store = DeviceLivePreviewStore(liveFrameProvider: { _ in
+            DeviceLiveFrames(bufferingPolicy: .bufferingNewest(1)) { continuation in
+                continuation.onTermination = { _ in finished.fulfill() }
+                continuation.yield(frame)
+            }
+        })
+        for index in 0..<30 {
+            let device = makeDevice(identifier: "qa-\(index)", name: "测试机", isAvailableNow: true)
+            store.start(for: device)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+            while !store.isLive && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(3)) }
+            XCTAssertTrue(store.isLive)
+            XCTAssertEqual(store.requestedDeviceID, device.id)
+            store.stop()
+            XCTAssertNil(store.frame)
+            XCTAssertFalse(store.isAudioEnabled)
+        }
+        await fulfillment(of: [finished], timeout: 3)
+    }
+
+    func testLiveOverviewRefreshesFramesFromSelectedDeviceUntilStopped() async throws {
+        let device = makeDevice(identifier: "screen-device", name: "测试设备", isAvailableNow: true)
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 12, pixelsHigh: 24, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        let frame = try XCTUnwrap(bitmap.cgImage)
+        let frames = DeviceLiveFrames.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let started = expectation(description: "仅打开一次选中设备的视频流")
+        started.assertForOverFulfill = true
+        let store = DeviceLivePreviewStore(transientPreviewProvider: { _ in
+            XCTFail("打开实况时不应调用静帧接口")
+            return DeviceTransientPreviewResult(succeeded: false, data: nil, message: "")
+        }, liveFrameProvider: { target in
+            XCTAssertEqual(target.id, device.id)
+            started.fulfill()
+            return frames.stream
+        })
+        store.start(for: device)
+        store.start(for: device)
+        await fulfillment(of: [started], timeout: 3)
+        frames.continuation.yield(frame)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !store.isLive, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(store.phase, .live(width: 12, height: 24))
+        store.stop()
+        frames.continuation.yield(frame)
+        frames.continuation.finish()
+        await Task.yield()
+        XCTAssertEqual(store.phase, .idle)
+        XCTAssertNil(store.frame)
+        XCTAssertFalse(store.hasIntent)
+    }
+
+    /// 设备短暂掉线（拔线/休眠）只是暂停，用户意图保留；同硬件重新出现即自动续流。
+    func testLiveOverviewPausesAndResumesWhenSameHardwareReconnects() async throws {
+        let hardwareUDID = "00008150-00123456789ABCDE"
+        let device = ConnectedIOSDevice(
+            identifier: "device-a",
+            udid: hardwareUDID,
+            name: "设备 A",
+            model: "iPhone 17",
+            osVersion: "27.2",
+            transport: "wired",
+            isAvailableNow: true,
+            connectionState: .coreDeviceReady
+        )
+        let resumed = expectation(description: "同硬件重插后自动续流")
+        let first = DeviceLiveFrames.makeStream()
+        let second = DeviceLiveFrames.makeStream()
+        let store = DeviceLivePreviewStore(liveFrameProvider: { target in
+            if target.id == device.id {
+                resumed.fulfill()
+                return first.stream
+            }
+            return second.stream
+        })
+        store.start(for: device)
+        await fulfillment(of: [resumed], timeout: 3)
+
+        let image = try XCTUnwrap(CGContext(data: nil, width: 12, height: 24, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage())
+        first.continuation.yield(image)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !store.isLive && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(store.frame)
+        store.switchDeviceIfRequested(to: nil, available: [])
+        XCTAssertNil(store.frame)
+        XCTAssertNil(store.frameSize)
+        XCTAssertTrue(store.hasIntent, "掉线不应清空用户意图")
+        guard case .unavailable = store.phase else {
+            return XCTFail("掉线后应暂停并提示，实际为 \(store.phase)")
+        }
+
+        // 同一物理硬件（UDID 不变）以新的 CoreDevice 句柄重新出现。
+        var reconnected = device
+        reconnected.identifier = "device-a-new-handle"
+        reconnected.udid = device.udid
+        XCTAssertEqual(reconnected.physicalIdentityKey, device.physicalIdentityKey)
+        store.switchDeviceIfRequested(to: reconnected, available: [reconnected])
+        XCTAssertEqual(store.requestedDeviceID, reconnected.id)
+        XCTAssertTrue(store.hasIntent)
+    }
+
+    /// 自动刷新发现的另一台设备不得悄悄劫持正在进行的实况。
+    func testLiveOverviewDoesNotMigrateOnBackgroundRefreshForOtherDevice() async throws {
+        let target = makeDevice(identifier: "device-live", name: "实况机", isAvailableNow: true)
+        let other = makeDevice(identifier: "device-other", name: "另一台", isAvailableNow: true)
+        let started = expectation(description: "目标设备已开流")
+        let store = DeviceLivePreviewStore(liveFrameProvider: { _ in
+            started.fulfill()
+            return DeviceLiveFrames.makeStream().stream
+        })
+        store.start(for: target)
+        await fulfillment(of: [started], timeout: 3)
+
+        store.switchDeviceIfRequested(to: other, available: [target, other])
+        XCTAssertEqual(store.requestedDeviceID, target.id, "后台刷新不应切换实况目标")
+    }
+
+    func testLiveOverviewDiscardsLateFailureAfterDeviceSwitch() async throws {
+        let previous = makeDevice(identifier: "first", name: "设备一", isAvailableNow: true)
+        let current = makeDevice(identifier: "second", name: "设备二", isAvailableNow: true)
+        let started = expectation(description: "首台设备已打开视频流")
+        let first = DeviceLiveFrames.makeStream()
+        let second = DeviceLiveFrames.makeStream()
+        let store = DeviceLivePreviewStore(liveFrameProvider: { device in
+            if device.id == previous.id {
+                started.fulfill()
+                return first.stream
+            }
+            return second.stream
+        })
+        store.start(for: previous)
+        await fulfillment(of: [started], timeout: 3)
+        store.switchDeviceIfRequested(to: current, available: [current], userInitiated: true)
+        first.continuation.finish(throwing: NSError(domain: "PreviewTest", code: 1))
+        second.continuation.finish(throwing: NSError(
+            domain: "PreviewTest", code: 2, userInfo: [NSLocalizedDescriptionKey: current.name]
+        ))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while store.hasIntent, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(store.phase, .unavailable(current.name))
+        XCTAssertNil(store.frame)
+        XCTAssertFalse(store.hasIntent)
+    }
+
+    func testDeviceOverviewStacksMirrorAboveHardwareForNarrowDetailWidth() {
+        XCTAssertEqual(DeviceOverviewLayoutMode.resolve(availableWidth: 840), .stacked)
+        XCTAssertEqual(DeviceOverviewLayoutMode.resolve(availableWidth: 936), .sideBySide)
+        XCTAssertEqual(DeviceOverviewLayoutMode.resolve(availableWidth: 1_120), .sideBySide)
+    }
+
+    func testDeviceMirrorMetricsPreserveIPadAspectRatioWithoutVerticalLetterboxing() {
+        let metrics = DeviceMirrorMetrics.resolve(
+            frameSize: CGSize(width: 2_048, height: 2_732),
+            model: "iPad Pro"
+        )
+
+        XCTAssertEqual(metrics.displaySize.width, 250, accuracy: 0.01)
+        XCTAssertEqual(metrics.displaySize.height, 333.5, accuracy: 0.5)
+        XCTAssertEqual(metrics.outerSize.width, 270, accuracy: 0.01)
+        XCTAssertEqual(metrics.outerSize.height, 353.5, accuracy: 0.5)
+    }
+
+    func testDeviceMirrorMetricsMatchPhoneScreenRatioWithoutSideBars() {
+        let metrics = DeviceMirrorMetrics.resolve(
+            frameSize: CGSize(width: 1_206, height: 2_622),
+            model: "iPhone 17"
+        )
+
+        XCTAssertEqual(
+            metrics.displaySize.width / metrics.displaySize.height,
+            1_206.0 / 2_622.0,
+            accuracy: 0.0001
+        )
+    }
+
+    func testIdlePreviewUsesTransientSnapshotWithoutStartingLiveSession() async throws {
+        let representation = try XCTUnwrap(
+            NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: 120,
+                pixelsHigh: 262,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            )
+        )
+        let pngData = try XCTUnwrap(representation.representation(using: .png, properties: [:]))
+        let device = makeDevice(
+            identifier: "device-preview",
+            name: "Preview iPhone",
+            isAvailableNow: true
+        )
+        let store = DeviceLivePreviewStore(
+            transientPreviewProvider: { _ in
+                DeviceTransientPreviewResult(
+                    succeeded: true,
+                    data: pngData,
+                    message: "已读取当前设备画面。"
+                )
+            }
+        )
+
+        await store.loadIdlePreviewIfNeeded(for: device)
+
+        XCTAssertNotNil(store.idleImage)
+        XCTAssertEqual(store.idlePreviewDeviceID, device.id)
+        XCTAssertNil(store.idlePreviewMessage)
+        XCTAssertFalse(store.isRefreshingIdlePreview)
+        XCTAssertFalse(store.isLive)
+        XCTAssertFalse(store.hasIntent)
+    }
+
+    func testIdlePreviewFailureKeepsLiveSessionIdleAndExposesReason() async {
+        let device = makeDevice(
+            identifier: "device-preview-failure",
+            name: "Offline Preview iPhone",
+            isAvailableNow: true
+        )
+        let store = DeviceLivePreviewStore(
+            transientPreviewProvider: { _ in
+                DeviceTransientPreviewResult(
+                    succeeded: false,
+                    data: nil,
+                    message: "设备当前不可读取"
+                )
+            }
+        )
+
+        await store.loadIdlePreviewIfNeeded(for: device)
+
+        XCTAssertNil(store.idleImage)
+        XCTAssertEqual(store.idlePreviewMessage, "设备当前不可读取")
+        XCTAssertFalse(store.isRefreshingIdlePreview)
+        XCTAssertFalse(store.isLive)
+        XCTAssertFalse(store.hasIntent)
+    }
+
+    func testHandheldDeviceFamilyResolutionKeepsPhoneTabletAndIPodDistinct() {
+        XCTAssertEqual(
+            AppleHandheldDeviceFamily.resolve(
+                deviceType: "iPhone",
+                productType: "iPhone18,3",
+                marketingName: "iPhone 17"
+            ),
+            .iphone
+        )
+        XCTAssertEqual(
+            AppleHandheldDeviceFamily.resolve(
+                deviceType: "iPad",
+                productType: "iPad16,4",
+                marketingName: "iPad Pro"
+            ),
+            .ipad
+        )
+        XCTAssertEqual(
+            AppleHandheldDeviceFamily.resolve(
+                deviceType: "iPod touch",
+                productType: "iPod9,1",
+                marketingName: "iPod touch"
+            ),
+            .ipodTouch
+        )
+        XCTAssertEqual(AppleHandheldDeviceFamily.iphone.installFamilyCode, 1)
+        XCTAssertEqual(AppleHandheldDeviceFamily.ipodTouch.installFamilyCode, 1)
+        XCTAssertEqual(AppleHandheldDeviceFamily.ipad.installFamilyCode, 2)
+    }
+
+    func testIPADeviceFamilyMismatchBlocksInstallBeforeCLIExecution() {
+        var iPad = makeDevice(identifier: "ipad-family", name: "QA iPad", isAvailableNow: true)
+        iPad.handheldFamily = .ipad
+        iPad.model = "iPad Pro"
+        let policy = IPAInstallPolicy(
+            isEnterpriseAllDevices: true,
+            hasEmbeddedProfile: true,
+            minimumOSVersion: "15.0",
+            supportedDeviceFamilies: [1]
+        )
+
+        let eligibility = DeviceInstallService.evaluateEligibility(
+            device: iPad,
+            policy: policy,
+            fallbackIsAppStore: false
+        )
+
+        XCTAssertFalse(eligibility.canInstall)
+        XCTAssertEqual(eligibility.badgeText, "设备类型不匹配")
+        XCTAssertTrue(eligibility.blockingReason?.contains("iPhone / iPod touch") == true)
+    }
+
+    func testUniversalDeviceFamilyAllowsIPhoneAndIPadInstallation() {
+        var iPhone = makeDevice(identifier: "iphone-family", name: "QA iPhone", isAvailableNow: true)
+        iPhone.handheldFamily = .iphone
+        var iPad = makeDevice(identifier: "ipad-family-universal", name: "QA iPad", isAvailableNow: true)
+        iPad.handheldFamily = .ipad
+        let policy = IPAInstallPolicy(
+            isEnterpriseAllDevices: true,
+            hasEmbeddedProfile: true,
+            minimumOSVersion: "15.0",
+            supportedDeviceFamilies: [1, 2]
+        )
+
+        XCTAssertTrue(
+            DeviceInstallService.evaluateEligibility(
+                device: iPhone,
+                policy: policy,
+                fallbackIsAppStore: false
+            ).canInstall
+        )
+        XCTAssertTrue(
+            DeviceInstallService.evaluateEligibility(
+                device: iPad,
+                policy: policy,
+                fallbackIsAppStore: false
+            ).canInstall
+        )
+    }
+
+    func testPhoneOnlyDeviceFamilyAllowsIPhoneButBlocksIPad() {
+        var iPhone = makeDevice(identifier: "iphone-only", name: "QA iPhone", isAvailableNow: true)
+        iPhone.handheldFamily = .iphone
+        var iPad = makeDevice(identifier: "ipad-phone-only", name: "QA iPad", isAvailableNow: true)
+        iPad.handheldFamily = .ipad
+        let policy = IPAInstallPolicy(
+            isEnterpriseAllDevices: true,
+            hasEmbeddedProfile: true,
+            minimumOSVersion: "15.0",
+            supportedDeviceFamilies: [1]
+        )
+
+        XCTAssertTrue(
+            DeviceInstallService.evaluateEligibility(
+                device: iPhone,
+                policy: policy,
+                fallbackIsAppStore: false
+            ).canInstall
+        )
+        XCTAssertFalse(
+            DeviceInstallService.evaluateEligibility(
+                device: iPad,
+                policy: policy,
+                fallbackIsAppStore: false
+            ).canInstall
+        )
+    }
+
+    func testTabletOnlyDeviceFamilyBlocksIPhone() {
+        var iPhone = makeDevice(identifier: "iphone-tablet-only", name: "QA iPhone", isAvailableNow: true)
+        iPhone.handheldFamily = .iphone
+        let policy = IPAInstallPolicy(
+            isEnterpriseAllDevices: true,
+            hasEmbeddedProfile: true,
+            minimumOSVersion: "15.0",
+            supportedDeviceFamilies: [2]
+        )
+
+        let eligibility = DeviceInstallService.evaluateEligibility(
+            device: iPhone,
+            policy: policy,
+            fallbackIsAppStore: false
+        )
+
+        XCTAssertFalse(eligibility.canInstall)
+        XCTAssertEqual(eligibility.badgeText, "设备类型不匹配")
+        XCTAssertTrue(eligibility.blockingReason?.contains("iPad") == true)
+    }
+
+    func testReadInstallPolicyExtractsUIDeviceFamilyFromPackagedIPA() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("ipabuilder-family-fixture-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fileManager.removeItem(at: root) }
+
+        let payload = root.appendingPathComponent("Payload", isDirectory: true)
+        let appBundle = payload.appendingPathComponent("FamilyFixture.app", isDirectory: true)
+        try fileManager.createDirectory(at: appBundle, withIntermediateDirectories: true)
+        let infoPlist: [String: Any] = [
+            "CFBundleIdentifier": "com.example.familyfixture",
+            "MinimumOSVersion": "16.0",
+            "UIDeviceFamily": [1, 2]
+        ]
+        let infoData = try PropertyListSerialization.data(
+            fromPropertyList: infoPlist,
+            format: .binary,
+            options: 0
+        )
+        try infoData.write(to: appBundle.appendingPathComponent("Info.plist"))
+
+        let ipaURL = root.appendingPathComponent("FamilyFixture.ipa")
+        let archiveResult = await ShellRunner.run(
+            executable: "/usr/bin/ditto",
+            arguments: [
+                "-c",
+                "-k",
+                "--sequesterRsrc",
+                "--keepParent",
+                payload.path,
+                ipaURL.path
+            ]
+        )
+        XCTAssertTrue(archiveResult.succeeded, archiveResult.combinedOutput)
+
+        let policy = await DeviceInstallService.readInstallPolicy(forIPAAt: ipaURL.path)
+        XCTAssertEqual(policy?.minimumOSVersion, "16.0")
+        XCTAssertEqual(policy?.supportedDeviceFamilies, Set([1, 2]))
+    }
+
+    func testDeviceInputServiceValidatesTextScrollAndSystemButtons() {
+        let channel = InputRecorder()
+        let input = DeviceInputService(channel: channel)
+        let size = CGSize(width: 240, height: 520)
+
+        input.text("", for: "phone")
+        input.text(String(repeating: "a", count: 513), for: "phone")
+        input.text("hello", for: "other")
+        input.scroll(at: CGPoint(x: 120, y: 260), deltaX: 2, deltaY: 3, size: size, for: "phone")
+        XCTAssertTrue(channel.events.isEmpty)
+
+        input.text("test@example.com", for: "phone")
+        input.systemButton(.appSwitcher, for: "phone")
+        input.systemButton(.volumeUp, for: "phone")
+        input.systemButton(.volumeDown, for: "phone")
+        input.scroll(at: CGPoint(x: 120, y: 260), deltaX: 0, deltaY: -120, size: size, for: "phone")
+
+        XCTAssertEqual(channel.events.count, 5)
+        XCTAssertEqual(channel.events[0], .text("test@example.com"))
+        XCTAssertEqual(channel.events[1], .systemButton(.appSwitcher))
+        XCTAssertEqual(channel.events[2], .systemButton(.volumeUp))
+        XCTAssertEqual(channel.events[3], .systemButton(.volumeDown))
+        if case let .scroll(start, end, recordedSize, duration) = channel.events[4] {
+            XCTAssertEqual(recordedSize, size)
+            XCTAssertEqual(start.x, 0.5, accuracy: 0.01)
+            XCTAssertLessThan(end.y, start.y)
+            XCTAssertGreaterThanOrEqual(duration, 0.14)
+        } else {
+            XCTFail("应生成 scroll 事件，实际为 \(channel.events[4])")
+        }
+
+        // 拖拽进行中禁止并发触发文本或系统键。
+        input.pointer(.press, at: CGPoint(x: 60, y: 60), size: size, for: "phone")
+        let countBefore = channel.events.count
+        input.text("ignored", for: "phone")
+        input.systemButton(.volumeUp, for: "phone")
+        input.scroll(at: CGPoint(x: 120, y: 260), deltaX: 0, deltaY: -80, size: size, for: "phone")
+        XCTAssertEqual(channel.events.count, countBefore)
+        input.cancel()
+    }
+
+    func testWiredControlCapturesStderrAndHandlesNewActions() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let crashScript = directory.appendingPathComponent("crash.py")
+        try "import sys\nprint('mock fatal stderr', file=sys.stderr, flush=True)\nsys.exit(1)\n"
+            .write(to: crashScript, atomically: true, encoding: .utf8)
+        let phone = makeDevice(identifier: "stderr-fixture", name: "测试机", isAvailableNow: true)
+        let crashSession = DeviceWiredControl(bridgeURL: crashScript)
+        crashSession.start(device: phone, team: "AAAAAAAAAA", apps: [])
+        defer { crashSession.stop() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        while crashSession.phase == .starting && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        if case let .failed(message) = crashSession.phase {
+            XCTAssertTrue(message.contains("mock fatal stderr"), "应保留桥接 stderr 诊断，实际：\(message)")
+        } else {
+            XCTFail("期望失败态，实际：\(crashSession.phase)")
+        }
+
+        // 验证 text / systemButton / scroll 正常经管道转发并收到回执，且 cancelActiveGesture 不中断会话。
+        let okScript = directory.appendingPathComponent("ok.py")
+        let fixture = """
+        import sys, json, pathlib
+        print('{"state":"ready","message":""}', flush=True)
+        for line in sys.stdin:
+            data = json.loads(line)
+            with pathlib.Path(__file__).with_suffix(".log").open("a") as out:
+                print(data["action"] + ":" + str(data.get("text", "")), file=out)
+            if data["action"] == "text":
+                print('{"state":"notice","message":"请先在手机画面中点中输入框后再发送文本"}', flush=True)
+            print('{"state":"ack","message":""}', flush=True)
+        """
+        try fixture.write(to: okScript, atomically: true, encoding: .utf8)
+        let session = DeviceWiredControl(bridgeURL: okScript)
+        let frames = DeviceLiveFrames.makeStream()
+        let preview = DeviceLivePreviewStore(liveFrameProvider: { _ in frames.stream }, wiredControl: session)
+        preview.start(for: phone)
+        defer { preview.stop(); frames.continuation.finish() }
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 120, height: 260, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        frames.continuation.yield(try XCTUnwrap(ctx.makeImage()))
+        while !preview.isLive && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+
+        preview.startControl(for: phone, team: "AAAAAAAAAA", apps: [])
+        while session.phase == .starting && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(preview.isControlling)
+
+        preview.cancelActiveGesture()
+        XCTAssertTrue(preview.isControlling, "失焦仅取消在途手势，不应断开操控会话")
+
+        preview.sendText("QA1234", to: phone)
+        while session.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(preview.isControlling, "软提示不应断开活跃操控会话")
+        XCTAssertEqual(session.lastNotice, "请先在手机画面中点中输入框后再发送文本")
+        preview.sendSystemButton(.appSwitcher, to: phone)
+        while session.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(session.lastNotice, "下一次操作应清空上一条软提示")
+        preview.sendScroll(at: CGPoint(x: 60, y: 130), deltaX: 0, deltaY: -80, size: CGSize(width: 120, height: 260), device: phone)
+        while session.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+
+        let log = try String(contentsOf: directory.appendingPathComponent("ok.log"), encoding: .utf8)
+        XCTAssertEqual(log.split(separator: "\n"), ["text:QA1234", "appSwitcher:", "drag:"])
+
+        LiveAudioOutput.shared.suspend()
+    }
+
+    func testBridgePersistentClientReusesSocketReconnectsAndCleansStaleWorkdirs() async throws {
+        let resource = try XCTUnwrap(Bundle.main.url(forResource: "USBControl", withExtension: "bundle"))
+        let script = """
+        import os, sys, json, time, socket, threading, tempfile
+        from pathlib import Path
+        sys.path.insert(0, sys.argv[1])
+        import bridge
+
+        # 1. PersistentClient 应在同一条 TCP 连接上连续发送多条命令，并在服务端断开后自动重连一次。
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+        server.listen(4)
+        accepts = []
+
+        def serve():
+            # 第 1 条连接处理 2 条请求后主动关闭，验证连接复用与自动重连。
+            conn, _ = server.accept()
+            accepts.append(1)
+            with conn:
+                buf = b""
+                handled = 0
+                while handled < 2:
+                    data = conn.recv(4096)
+                    if not data:
+                        break
+                    buf += data
+                    while b"\\n" in buf:
+                        line, buf = buf.split(b"\\n", 1)
+                        req = json.loads(line)
+                        assert req["token"] == "tok"
+                        conn.sendall(b"OK\\n")
+                        handled += 1
+            # 第 2 条连接处理重连后的第 3 条请求。
+            conn2, _ = server.accept()
+            accepts.append(2)
+            with conn2:
+                data = conn2.recv(4096)
+                assert json.loads(data.strip())["action"] == "text"
+                conn2.sendall(b"OK\\n")
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        def connect():
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.connect(("127.0.0.1", port))
+            return s
+
+        client = bridge.PersistentClient(connect, "tok")
+        try:
+            assert client.send({"action": "ping"}) == "OK"
+            assert client.send({"action": "home"}) == "OK"
+            assert len(accepts) == 1
+            time.sleep(0.05)
+            assert client.send({"action": "text", "text": "hello"}) == "OK"
+            assert len(accepts) == 2
+        finally:
+            client.close()
+            server.close()
+        t.join(timeout=2)
+
+        # 2. cleanup_stale_workdirs 只清理过期的 ipabuilder-wired-* 目录，不碰活跃目录。
+        with tempfile.TemporaryDirectory(prefix="ipabuilder-cleanup-test-") as root:
+            root_path = Path(root)
+            stale = root_path / "ipabuilder-wired-stale"
+            fresh = root_path / "ipabuilder-wired-fresh"
+            other = root_path / "other-dir"
+            for d in (stale, fresh, other):
+                d.mkdir()
+            old_ts = time.time() - 10800
+            os.utime(stale, (old_ts, old_ts))
+            bridge.cleanup_stale_workdirs(root=root_path, max_age_seconds=7200)
+            assert not stale.exists()
+            assert fresh.exists()
+            assert other.exists()
+        """
+        let result = await ShellRunner.run(
+            executable: "/usr/bin/xcrun",
+            arguments: ["python3", "-I", "-B", "-c", script, resource.path]
+        )
+        XCTAssertTrue(result.succeeded, result.stderr)
+    }
+
+    private func makeDevice(
+        identifier: String,
+        name: String,
+        isAvailableNow: Bool
+    ) -> ConnectedIOSDevice {
+        ConnectedIOSDevice(
+            identifier: identifier,
+            udid: "00008150-\(identifier.uppercased())",
+            name: name,
+            model: "iPhone 17",
+            osVersion: "27.2",
+            transport: "wired",
+            isAvailableNow: isAvailableNow,
+            connectionState: isAvailableNow ? .coreDeviceReady : .offline
+        )
     }
 }

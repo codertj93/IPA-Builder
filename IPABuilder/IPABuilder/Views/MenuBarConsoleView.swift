@@ -107,7 +107,7 @@ struct MenuBarConsoleView: View {
             }
 
             // 2. 已连接物理真机快捷协同条（未连接或已断开时同样给出明确状态提示 + 一键刷新）
-            if let dev = store.deviceHub.availableDevices.first {
+            if let dev = store.deviceHub.primaryDevice {
                 connectedDeviceMiniBar(dev)
             } else {
                 let lost = store.deviceHub.lastDisconnectedDeviceName
@@ -235,7 +235,7 @@ struct MenuBarConsoleView: View {
                         .lineLimit(1)
                     if store.deviceHub.availableDevices.count > 1 {
                         Text("+\(store.deviceHub.availableDevices.count - 1)")
-                            .font(AppFont.code(9, weight: .bold))
+                            .font(AppFont.code(10, weight: .bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 4.5)
                             .padding(.vertical, 1)
@@ -243,7 +243,7 @@ struct MenuBarConsoleView: View {
                     }
                 }
                 Text(DeviceHubService.displayUDID(for: dev, privacyMode: store.presentationPrivacyMode))
-                    .font(AppFont.code(9.5))
+                    .font(AppFont.code(10))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -266,7 +266,7 @@ struct MenuBarConsoleView: View {
                     miniFeedback = "正在安装 \(latest.projectName)..."
                     Task {
                         let res = await store.installIPA(ipaPath, to: dev)
-                        miniFeedback = res.0 ? "✅ 已安装至真机" : res.1
+                        miniFeedback = res.0 ? "已安装至真机" : res.1
                     }
                 } label: {
                     Image(systemName: "iphone.and.arrow.forward")
@@ -389,7 +389,9 @@ struct MenuBarConsoleView: View {
                             .font(AppFont.bodySemibold)
                             .lineLimit(1)
                     }
-                    Text("\(project.selectedScheme) · \(project.selectedPackagingType.shortTitle)")
+                    let metaParts = [project.selectedScheme, project.selectedPackagingType.shortTitle]
+                        .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    Text(metaParts.joined(separator: " · "))
                         .font(AppFont.code(10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -402,7 +404,7 @@ struct MenuBarConsoleView: View {
                         store.requestStartBuild(for: project.id)
                         bringMainWindowToFront()
                     } else {
-                        miniFeedback = "🚀 已在后台静默启动打包，不打断当前窗口"
+                        miniFeedback = "已在后台静默启动打包，不打断当前窗口"
                     }
                 } label: {
                     Label("一键打包", systemImage: "play.fill")
@@ -441,10 +443,10 @@ struct MenuBarConsoleView: View {
                 store.requestStartBuild(for: project.id)
                 bringMainWindowToFront()
             } else {
-                miniFeedback = "⚡ 已静默启动「\(preset.name)」"
+                miniFeedback = "已静默启动「\(preset.name)」"
             }
         } label: {
-            Text("⚡ \(preset.name)")
+            Text("\(preset.name)")
                 .font(AppFont.ui(10.5, weight: .medium))
         }
         .buttonStyle(.bordered)

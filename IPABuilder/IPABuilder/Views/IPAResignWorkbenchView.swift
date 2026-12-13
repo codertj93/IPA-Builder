@@ -103,7 +103,7 @@ struct IPAResignWorkbenchView: View {
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeaderRow(
                     title: "第 1 步 · 选择待重签的 IPA 安装包",
-                    subtitle: "支持拖入任意 .ipa，或直接选取当前体检包与历史产物，无需重新编译源码即可替换签名",
+                    subtitle: "拖入任意 .ipa 或选取体检包/历史产物，无需重新编译即可重签",
                     icon: "signature"
                 ) {
                     HStack(spacing: 8) {
@@ -233,7 +233,7 @@ struct IPAResignWorkbenchView: View {
             VStack(alignment: .leading, spacing: 14) {
                 SectionHeaderRow(
                     title: "第 2 步 · 指定签名证书与描述文件",
-                    subtitle: "自动核验证书 SHA-1 指纹是否包含在描述文件授权列表中，避免重签后无法安装",
+                    subtitle: "核验证书 SHA-1 指纹是否在描述文件授权列表中，避免重签后装不上",
                     icon: "checkmark.seal.fill"
                 ) {
                     HStack(spacing: 8) {
@@ -543,7 +543,7 @@ struct IPAResignWorkbenchView: View {
 
                     SettingsToggleRow(
                         title: "移除嵌套 PlugIns 与 Watch 扩展",
-                        subtitle: "单描述文件企业重签或测试重签推荐开启，避免嵌套扩展缺少独立描述文件导致安装失败",
+                        subtitle: "企业/测试重签建议开启：嵌套扩展缺少独立描述文件会导致装不上",
                         isOn: $removeExtensionsAndWatch
                     )
                     SettingsToggleRow(
@@ -879,11 +879,11 @@ struct IPAResignWorkbenchView: View {
                 self.isResigning = false
                 self.resignResult = res
                 self.store.fileAvailability.setKnown(true, forPath: res.outputIPAPath)
-                self.store.showToast("✅ 重签成功：\(res.fileName)")
+                self.store.showToast("重签成功：\(res.fileName)")
                 if installAfterResign, let dev = self.activeOnlineDevice {
                     self.resignLogs.append("📲 正在安装重签产物至真机「\(dev.name)」...")
                     let installRes = await self.store.installIPA(res.outputIPAPath, to: dev)
-                    self.resignLogs.append(installRes.0 ? "✅ 真机安装成功：\(installRes.1)" : "❌ 真机安装失败：\(installRes.1)")
+                    self.resignLogs.append(installRes.0 ? "真机安装成功：\(installRes.1)" : "❌ 真机安装失败：\(installRes.1)")
                     self.store.showToast(installRes.1, isError: !installRes.0)
                     if !installRes.0 {
                         self.resignError = "重签已成功，但直装真机失败：\(installRes.1)"

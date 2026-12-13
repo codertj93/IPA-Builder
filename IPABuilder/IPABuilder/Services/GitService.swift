@@ -77,10 +77,14 @@ nonisolated enum GitService {
             extraEnv: nonInteractiveEnv
         )
 
-        let currentBranch = (await branchTask).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawStatus = (await statusTask).stdout
-        let rawGitDir = (await gitDirTask).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        let upstreamRes = await upstreamTask
+        let (branch, status, directory, upstreamRes) = await (branchTask, statusTask, gitDirTask, upstreamTask)
+        // 状态读取失败不能被当作干净工作区，否则可能在未确认的情况下切换分支。
+        guard status.succeeded, directory.succeeded, !Task.isCancelled else {
+            return GitWorkingTreeStatus(isGitRepo: false)
+        }
+        let currentBranch = branch.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawStatus = status.stdout
+        let rawGitDir = directory.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         let upstreamBranch = upstreamRes.succeeded
             ? upstreamRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             : ""
@@ -162,7 +166,7 @@ nonisolated enum GitService {
 
         let box = ProcessCancellationBox()
         let timeoutTask = Task {
-            try? await Task.sleep(for: .seconds(timeoutSeconds))
+            do { try await Task.sleep(for: .seconds(timeoutSeconds)) } catch { return }
             box.cancel()
         }
         let res = await ShellRunner.stream(
@@ -266,6 +270,9 @@ nonisolated enum GitService {
                 return (false, "暂存本地修改失败：\(cleanGitError(stashRes.combinedOutput))")
             }
             let recheck = await inspectWorkingTree(at: repoPath)
+            guard recheck.isGitRepo, !recheck.hasOngoingGitOperation else {
+                return (false, "修改已暂存，但无法确认当前工作区状态，已停止切换。")
+            }
             if recheck.hasUncommittedChanges {
                 return (false, "暂存后工作区仍有未清理变更，已中止切换以保护代码安全。")
             }
@@ -304,11 +311,21 @@ nonisolated enum GitService {
             return (false, "工作区存在 \(status.totalDirtyCount) 处未提交修改，请先提交或暂存本地修改后再拉取最新代码。")
         }
 
-        let res = await ShellRunner.run(
+        let box = ProcessCancellationBox()
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            box.cancel()
+        }
+        defer { timeout.cancel() }
+        let res = await ShellRunner.stream(
             executable: "/usr/bin/git",
             arguments: ["-C", repoPath, "pull", "--ff-only"],
-            extraEnv: nonInteractiveEnv
-        )
+            extraEnv: nonInteractiveEnv,
+            cancellationBox: box
+        ) { _, _ in }
+        if box.isCancelled && !res.succeeded {
+            return (false, "拉取超时，请检查网络和工作区状态后重试。")
+        }
         if res.succeeded {
             return (true, "已拉取「\(status.currentBranch)」最新代码")
         } else {

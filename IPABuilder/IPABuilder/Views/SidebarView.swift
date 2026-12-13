@@ -124,10 +124,6 @@ struct SidebarView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 Divider()
-                // 独立隔离的物理真机状态卡片（随时一眼可见已连接/已断开/未连接状态，支持一键复制 UDID、刷新与打开真机中心）
-                SidebarDeviceStatusCard(store: store)
-                    .padding(.horizontal, 11)
-                    .padding(.top, 10)
 
                 if let release = store.latestAvailableRelease {
                     Button {
@@ -451,6 +447,42 @@ private struct SidebarNavigationSection: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(Color.primary.opacity(0.07), in: Capsule())
+                    }
+                } else if tab == .devices {
+                    let onlineDevices = store.deviceHub.availableDevices
+                    let onlineCount = onlineDevices.count
+                    if onlineCount > 0 {
+                        let needsAttentionCount = onlineDevices.filter {
+                            $0.effectiveConnectionState == .usbNeedsTrust
+                                || $0.effectiveConnectionState == .usbLocked
+                                || $0.developerModeDisabled
+                        }.count
+                        let hasReadyCoreDevice = onlineDevices.contains { $0.supportsCoreDeviceCommands }
+                        let badgeTint: Color = needsAttentionCount > 0
+                            ? .orange
+                            : (hasReadyCoreDevice ? .green : .blue)
+                        let helpText: String = {
+                            if needsAttentionCount > 0 {
+                                return "当前有 \(onlineCount) 台真机在线（其中 \(needsAttentionCount) 台需解锁、信任或开启开发者模式）"
+                            }
+                            if !hasReadyCoreDevice {
+                                return "当前有 \(onlineCount) 台传统 USB 真机在线（可观看实况与保存画面）"
+                            }
+                            return "当前有 \(onlineCount) 台真机在线就绪"
+                        }()
+                        HStack(spacing: 3) {
+                            if needsAttentionCount > 0 {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                            }
+                            Text(onlineCount > 99 ? "99+" : "\(onlineCount)")
+                                .font(AppFont.code(11, weight: .semibold))
+                        }
+                        .foregroundStyle(badgeTint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(badgeTint.opacity(0.12), in: Capsule())
+                        .help(helpText)
                     }
                 }
             }

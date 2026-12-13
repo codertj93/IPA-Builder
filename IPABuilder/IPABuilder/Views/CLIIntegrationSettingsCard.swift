@@ -11,7 +11,7 @@ struct CLIIntegrationSettingsCard: View {
             VStack(alignment: .leading, spacing: 11) {
                 SectionHeaderRow(
                     title: "本地命令行工具 (ipabuilder) 与 URL Scheme",
-                    subtitle: "支持在终端、Raycast、Alfred 或脚本中通过 ipabuilder:// 一键触发打包、IPA 体检、重签或打开真机工作台",
+                    subtitle: "在终端、Raycast 或脚本中用 ipabuilder:// 触发打包、体检与重签",
                     icon: "terminal.fill"
                 ) {
                     Button {
@@ -49,7 +49,7 @@ struct CLIIntegrationSettingsCard: View {
         let localBin = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin")
         do {
             let installed = try CLIBridgeService.installCLIWrapper(at: localBin)
-            cliInstallStatus = "✅ 已安装至 \(installed.path)（如终端未识别，请将 ~/.local/bin 加入 PATH）"
+            cliInstallStatus = "已安装至 \(installed.path)（如终端未识别，请将 ~/.local/bin 加入 PATH）"
             store.showToast("已安装 CLI 命令至 ~/.local/bin/ipabuilder")
         } catch {
             store.showToast("安装 CLI 失败：\(error.localizedDescription)", isError: true)

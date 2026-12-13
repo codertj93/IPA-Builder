@@ -71,7 +71,7 @@ struct IPAInspectorSecurityTab: View {
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeaderRow(
                     title: "PrivacyInfo.xcprivacy 隐私清单解析",
-                    subtitle: "深度解析 Required Reason API 声明、跟踪开关与内嵌第三方 SDK 隐私清单覆盖情况",
+                    subtitle: "解析 Required Reason API 声明、跟踪开关与第三方 SDK 隐私清单覆盖",
                     icon: "hand.raised.square.fill"
                 ) {
                     StatusPill(text: pm.hasMainManifest ? "主包已配置" : "主包缺失", tint: pm.hasMainManifest ? .green : .orange)
@@ -120,7 +120,7 @@ struct IPAInspectorSecurityTab: View {
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeaderRow(
                     title: "敏感密钥与内网地址防泄露扫描",
-                    subtitle: "自动扫描 Info.plist 与包内配置文件中的私钥、云厂商 AccessKey 及测试内网 HTTP 接口（命中值自动脱敏）",
+                    subtitle: "扫描包内私钥、云厂商 AccessKey 与内网 HTTP 接口（命中值自动脱敏）",
                     icon: "shield.lefthalf.filled"
                 ) {
                     StatusPill(
@@ -178,7 +178,7 @@ struct IPAInspectorSigningSDKTab: View {
                         let mismatchCount = deep.embeddedExtensions.filter { !$0.versionMatchesMain || !$0.bundlePrefixMatchesMain }.count
                         SectionHeaderRow(
                             title: "内嵌 App Extensions / PlugIns 审计（\(deep.embeddedExtensions.count)）",
-                            subtitle: "逐项核验扩展版本号与 Bundle ID 前缀是否与主包一致，避免触发 ITMS-90347 提审拦截",
+                            subtitle: "核验扩展版本号与 Bundle ID 前缀是否与主包一致（避免 ITMS-90347）",
                             icon: "puzzlepiece.extension.fill"
                         ) {
                             StatusPill(
@@ -240,7 +240,7 @@ struct IPAInspectorSigningSDKTab: View {
                     VStack(alignment: .leading, spacing: 12) {
                         SectionHeaderRow(
                             title: "Entitlements 权限中文释义（\(deep.entitlementGlosses.count) 项）",
-                            subtitle: "直接翻译 embedded.mobileprovision 内嵌签名授权键，一眼辨别 Push、App Groups、Apple Pay 与调试权",
+                            subtitle: "翻译 embedded.mobileprovision 授权键：Push、App Groups、Apple Pay 与调试权",
                             icon: "key.fill"
                         )
                         Divider()
@@ -274,7 +274,7 @@ struct IPAInspectorSigningSDKTab: View {
                 VStack(alignment: .leading, spacing: 12) {
                     SectionHeaderRow(
                         title: "内嵌 Frameworks 与第三方 SDK 清单（\(deep.sdkInventory.count)）",
-                        subtitle: "展示每个动态框架的版本、体积、CPU 架构以及是否自带 PrivacyInfo.xcprivacy",
+                        subtitle: "展示每个动态框架的版本、体积、架构与是否自带 PrivacyInfo.xcprivacy",
                         icon: "shippingbox.and.arrow.backward.fill"
                     )
                     if deep.sdkInventory.isEmpty {
@@ -504,8 +504,7 @@ struct IPAInspectorBundleExplorerTab: View {
                     Text("Info.plist 键值检索（共 \(deep.infoPlistEntries.count) 项）")
                         .font(AppFont.bodySemibold)
                     Spacer()
-                    TextField("搜索键名或值...", text: $plistQuery)
-                        .textFieldStyle(.roundedBorder)
+                    AppGlassSearchField(placeholder: "搜索键名或值...", text: $plistQuery)
                         .frame(width: 240)
                 }
                 Divider()
@@ -551,8 +550,7 @@ struct IPAInspectorBundleExplorerTab: View {
                     Text("包内大文件排行（Top \(deep.bundleFilesTop.count)）")
                         .font(AppFont.bodySemibold)
                     Spacer()
-                    TextField("过滤路径或类别...", text: $fileQuery)
-                        .textFieldStyle(.roundedBorder)
+                    AppGlassSearchField(placeholder: "过滤路径或类别...", text: $fileQuery)
                         .frame(width: 240)
                 }
                 Divider()

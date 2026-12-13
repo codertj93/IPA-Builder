@@ -608,30 +608,104 @@ struct StatusPill: View {
     }
 }
 
-/// 统一 macOS 系统设置级开关行组件：左图标 + 标题/说明上下排布 + 右侧开关严格垂线对齐
+/// 统一日期时间展示。
+///
+/// 界面语言固定为中文，但如果用 `Date.formatted` 跟随系统区域，中文界面里会冒出
+/// “Oct 8, 2027”“11:00 PM”这类英文月份/12 小时制，和周围文案割裂。这里统一格式。
+enum AppDateFormat {
+    static let dateOnly: DateFormatter = make("yyyy-MM-dd")
+    static let dateTime: DateFormatter = make("yyyy-MM-dd HH:mm")
+    static let time: DateFormatter = make("HH:mm")
+    static let timeSeconds: DateFormatter = make("HH:mm:ss")
+
+    static func formatDate(_ date: Date) -> String { dateOnly.string(from: date) }
+    static func formatDateTime(_ date: Date) -> String { dateTime.string(from: date) }
+    static func formatTime(_ date: Date) -> String { time.string(from: date) }
+    static func formatTimeSeconds(_ date: Date) -> String { timeSeconds.string(from: date) }
+
+    private static func make(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = format
+        return formatter
+    }
+}
+
+/// Toast / 状态行只负责文案，图标由控件统一提供。
+/// 这里兜底剥掉文案里自带的 emoji（✅ ⚠️ 等），避免出现「控件图标 + 文案 emoji」两个感叹号/两个对勾。
+enum ToastTextNormalizer {
+    static func normalized(_ message: String) -> String {
+        let scalars = Array(message.unicodeScalars)
+        var index = 0
+        while index < scalars.count,
+              scalars[index].properties.isWhitespace || isDecorSymbol(scalars[index]) {
+            index += 1
+        }
+        return String(String.UnicodeScalarView(scalars[index...]))
+    }
+
+    private static func isDecorSymbol(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x2600...0x27BF,   // 杂项符号与装饰符号：✅ ❌ ⚠ ✈ 等
+             0x2B00...0x2BFF,
+             0x1F300...0x1FAFF, // 彩色 emoji
+             0xFE0F,            // emoji 变体选择符
+             0x200D:            // 零宽连接符
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+/// 开关行的图标呈现方式。
+enum SettingsRowIconStyle {
+    /// 高饱和渐变方块（区块标题等处沿用，视觉权重高）。
+    case badge
+    /// 低饱和着色方块（密集设置列表使用，避免一排彩色方块造成噪点）。
+    case quiet
+}
+
+/// 统一 macOS 系统设置级开关行组件：左图标 + 标题/说明上下排布 + 右侧开关严格垂线对齐。
+///
+/// 排版约束：标题恒为 13pt medium，说明恒为 12pt secondary——`compact` 只收紧留白与图标尺寸，
+/// 不再降字号。此前 compact 把标题压到与说明同号，主次关系会倒置。
 struct SettingsToggleRow: View {
     var icon: String? = nil
     var title: String
     var subtitle: String? = nil
     @Binding var isOn: Bool
     var compact: Bool = false
+    var iconStyle: SettingsRowIconStyle = .badge
 
     @Environment(\.appAccentPalette) private var appAccentPalette
 
     var body: some View {
-        HStack(spacing: compact ? 9 : 11) {
+        HStack(alignment: .center, spacing: compact ? 9 : 11) {
             if let icon {
-                StudioSectionBadge(
-                    icon: icon,
-                    fallbackAccent: appAccentPalette.color,
-                    size: compact ? 24 : 26
-                )
+                switch iconStyle {
+                case .badge:
+                    StudioSectionBadge(
+                        icon: icon,
+                        fallbackAccent: appAccentPalette.color,
+                        size: compact ? 24 : 26
+                    )
+                case .quiet:
+                    QuietGlyphBadge(
+                        icon: icon,
+                        tint: appAccentPalette.color,
+                        size: compact ? 22 : 24
+                    )
+                }
             }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(compact ? AppFont.caption : AppFont.bodyMedium)
+                    .font(AppFont.bodyMedium)
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .help(title)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .font(AppFont.captionRegular)
@@ -646,12 +720,90 @@ struct SettingsToggleRow: View {
             Toggle("", isOn: $isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .controlSize(.small)
+                .controlSize(compact ? .mini : .small)
                 .tint(appAccentPalette.color)
                 .fixedSize()
         }
-        .padding(.horizontal, compact ? 10 : 12)
-        .padding(.vertical, compact ? 7.5 : 10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, compact ? 8 : 10)
+    }
+}
+
+/// 设置分组内的横向表单行：固定 96pt 标签列 + 自适应控件列。
+///
+/// 所有设置面板共用同一套行内边距（12/9）与标签列宽，保证跨分组的控件左边缘严格对齐。
+struct SettingFormRow<Control: View>: View {
+    let label: String
+    @ViewBuilder var control: Control
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(label)
+                .font(AppFont.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 96, alignment: .leading)
+                .lineLimit(1)
+            control
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+    }
+}
+
+/// 设置分组内的纵向表单行：标签与提示在上，控件独占一行，适用于长标签与多行说明。
+struct SettingStackedFieldRow<Control: View>: View {
+    let label: String
+    var hint: String? = nil
+    @ViewBuilder var control: Control
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label)
+                .font(AppFont.caption)
+                .foregroundStyle(.secondary)
+            if let hint, !hint.isEmpty {
+                Text(hint)
+                    .font(AppFont.captionRegular)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            control
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+    }
+}
+
+/// 设置分组内的行分隔线：左右各留 12pt，与行内边距对齐。
+struct SettingRowDivider: View {
+    var body: some View {
+        Divider().padding(.horizontal, 12)
+    }
+}
+
+/// 低饱和图标底框：同色系浅底 + 主色细线图标，用于密集设置列表，避免彩色渐变方块堆叠造成视觉噪音。
+struct QuietGlyphBadge: View {
+    let icon: String
+    var tint: Color = .accentColor
+    var size: CGFloat = 24
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: max(6, size * 0.30), style: .continuous)
+            .fill(tint.opacity(colorScheme == .dark ? 0.20 : 0.13))
+            .frame(width: size, height: size)
+            .overlay(
+                Image(systemName: icon)
+                    .font(.system(size: size * 0.48, weight: .semibold))
+                    .foregroundStyle(tint.opacity(colorScheme == .dark ? 0.95 : 0.88))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: max(6, size * 0.30), style: .continuous)
+                    .strokeBorder(tint.opacity(0.16), lineWidth: AppStroke.hairline)
+            )
     }
 }
 
@@ -836,11 +988,18 @@ struct SectionHeaderRow<Trailing: View>: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(AppFont.sectionTitle)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(title)
                 if let subtitle, !subtitle.isEmpty {
+                    // 副标题不设行数上限：窄窗口下固定 2 行会把末尾挤成「单字孤儿行」，
+                    // 视觉上等同于文案被截断。让它自然折行、宽度不足时完整下排，
+                    // 悬停再用完整文案兜底。
                     Text(subtitle)
                         .font(AppFont.captionRegular)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(subtitle)
                 }
             }
             Spacer(minLength: 8)
@@ -979,7 +1138,45 @@ struct RevealableSecretField: View {
     }
 }
 
-/// 统一毛玻璃搜索框组件（适配白天霜白瓷质与夜间通透深色，彻底替代生硬的不透明系统黑框 roundedBorder）
+/// 高性能零模糊列表行容器（Tier-2 光学材质）：
+/// 专用于 `BuildHistoryView`、`SigningAssetsView` 等长列表滚动行，彻底剔除逐行 `.ultraThinMaterial` (`CABackdropLayer`)
+/// 高斯模糊重绘风暴，保留暗夜烟熏曜石与浅色温润暖瓷的通透视觉层次，同时将长列表滚动锁定 120Hz。
+struct ListRowSurface<Content: View>: View {
+    var padding: CGFloat = 14
+    @ViewBuilder var content: Content
+
+    @Environment(\.isGlassBackdropEnabled) private var isGlassEnabled
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        content
+            .padding(padding)
+            .background {
+                if isGlassEnabled {
+                    RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous)
+                        .fill(
+                            colorScheme == .dark
+                                ? Color(red: 0.11, green: 0.125, blue: 0.16).opacity(0.76)
+                                : Color(red: 0.992, green: 0.988, blue: 0.980).opacity(0.84)
+                        )
+                } else {
+                    RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous)
+                    .strokeBorder(
+                        colorScheme == .light
+                            ? Color(red: 0.08, green: 0.14, blue: 0.26).opacity(0.11)
+                            : Color.white.opacity(0.11),
+                        lineWidth: AppStroke.hairline
+                    )
+            )
+    }
+}
+
+/// 统一毛玻璃搜索框组件（轻量化半透明底色，杜绝在玻璃卡片内双层嵌套 `.ultraThinMaterial` 引发额外 GPU 模糊开销）
 struct AppGlassSearchField: View {
     var placeholder: String
     @Binding var text: String
@@ -1009,12 +1206,8 @@ struct AppGlassSearchField: View {
         .padding(.vertical, 5.5)
         .background {
             if isGlassEnabled {
-                ZStack {
-                    RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
-                        .fill(.ultraThinMaterial)
-                    RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
-                        .fill(colorScheme == .light ? Color.white.opacity(0.62) : Color(nsColor: .controlBackgroundColor).opacity(0.24))
-                }
+                RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                    .fill(colorScheme == .light ? Color.white.opacity(0.76) : Color(red: 0.12, green: 0.135, blue: 0.175).opacity(0.68))
             } else {
                 RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
                     .fill(Color(nsColor: .textBackgroundColor))

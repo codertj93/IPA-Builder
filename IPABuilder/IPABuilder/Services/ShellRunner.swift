@@ -23,7 +23,7 @@ nonisolated final class ProcessCancellationBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if isCancelledFlag {
-            proc.terminate()
+            if proc.isRunning { proc.terminate() }
         } else {
             process = proc
         }
@@ -121,6 +121,50 @@ nonisolated enum ShellRunner {
         return env
     }
 
+    /// 为只读工程查询限定等待时间。子进程可能继承输出句柄，使用匿名临时文件避免等待管道结束。
+    /// - Parameters:
+    ///   - executable: 本地可执行文件的绝对路径。
+    ///   - arguments: 直接传递给工具的参数。
+    ///   - timeout: 查询时间上限。
+    /// - Returns: 完成时返回标准输出，超时和取消分别返回 124 和 130，丢弃不完整数据。
+    static func inspect(executable: String, arguments: [String], timeout: Duration) async -> ShellResult {
+        let cancelled = ShellResult(exitCode: 130, stdout: "", stderr: "查询已取消")
+        guard !Task.isCancelled else { return cancelled }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.environment = enrichedEnvironment(extra: ["GIT_TERMINAL_PROMPT": "0"])
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        guard let file = tmpfile() else {
+            return ShellResult(exitCode: 1, stdout: "", stderr: "无法创建临时查询文件")
+        }
+        defer { fclose(file) }
+        let handle = FileHandle(fileDescriptor: fileno(file), closeOnDealloc: false)
+        process.standardOutput = handle
+        do {
+            try process.run()
+            let deadline = ContinuousClock.now.advanced(by: timeout)
+            while process.isRunning {
+                if Task.isCancelled || ContinuousClock.now >= deadline {
+                    process.terminate()
+                    let pid = process.processIdentifier
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
+                        if process.isRunning { kill(pid, SIGKILL) }
+                    }
+                    return Task.isCancelled ? cancelled : ShellResult(exitCode: 124, stdout: "", stderr: "查询超时")
+                }
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            guard !Task.isCancelled else { return cancelled }
+            try handle.seek(toOffset: 0)
+            let data = try handle.readToEnd() ?? Data()
+            return ShellResult(exitCode: process.terminationStatus, stdout: String(decoding: data, as: UTF8.self), stderr: "")
+        } catch {
+            return ShellResult(exitCode: 1, stdout: "", stderr: error.localizedDescription)
+        }
+    }
+
     static func run(
         executable: String,
         arguments: [String],
@@ -145,30 +189,24 @@ nonisolated enum ShellRunner {
                 let outBuffer = DataCollector()
                 let errBuffer = DataCollector()
 
-                stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let data = handle.availableData
-                    if !data.isEmpty { outBuffer.append(data) }
-                }
-                stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let data = handle.availableData
-                    if !data.isEmpty { errBuffer.append(data) }
-                }
-
                 do {
                     try proc.run()
-                    proc.waitUntilExit()
-                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                    stderrPipe.fileHandleForReading.readabilityHandler = nil
-                    if let remOut = try? stdoutPipe.fileHandleForReading.readToEnd(), !remOut.isEmpty {
-                        outBuffer.append(remOut)
+                    // 每条管道只有一个读取者；等两个读取者都收到 EOF 后才能快照，
+                    // 避免短命令结束时与尚未追加数据的 readabilityHandler 竞态。
+                    let readers = DispatchGroup()
+                    for (pipe, buffer) in [(stdoutPipe, outBuffer), (stderrPipe, errBuffer)] {
+                        DispatchQueue.global(qos: .userInitiated).async(group: readers) {
+                            if let data = try? pipe.fileHandleForReading.readToEnd() {
+                                buffer.append(data)
+                            }
+                        }
                     }
-                    if let remErr = try? stderrPipe.fileHandleForReading.readToEnd(), !remErr.isEmpty {
-                        errBuffer.append(remErr)
-                    }
-                    try? stdoutPipe.fileHandleForReading.close()
-                    try? stderrPipe.fileHandleForReading.close()
                     try? stdoutPipe.fileHandleForWriting.close()
                     try? stderrPipe.fileHandleForWriting.close()
+                    proc.waitUntilExit()
+                    readers.wait()
+                    try? stdoutPipe.fileHandleForReading.close()
+                    try? stderrPipe.fileHandleForReading.close()
 
                     let outStr = String(data: outBuffer.snapshot(), encoding: .utf8) ?? ""
                     let errStr = String(data: errBuffer.snapshot(), encoding: .utf8) ?? ""
@@ -235,9 +273,10 @@ nonisolated enum ShellRunner {
                     if !data.isEmpty { errStreamer.feed(data) }
                 }
 
-                cancellationBox?.attach(proc)
                 do {
+                    if cancellationBox?.isCancelled == true { throw CancellationError() }
                     try proc.run()
+                    cancellationBox?.attach(proc)
                     proc.waitUntilExit()
                     cancellationBox?.detach()
 

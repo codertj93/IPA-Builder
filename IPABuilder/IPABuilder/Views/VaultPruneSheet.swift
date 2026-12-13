@@ -31,6 +31,7 @@ struct VaultPruneSheet: View {
                 Text("按策略自动清理过期 IPA、dSYM 符号表及未关联记录的孤立文件，释放本机磁盘空间。")
                     .font(AppFont.secondary)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Divider()

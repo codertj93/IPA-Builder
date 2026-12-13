@@ -7,6 +7,9 @@ struct IPABuilderApp: App {
 
     init() {
         AppTypography.registerBundledFonts()
+        #if DEBUG
+        LiveAudioSelfTest.runIfRequested()
+        #endif
     }
 
     var body: some Scene {

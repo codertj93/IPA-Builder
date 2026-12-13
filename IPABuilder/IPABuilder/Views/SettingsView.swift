@@ -102,7 +102,7 @@ struct SettingsView: View {
                                     SettingsToggleRow(
                                         icon: "sparkles",
                                         title: "动态流光动画",
-                                        subtitle: "轻量 Metal 流体光影，切至后台自动休眠 0% GPU（曜石暖瓷为纯静帧 0% GPU）",
+                                        subtitle: "轻量 Metal 流体光影，切后台自动休眠 0% GPU（曜石暖瓷为静帧）",
                                         isOn: $store.animateBackdrop
                                     )
                                     Divider()
@@ -122,7 +122,7 @@ struct SettingsView: View {
                                 SettingsToggleRow(
                                     icon: "eye.slash",
                                     title: "演示 / 录屏隐私遮蔽（默认关闭）",
-                                    subtitle: "仅在共享屏幕或录制教程时按需开启（快捷键 ⌘⇧P），自动脱敏真机名称与 UDID 显示",
+                                    subtitle: "共享屏幕/录教程时按需开启（⌘⇧P），自动脱敏真机名称与 UDID",
                                     isOn: $store.presentationPrivacyMode
                                 )
                             }
@@ -619,7 +619,7 @@ struct SettingsView: View {
     }
 
     private var appVersionLabel: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "10"
         return "v\(short) (\(build))"
     }

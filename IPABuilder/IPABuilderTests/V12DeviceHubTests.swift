@@ -126,38 +126,6 @@ final class V12DeviceHubTests: XCTestCase {
         XCTAssertEqual(unplugged?.isAvailableNow, false)
     }
 
-    @MainActor
-    func testSidebarDeviceStatusCardRendersAllThreeStatesInLightAndDarkModes() {
-        let store = AppStore(inMemoryOnly: true)
-        for mode in [AppThemeMode.light, AppThemeMode.dark] {
-            store.themeMode = mode
-
-            // State 1: Idle unconnected
-            store.deviceHub.devices = []
-            store.deviceHub.lastDisconnectedDeviceName = nil
-            let h1 = NSHostingView(rootView: SidebarDeviceStatusCard(store: store))
-            h1.frame = NSRect(x: 0, y: 0, width: 240, height: 60)
-            h1.layoutSubtreeIfNeeded()
-            XCTAssertGreaterThan(h1.fittingSize.width, 0)
-
-            // State 2: Recently disconnected
-            store.deviceHub.lastDisconnectedDeviceName = "QA iPhone 17"
-            let h2 = NSHostingView(rootView: SidebarDeviceStatusCard(store: store))
-            h2.frame = NSRect(x: 0, y: 0, width: 240, height: 60)
-            h2.layoutSubtreeIfNeeded()
-            XCTAssertGreaterThan(h2.fittingSize.width, 0)
-
-            // State 3: Connected online
-            store.deviceHub.devices = [
-                ConnectedIOSDevice(identifier: "D1", udid: "00008150-0011223344556677", name: "QA iPhone 17", model: "iPhone 17", osVersion: "27.2.1", transport: "wired", isAvailableNow: true)
-            ]
-            let h3 = NSHostingView(rootView: SidebarDeviceStatusCard(store: store))
-            h3.frame = NSRect(x: 0, y: 0, width: 240, height: 60)
-            h3.layoutSubtreeIfNeeded()
-            XCTAssertGreaterThan(h3.fittingSize.width, 0)
-        }
-    }
-
     func testAppleES256JWTBuilderGeneratesValidES256Token() throws {
         let ephemeralKey = P256.Signing.PrivateKey()
         let pem = ephemeralKey.pemRepresentation
@@ -232,11 +200,6 @@ final class V12DeviceHubTests: XCTestCase {
         ]
         store.deviceHub.selectDevice("DEV-2")
         XCTAssertEqual(store.deviceHub.selectedDeviceID, "DEV-2")
-
-        let multiSidebar = NSHostingView(rootView: SidebarDeviceStatusCard(store: store))
-        multiSidebar.frame = NSRect(x: 0, y: 0, width: 244, height: 140)
-        multiSidebar.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThan(multiSidebar.fittingSize.width, 0)
 
         let multiWorkbench = NSHostingView(rootView: DeviceWorkbenchView(store: store))
         multiWorkbench.frame = NSRect(x: 0, y: 0, width: 1080, height: 760)
@@ -356,5 +319,40 @@ final class V12DeviceHubTests: XCTestCase {
         XCTAssertNil(hub.lastDetailsSyncedAt)
         XCTAssertNil(hub.isDeviceLocked)
         XCTAssertTrue(hub.installedApps.isEmpty)
+
+        // 3. 验证纯 AppKit 120Hz NSTableView (DeviceAppsTableView) 在 200 项高密度应用下的双模式渲染与彩色首字图标缓存命中
+        let icon1 = MediaCacheService.shared.deviceAppMonogramIcon(name: "微信", bundleID: "com.tencent.xin", isCurrentProject: false, isDeveloperApp: false)
+        let icon2 = MediaCacheService.shared.deviceAppMonogramIcon(name: "微信", bundleID: "com.tencent.xin", isCurrentProject: false, isDeveloperApp: false)
+        XCTAssertTrue(icon1 === icon2, "第三方应用彩色首字图标必须命中内存缓存")
+
+        let manyApps = (0..<200).map { i in
+            DeviceInstalledApp(
+                bundleIdentifier: "com.example.app\(i)",
+                name: "示例应用 \(i)",
+                version: "1.\(i).0",
+                buildNumber: "\(i + 1)",
+                isDeveloperApp: i < 5,
+                isRemovable: true
+            )
+        }
+        for scheme in [ColorScheme.light, ColorScheme.dark] {
+            let table = DeviceAppsTableView(
+                apps: manyApps,
+                activeProjectBundleID: "com.example.app0",
+                iconByBundleID: [:],
+                iconsRevision: 0,
+                isWorkingAction: false,
+                resolvedColorScheme: scheme,
+                onRequestIcons: { _ in },
+                onCopyBundleID: { _ in },
+                onLaunch: { _ in },
+                onExportSandbox: { _ in },
+                onRequestUninstall: { _ in }
+            )
+            let host = NSHostingView(rootView: table.frame(width: 820, height: 480))
+            host.frame = NSRect(x: 0, y: 0, width: 820, height: 480)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.fittingSize.width, 0)
+        }
     }
 }

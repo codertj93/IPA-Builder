@@ -125,6 +125,7 @@ struct WindowBackdropView: View, Equatable {
             }
         }
         .clipped()
+        .drawingGroup(opaque: true)
         .allowsHitTesting(false)
     }
 }

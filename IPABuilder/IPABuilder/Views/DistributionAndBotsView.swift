@@ -102,7 +102,7 @@ struct DistributionAndBotsView: View {
                                 Menu(platform.title) {
                                     if supportsGlobal {
                                         let existingGlobal = store.existingDSYMUploadConfig(platform: platform, projectID: nil, bundleID: "")
-                                        let labelText = (existingGlobal != nil ? "✓ " : "")
+                                        let labelText = ""
                                             + (platform == .firebase ? "全部工程（随当前工程自动探测）" : "全部工程通用")
                                             + (existingGlobal != nil ? " · 已配置" : "")
                                         Button(labelText) {
@@ -117,7 +117,7 @@ struct DistributionAndBotsView: View {
                                     ForEach(scannedProjects) { proj in
                                         let bid = proj.lastScan?.bundleIdentifier ?? ""
                                         let existing = store.existingDSYMUploadConfig(platform: platform, projectID: proj.id, bundleID: bid)
-                                        Button("\(existing != nil ? "✓ " : "")\(proj.displayTitle) (\(bid))\(existing != nil ? " · 已配置" : "")") {
+                                        Button("\(proj.displayTitle) (\(bid))\(existing != nil ? " · 已配置" : "")") {
                                             let target = store.addDSYMUploadConfig(
                                                 platform: platform,
                                                 projectID: proj.id,
@@ -482,21 +482,21 @@ struct DistributionAndBotsView: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 18)
-                        VStack(spacing: 8) {
+                        HStack(spacing: 8) {
                             Button("添加蒲公英") {
                                 let created = store.addDistributionProfile(platform: .pgyer)
                                 selectedDistributionID = created.id
                                 draftDistribution = created
                             }
                             .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .controlSize(.regular)
                             Button("添加 TestFlight") {
                                 let created = store.addDistributionProfile(platform: .testFlight)
                                 selectedDistributionID = created.id
                                 draftDistribution = created
                             }
                             .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .controlSize(.regular)
                         }
                         Spacer()
                     }
@@ -510,7 +510,8 @@ struct DistributionAndBotsView: View {
                                     Text(item.name)
                                         .font(AppFont.bodyMedium)
                                         .lineLimit(1)
-                                    Text(item.platform.title)
+                                    // 侧栏宽度有限，用短名称；完整名称在右侧详情头部展示。
+                                    Text(item.platform.shortTitle)
                                         .font(AppFont.captionRegular)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)

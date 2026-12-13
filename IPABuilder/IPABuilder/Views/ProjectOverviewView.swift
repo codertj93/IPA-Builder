@@ -75,6 +75,7 @@ struct ProjectOverviewView: View {
                         Text(scan.effectiveDisplayName)
                             .font(AppFont.heroTitle)
                             .lineLimit(1)
+                            .help(scan.effectiveDisplayName)
 
                         FlowLayout(spacing: 7) {
                             StatusPill(text: scan.dependencyStatus.techStack.title, icon: scan.dependencyStatus.techStack.iconName, tint: .indigo)
@@ -348,6 +349,7 @@ struct ProjectOverviewView: View {
                             Text("Xcode 已登录开发者团队：\(team.teamName)")
                                 .font(AppFont.bodyMedium)
                                 .lineLimit(1)
+                                .help(team.teamName)
                             Text("\(team.teamType) · \(team.isPaidDeveloperAccount ? "支持自动托管云端签名 (Dev / Ad-Hoc / TestFlight)" : "个人免费调试账号（仅支持 Development）")")
                                 .font(AppFont.captionRegular)
                                 .foregroundStyle(.secondary)
@@ -452,6 +454,25 @@ struct ProjectOverviewView: View {
 
     // MARK: - Card 2: 工程编译结构与已集成生态（全宽对称排布，彻底消除右侧空洞）
 
+    /// 结构信息的分组行：一行标题 + 一行可换行的 chip。
+    ///
+    /// 每组独占整行宽度，标题永远单行，chip 在该行内自由换行。
+    @ViewBuilder
+    private func structureChipGroup<Content: View>(
+        _ title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(AppFont.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func projectStructureAndEcosystemCard(scan: ProjectScanResult) -> some View {
         let dep = scan.dependencyStatus
 
@@ -465,44 +486,31 @@ struct ProjectOverviewView: View {
 
                 Divider()
 
-                // 对称双列：主工程 Schemes 与 Build Configurations 并排对齐
-                if !scan.primarySchemes.isEmpty || !scan.configurations.isEmpty {
-                    LazyVGrid(
-                        columns: [
-                            GridItem(.flexible(), spacing: 18, alignment: .top),
-                            GridItem(.flexible(), spacing: 18, alignment: .top)
-                        ],
-                        spacing: 12
-                    ) {
-                        if !scan.primarySchemes.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("主工程 Schemes")
-                                    .font(AppFont.caption)
-                                    .foregroundStyle(.secondary)
-                                FlowChipWrap(items: scan.primarySchemes) { s in
-                                    StatusPill(text: s, icon: "hammer", tint: .teal)
-                                }
-                            }
+                // 结构信息统一纵向分组：Schemes / 构建配置 / Targets 各占一行。
+                // 并排双列会让固定标签因列宽不足折行，也让下方的分组标签被上方 chip 行挤压，
+                // 纵向排列后每组都拿到完整可用宽度，节奏与下方「依赖与集成组件」一致。
+                if !scan.primarySchemes.isEmpty {
+                    structureChipGroup("主工程 Schemes") {
+                        FlowChipWrap(items: scan.primarySchemes) { s in
+                            StatusPill(text: s, icon: "hammer", tint: .teal)
                         }
+                    }
+                }
 
-                        if !scan.configurations.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("Build Configurations")
-                                    .font(AppFont.caption)
-                                    .foregroundStyle(.secondary)
-                                FlowChipWrap(items: scan.configurations) { cfg in
-                                    StatusPill(text: cfg, icon: "gearshape", tint: cfg.lowercased().contains("release") ? .indigo : .blue)
-                                }
-                            }
+                if !scan.configurations.isEmpty {
+                    structureChipGroup("Build Configurations") {
+                        FlowChipWrap(items: scan.configurations) { cfg in
+                            StatusPill(
+                                text: cfg,
+                                icon: "gearshape",
+                                tint: cfg.lowercased().contains("release") ? .indigo : .blue
+                            )
                         }
                     }
                 }
 
                 if scan.targets.count > 1 {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Targets / Extensions (\(scan.targets.count))")
-                            .font(AppFont.caption)
-                            .foregroundStyle(.secondary)
+                    structureChipGroup("Targets / Extensions (\(scan.targets.count))") {
                         FlowChipWrap(items: scan.targets) { t in
                             StatusPill(text: t, icon: "target", tint: .purple)
                         }
@@ -993,13 +1001,13 @@ struct ProjectOverviewView: View {
                 if let created = profile.creationDate {
                     GridRow {
                         Text("创建时间").foregroundStyle(.secondary)
-                        Text(created.formatted(date: .long, time: .shortened))
+                        Text(AppDateFormat.formatDateTime(created))
                     }
                 }
                 if let exp = profile.expirationDate {
                     GridRow {
                         Text("过期时间").foregroundStyle(.secondary)
-                        Text(exp.formatted(date: .long, time: .shortened))
+                        Text(AppDateFormat.formatDateTime(exp))
                             .foregroundStyle(profile.isExpired ? .red : .primary)
                     }
                 }
@@ -1170,14 +1178,28 @@ struct FlowChipWrap<Content: View>: View {
 struct FlowLayout: Layout {
     var spacing: CGFloat = 6
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    struct CacheData {
+        var subviewSizes: [CGSize] = []
+    }
+
+    func makeCache(subviews: Subviews) -> CacheData {
+        CacheData(subviewSizes: subviews.map { $0.sizeThatFits(.unspecified) })
+    }
+
+    func updateCache(_ cache: inout CacheData, subviews: Subviews) {
+        cache.subviewSizes = subviews.map { $0.sizeThatFits(.unspecified) }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout CacheData) -> CGSize {
+        if cache.subviewSizes.count != subviews.count {
+            cache.subviewSizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        }
         let maxWidth = proposal.width ?? 600
         var currentX: CGFloat = 0
         var currentY: CGFloat = 0
         var lineHeight: CGFloat = 0
 
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+        for size in cache.subviewSizes {
             if currentX + size.width > maxWidth && currentX > 0 {
                 currentX = 0
                 currentY += lineHeight + spacing
@@ -1189,13 +1211,16 @@ struct FlowLayout: Layout {
         return CGSize(width: maxWidth, height: currentY + lineHeight)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout CacheData) {
+        if cache.subviewSizes.count != subviews.count {
+            cache.subviewSizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        }
         var currentX = bounds.minX
         var currentY = bounds.minY
         var lineHeight: CGFloat = 0
 
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+        for (index, subview) in subviews.enumerated() {
+            let size = cache.subviewSizes[index]
             if currentX + size.width > bounds.maxX && currentX > bounds.minX {
                 currentX = bounds.minX
                 currentY += lineHeight + spacing

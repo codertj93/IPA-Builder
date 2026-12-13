@@ -1,11 +1,14 @@
 import Foundation
 
 nonisolated enum ProjectScannerError: LocalizedError, Sendable {
+    case inspectionTimedOut
     case invalidPath(String)
     case noXcodeProjectFound(String)
 
     var errorDescription: String? {
         switch self {
+        case .inspectionTimedOut:
+            return "读取工程配置超时。请在 Xcode 确认依赖包已解析后重新扫描。"
         case .invalidPath(let path):
             return "路径不存在或无法访问：\(path)"
         case .noXcodeProjectFound(let path):
@@ -86,6 +89,10 @@ nonisolated enum ProjectScanner {
 
         let projList = await projListTask
         let wsList = await wsListTask
+        try Task.checkCancellation()
+        if (projList.timedOut || wsList.timedOut) && projList.schemes.isEmpty && wsList.schemes.isEmpty {
+            throw ProjectScannerError.inspectionTimedOut
+        }
         let gitInfo = await gitTask
         let depStatus = await depTask
         let allProfiles = await profilesTask
@@ -152,6 +159,8 @@ nonisolated enum ProjectScanner {
             configuration: activeConfig,
             preferredTargetName: activeScheme
         )
+        try Task.checkCancellation()
+        if parsedSettings.timedOut { throw ProjectScannerError.inspectionTimedOut }
         let buildSettings = parsedSettings.appSettings
 
         let bundleID = buildSettings["PRODUCT_BUNDLE_IDENTIFIER"] ?? ""
@@ -288,7 +297,7 @@ nonisolated enum ProjectScanner {
         for existing: ProjectScanResult,
         scheme: String,
         configuration: String
-    ) async -> ProjectScanResult {
+    ) async -> ProjectScanResult? {
         let parsedSettings = await fetchBuildSettings(
             workspacePath: existing.workspacePath,
             xcodeprojPath: existing.xcodeprojPath,
@@ -297,12 +306,8 @@ nonisolated enum ProjectScanner {
             preferredTargetName: scheme
         )
         let buildSettings = parsedSettings.appSettings
-        guard !buildSettings.isEmpty else {
-            var updated = existing
-            updated.activeScheme = scheme
-            updated.activeConfiguration = configuration
-            return updated
-        }
+        // 新配置不可读时不能给旧签名信息换上新 Scheme 标签。
+        guard !Task.isCancelled, !buildSettings.isEmpty else { return nil }
 
         let iosDir = existing.iosProjectDirectory
         let bundleID = buildSettings["PRODUCT_BUNDLE_IDENTIFIER"] ?? existing.bundleIdentifier
@@ -1162,6 +1167,7 @@ nonisolated enum ProjectScanner {
     }
 
     struct ParsedBuildSettingsResult: Sendable {
+        var timedOut = false
         var appTargetName: String = ""
         var appSettings: [String: String] = [:]
         var extensionTargets: [AppExtensionTargetInfo] = []
@@ -1514,6 +1520,7 @@ nonisolated enum ProjectScanner {
     }
 
     private struct XcodeListOutput: Sendable {
+        var timedOut = false
         var name: String?
         var schemes: [String] = []
         var configurations: [String] = []
@@ -1530,7 +1537,10 @@ nonisolated enum ProjectScanner {
             return XcodeListOutput()
         }
 
-        let res = await ShellRunner.run(executable: "/usr/bin/xcodebuild", arguments: args)
+        // 工程列表尚无可用的 Scheme，Xcode 不接受 -derivedDataPath 与无 Scheme 的 -list 组合。
+        args += ["-skipPackageUpdates", "-disableAutomaticPackageResolution"]
+        let res = await ShellRunner.inspect(executable: "/usr/bin/xcodebuild", arguments: args, timeout: .seconds(15))
+        guard res.succeeded else { return XcodeListOutput(timedOut: res.exitCode == 124) }
         guard let data = res.stdout.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return XcodeListOutput()
@@ -1688,13 +1698,15 @@ nonisolated enum ProjectScanner {
                 return ParsedBuildSettingsResult()
             }
             args += ["-scheme", scheme, "-configuration", configuration]
-            let res = await ShellRunner.run(executable: "/usr/bin/xcodebuild", arguments: args)
+            args += ["-skipPackageUpdates", "-disableAutomaticPackageResolution"]
+            let res = await ShellRunner.inspect(executable: "/usr/bin/xcodebuild", arguments: args, timeout: .seconds(20))
+            guard res.succeeded else { return ParsedBuildSettingsResult(timedOut: res.exitCode == 124) }
             return parseBuildSettingsOutput(res.stdout, preferredTargetName: preferredTargetName)
         }
 
         if workspacePath != nil {
             let wsResult = await runQuery(useWorkspace: true)
-            if !wsResult.appSettings.isEmpty {
+            if wsResult.timedOut || !wsResult.appSettings.isEmpty {
                 return wsResult
             }
             // 容错回退：若 .xcworkspace 因 Pods/Scheme 尚未同步导致读取为空，自动回退用 .xcodeproj 读取基础配置

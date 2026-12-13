@@ -58,7 +58,9 @@ struct CommandPaletteSheet: View {
                 list.append(PaletteCommand(
                     id: "act-build",
                     title: "开始一键打包（\(proj.displayTitle)）",
-                    subtitle: "\(proj.selectedScheme) · \(proj.selectedConfiguration) · \(proj.selectedPackagingType.title)",
+                    subtitle: [proj.selectedScheme, proj.selectedConfiguration, proj.selectedPackagingType.title]
+                        .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                        .joined(separator: " · "),
                     icon: "play.circle.fill",
                     tint: .green,
                     keywords: "build package 打包 编译 archive ipa",

@@ -58,7 +58,7 @@ nonisolated private final class BoundedImageCache: @unchecked Sendable {
 nonisolated final class MediaCacheService: @unchecked Sendable {
     static let shared = MediaCacheService()
 
-    private let iconCache = BoundedImageCache(countLimit: 80)
+    private let iconCache = BoundedImageCache(countLimit: 260)
     private let qrCache = BoundedImageCache(countLimit: 64)
     private let backdropCache = BoundedImageCache(countLimit: 16)
     private let bundledAssetCache = BoundedImageCache(countLimit: 24)
@@ -96,6 +96,109 @@ nonisolated final class MediaCacheService: @unchecked Sendable {
         }
         guard let image = NSImage(data: data) else { return nil }
         iconCache.setObject(image, forKey: key)
+        return image
+    }
+
+    /// 读取或写入从真机官方 `devicectl device info appIcon` 获取的真实应用图标（0 联网、LRU 内存缓存）
+    func cachedDeviceAppOfficialIcon(forBundleID bundleID: String) -> NSImage? {
+        guard !bundleID.isEmpty else { return nil }
+        return iconCache.object(forKey: "dev-official-icon:\(bundleID)")
+    }
+
+    func storeDeviceAppOfficialIcon(_ image: NSImage, forBundleID bundleID: String) {
+        guard !bundleID.isEmpty else { return }
+        iconCache.setObject(image, forKey: "dev-official-icon:\(bundleID)")
+    }
+
+    /// 生成并缓存真机第三方应用的 34×34@2x 彩色首字徽章图标（100% 离线零隐私外泄，滚动期直接 GPU 贴图 0 重绘）
+    func deviceAppMonogramIcon(
+        name: String,
+        bundleID: String,
+        isCurrentProject: Bool,
+        isDeveloperApp: Bool
+    ) -> NSImage {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let firstChar = trimmedName.first.map { String($0).uppercased() } ?? "A"
+        let roleKey = isCurrentProject ? "cur" : (isDeveloperApp ? "dev" : "usr")
+        let cacheKey = "monogram:\(roleKey):\(bundleID):\(firstChar)"
+        if let cached = iconCache.object(forKey: cacheKey) {
+            return cached
+        }
+
+        // 确定性 FNV-1a 哈希映射到 8 组苹果感高质感渐变色盘
+        var hash: UInt64 = 14695981039346656037
+        for b in bundleID.utf8 {
+            hash ^= UInt64(b)
+            hash &*= 1099511628211
+        }
+        let palettes: [(NSColor, NSColor)] = [
+            (NSColor(srgbRed: 0.24, green: 0.54, blue: 0.98, alpha: 1), NSColor(srgbRed: 0.14, green: 0.36, blue: 0.86, alpha: 1)), // Ocean Blue
+            (NSColor(srgbRed: 0.16, green: 0.74, blue: 0.56, alpha: 1), NSColor(srgbRed: 0.08, green: 0.54, blue: 0.42, alpha: 1)), // Emerald
+            (NSColor(srgbRed: 0.58, green: 0.40, blue: 0.98, alpha: 1), NSColor(srgbRed: 0.40, green: 0.24, blue: 0.84, alpha: 1)), // Indigo Purple
+            (NSColor(srgbRed: 0.96, green: 0.56, blue: 0.22, alpha: 1), NSColor(srgbRed: 0.84, green: 0.36, blue: 0.14, alpha: 1)), // Amber Orange
+            (NSColor(srgbRed: 0.94, green: 0.34, blue: 0.48, alpha: 1), NSColor(srgbRed: 0.76, green: 0.18, blue: 0.34, alpha: 1)), // Crimson Rose
+            (NSColor(srgbRed: 0.14, green: 0.68, blue: 0.82, alpha: 1), NSColor(srgbRed: 0.08, green: 0.48, blue: 0.68, alpha: 1)), // Teal Cyan
+            (NSColor(srgbRed: 0.36, green: 0.48, blue: 0.96, alpha: 1), NSColor(srgbRed: 0.24, green: 0.30, blue: 0.80, alpha: 1)), // Cobalt
+            (NSColor(srgbRed: 0.86, green: 0.44, blue: 0.78, alpha: 1), NSColor(srgbRed: 0.66, green: 0.26, blue: 0.62, alpha: 1))  // Orchid
+        ]
+        let pair: (NSColor, NSColor)
+        if isCurrentProject {
+            pair = palettes[1]
+        } else if isDeveloperApp {
+            pair = palettes[0]
+        } else {
+            pair = palettes[Int(hash % UInt64(palettes.count))]
+        }
+
+        let px = 68 // 34pt @2x Retina
+        let size = NSSize(width: 34, height: 34)
+        let image = NSImage(size: size)
+        if let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: px,
+            pixelsHigh: px,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) {
+            rep.size = size
+            if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = ctx
+                let rect = NSRect(origin: .zero, size: size)
+                let path = NSBezierPath(roundedRect: rect, xRadius: 8.5, yRadius: 8.5)
+                path.addClip()
+                if let gradient = NSGradient(starting: pair.0, ending: pair.1) {
+                    gradient.draw(in: rect, angle: -55)
+                }
+                // 柔和顶光边缘
+                NSColor.white.withAlphaComponent(0.22).setStroke()
+                let border = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 8.0, yRadius: 8.0)
+                border.lineWidth = 0.8
+                border.stroke()
+
+                // 居中首字
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 16, weight: .bold),
+                    .foregroundColor: NSColor.white
+                ]
+                let attrStr = NSAttributedString(string: firstChar, attributes: attrs)
+                let strSize = attrStr.size()
+                let drawPoint = NSPoint(
+                    x: (size.width - strSize.width) / 2.0,
+                    y: (size.height - strSize.height) / 2.0 + 0.5
+                )
+                attrStr.draw(at: drawPoint)
+                NSGraphicsContext.restoreGraphicsState()
+            }
+            image.addRepresentation(rep)
+        }
+
+        iconCache.setObject(image, forKey: cacheKey)
         return image
     }
 

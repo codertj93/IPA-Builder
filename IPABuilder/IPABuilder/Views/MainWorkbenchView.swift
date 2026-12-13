@@ -48,7 +48,7 @@ struct MainWorkbenchView: View {
                 }
 
                 // 保持 ToolbarItem 结构恒定，仅保留原生 Label 控件，杜绝自定义 HStack 在切换白天/夜间时停留在白色图标；
-                // 物理真机状态卡片统一置于左侧边栏显眼位置，连接/断开状态一目了然。
+                // 真机在线状态徽标位于侧边栏「真机工作台」入口，点击即可查看多设备详情与实况。
                 ToolbarItemGroup(placement: .primaryAction) {
                     ToolbarQueueButton(store: store)
                     ToolbarOpenXcodeButton(store: store)
@@ -250,6 +250,49 @@ private struct WorkbenchDetailColumn: View {
     }
 }
 
+/// 底部 Toast 胶囊：宽度先按内容自适应，只有超长文案才回落到 560pt 换行。
+///
+/// 关键约束：只给 `Text` 加 `frame(maxWidth:)` 会让胶囊在父容器里撑满上限；
+/// 用 `ViewThatFits` 先尝试「完全按内容排版」，放不下才启用限宽换行版本。
+struct WorkbenchToastView: View {
+    let message: String
+    let isError: Bool
+
+    private var normalizedText: String {
+        ToastTextNormalizer.normalized(message)
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            row(content: Text(normalizedText)
+                .font(AppFont.bodyMedium)
+                .fixedSize(horizontal: true, vertical: false))
+            row(content: Text(normalizedText)
+                .font(AppFont.bodyMedium)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 560, alignment: .leading))
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 11)
+        .background(.ultraThickMaterial, in: Capsule(style: .continuous))
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: AppStroke.hairline)
+        )
+        .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
+    }
+
+    private func row(content: some View) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .font(.system(size: 14))
+                .foregroundStyle(isError ? .red : .green)
+            content
+        }
+    }
+}
+
 /// 独立承载底部 Toast 与悬浮构建条，避免 `toastMessage` / `selectedTab` 变动牵连主窗口根节点重算。
 private struct WorkbenchBottomOverlay: View {
     @Bindable var store: AppStore
@@ -265,22 +308,8 @@ private struct WorkbenchBottomOverlay: View {
     var body: some View {
         VStack(spacing: 10) {
             if let toast = store.toastMessage {
-                HStack(spacing: 9) {
-                    Image(systemName: store.toastIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundStyle(store.toastIsError ? .red : .green)
-                    Text(toast)
-                        .font(AppFont.bodyMedium)
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 11)
-                .background(.ultraThickMaterial, in: Capsule(style: .continuous))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: AppStroke.hairline)
-                )
-                .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                WorkbenchToastView(message: toast, isError: store.toastIsError)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             if shouldShowFloatingMiniBuildBar {
@@ -305,16 +334,10 @@ private struct WorkbenchBottomOverlay: View {
 ///    - 容器永远仅挂 1 个活跃子视图，WindowServer 零隐身 `CABackdropLayer` 合成开销、AppKit 零隐藏子树 layout 遍历；
 ///    - 自动触发 SwiftUI `.onDisappear` 保障草稿自动保存；
 /// 3. 再次切回时直接 `addSubview()` 复挂载已缓存的 `NSHostingView`，彻底免去整页 SwiftUI 视图树重建，保留滚动位置！
-private final class CachedTabContainerNSView: NSView {
-    override func layout() {
-        super.layout()
-        for subview in subviews {
-            if subview.frame != bounds {
-                subview.frame = bounds
-            }
-        }
-    }
-}
+/// 仅作为挂载容器。子 NSHostingView 通过 autoresizingMask 跟随尺寸，
+/// 不在 layout() 里同步改写子视图 frame —— 那会在外层 SwiftUI 渲染途中触发内层
+/// NSHostingView 重入布局（"laid out reentrantly while rendering" 告警的来源）。
+private final class CachedTabContainerNSView: NSView {}
 
 private struct AppKitDetachedTabHost: NSViewRepresentable {
     let store: AppStore
@@ -338,8 +361,15 @@ private struct AppKitDetachedTabHost: NSViewRepresentable {
         if context.coordinator.store !== store {
             context.coordinator.resetCache(for: store)
         }
-        context.coordinator.syncAppearance(themeMode: themeMode, resolvedScheme: resolvedColorScheme, in: nsView)
-        context.coordinator.activate(tab: selectedTab, in: nsView)
+        // 不在 SwiftUI 的 update 事务里直接换挂 NSHostingView / 重设 rootView：
+        // 那会让内层 hosting view 在外层布局进行中被要求重新布局，触发
+        // "NSHostingView is being laid out reentrantly" 告警。推迟到本次更新结束后执行。
+        context.coordinator.scheduleSync(
+            themeMode: themeMode,
+            resolvedScheme: resolvedColorScheme,
+            tab: selectedTab,
+            in: nsView
+        )
     }
 
     @MainActor
@@ -349,12 +379,15 @@ private struct AppKitDetachedTabHost: NSViewRepresentable {
         private var activeTab: WorkspaceTab?
         private var lastThemeMode: AppThemeMode?
         private var lastResolvedScheme: ColorScheme?
+        private var pendingSync: DispatchWorkItem?
 
         init(store: AppStore) {
             self.store = store
         }
 
         func resetCache(for newStore: AppStore) {
+            pendingSync?.cancel()
+            pendingSync = nil
             for host in cachedHosts.values {
                 host.removeFromSuperview()
             }
@@ -363,6 +396,31 @@ private struct AppKitDetachedTabHost: NSViewRepresentable {
             lastThemeMode = nil
             lastResolvedScheme = nil
             store = newStore
+        }
+
+        /// 把挂载/换肤推迟到当前 SwiftUI 更新事务之后执行，避免嵌套 NSHostingView 重入布局。
+        /// 目标状态已达成时直接返回，父视图的普通重算不会产生额外异步开销。
+        func scheduleSync(
+            themeMode: AppThemeMode,
+            resolvedScheme: ColorScheme,
+            tab: WorkspaceTab,
+            in container: CachedTabContainerNSView
+        ) {
+            if activeTab == tab,
+               lastThemeMode == themeMode,
+               lastResolvedScheme == resolvedScheme,
+               cachedHosts[tab]?.superview === container {
+                return
+            }
+
+            pendingSync?.cancel()
+            let work = DispatchWorkItem { [weak self, weak container] in
+                guard let self, let container else { return }
+                self.syncAppearance(themeMode: themeMode, resolvedScheme: resolvedScheme, in: container)
+                self.activate(tab: tab, in: container)
+            }
+            pendingSync = work
+            DispatchQueue.main.async(execute: work)
         }
 
         /// v1.2.0 根治离屏缓存 Tab 外观残留：切换主题时同步全部活跃与离屏 NSHostingView 的 NSAppearance 并强制重刷子控件

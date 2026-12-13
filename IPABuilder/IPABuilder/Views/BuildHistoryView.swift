@@ -230,6 +230,7 @@ struct BuildHistoryView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var searchText = ""
+    @State private var debouncedSearchText = ""
     @State private var scopeAllProjects = false
     @State private var statusFilter: String = "all" // all / succeeded / failed
     @State private var packTypeFilter: PackagingType? = nil
@@ -256,12 +257,13 @@ struct BuildHistoryView: View {
             if statusFilter == "succeeded" && rec.status != .succeeded { return false }
             if statusFilter == "failed" && rec.status != .failed && rec.status != .cancelled { return false }
             if let packTypeFilter, rec.packagingType != packTypeFilter { return false }
-            if searchText.isEmpty { return true }
-            return rec.projectName.localizedCaseInsensitiveContains(searchText) ||
-                rec.ipaFileName.localizedCaseInsensitiveContains(searchText) ||
-                rec.version.localizedCaseInsensitiveContains(searchText) ||
-                rec.gitBranch.localizedCaseInsensitiveContains(searchText) ||
-                rec.changelog.localizedCaseInsensitiveContains(searchText)
+            let query = debouncedSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if query.isEmpty { return true }
+            return rec.projectName.localizedCaseInsensitiveContains(query) ||
+                rec.ipaFileName.localizedCaseInsensitiveContains(query) ||
+                rec.version.localizedCaseInsensitiveContains(query) ||
+                rec.gitBranch.localizedCaseInsensitiveContains(query) ||
+                rec.changelog.localizedCaseInsensitiveContains(query)
         }
     }
 
@@ -421,14 +423,15 @@ struct BuildHistoryView: View {
 
                         ForEach(groupedSections) { section in
                             let isCollapsed = collapsedSectionIDs.contains(section.id)
-                            VStack(alignment: .leading, spacing: 10) {
-                                historySectionHeader(section: section, isCollapsed: isCollapsed)
-
+                            Section {
                                 if !isCollapsed {
                                     ForEach(section.records) { record in
                                         historyRowCard(record: record)
                                     }
                                 }
+                            } header: {
+                                historySectionHeader(section: section, isCollapsed: isCollapsed)
+                                    .padding(.top, 4)
                             }
                         }
                     }
@@ -440,6 +443,16 @@ struct BuildHistoryView: View {
         .onAppear {
             store.refreshHistoryFileAvailability()
             store.refreshManagedVaultSize()
+        }
+        .task(id: searchText) {
+            if searchText.isEmpty {
+                debouncedSearchText = ""
+                return
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            if !Task.isCancelled {
+                debouncedSearchText = searchText
+            }
         }
         .sheet(item: $inspectingLogRecord) { rec in
             VStack(alignment: .leading, spacing: 12) {
@@ -618,7 +631,7 @@ struct BuildHistoryView: View {
         }()
         let fileExists = store.fileAvailability.exists(atPath: record.ipaPath)
 
-        return SurfaceCard(padding: 14) {
+        return ListRowSurface(padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 8) {
                     StatusPill(text: record.status.title, tint: statusTint)
@@ -632,7 +645,7 @@ struct BuildHistoryView: View {
                         StatusPill(text: record.gitBranch, icon: "arrow.triangle.branch", tint: .teal)
                     }
                     Spacer(minLength: 8)
-                    Text(record.finishedAt.formatted(date: .abbreviated, time: .shortened))
+                    Text(AppDateFormat.formatDateTime(record.finishedAt))
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .fixedSize()

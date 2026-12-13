@@ -1,6 +1,21 @@
 import SwiftUI
 import AppKit
 
+/// 构建页根据实际详情区宽度切换分栏方向。
+///
+/// 左栏最小 440pt + 右栏最小 340pt + 分隔条，约 790pt 即可容纳双栏；
+/// 取 800pt 作为分界，保证常见窗口宽度下优先左右布局，只有真正过窄时才上下堆叠。
+nonisolated enum BuildWorkbenchLayoutMode: Equatable {
+    case split
+    case stacked
+
+    static let minimumSplitWidth: CGFloat = 800
+
+    static func resolve(availableWidth: CGFloat) -> BuildWorkbenchLayoutMode {
+        availableWidth >= minimumSplitWidth ? .split : .stacked
+    }
+}
+
 struct BuildWorkbenchView: View {
     @Bindable var store: AppStore
     let project: IOSProjectRecord
@@ -9,8 +24,8 @@ struct BuildWorkbenchView: View {
     @State private var logFilterOnlyIssues = false
     @State private var logAutoScroll = true
     @State private var logSearchQuery = ""
+    @State private var debouncedLogSearchQuery = ""
     @State private var showAllSchemesInPicker = false
-    @State private var showAdvancedOptions = false
     @State private var showSavePresetSheet = false
     @State private var newPresetName = ""
     @State private var installTarget: DeviceInstallTarget? = nil
@@ -53,71 +68,45 @@ struct BuildWorkbenchView: View {
     }
 
     var body: some View {
-        HSplitView {
-            // Left: 四步有序配置工作流 + 独立不穿透吸底毛玻璃发版控制坞
-            VStack(spacing: 0) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        // v1.2.0 双模式工作台切换栏（新手 3 步向导 ↔ 专家全参数配方）
-                        HStack(spacing: 10) {
-                            Picker("", selection: Binding(
-                                get: { project.workbenchMode },
-                                set: { mode in store.updateProject(project.id) { $0.workbenchMode = mode } }
-                            )) {
-                                ForEach(BuildWorkbenchMode.allCases) { mode in
-                                    Label(mode.title, systemImage: mode.iconName).tag(mode)
-                                }
-                            }
-                            .labelsHidden()
-                            .pickerStyle(.segmented)
-                            .fixedSize()
-
-                            Spacer(minLength: 4)
-
-                            if project.environmentTag != .none {
-                                StatusPill(text: project.environmentTag.shortBadge, tint: project.environmentTag.swiftUIColor)
-                            }
-                        }
-
-                        if project.workbenchMode == .wizard {
-                            BuildWizardView(
-                                store: store,
-                                project: project,
-                                readiness: readiness,
-                                availabilities: availabilities
-                            )
-                        } else {
-                            compactGitAndPresetsCard
-
-                            if !nonTypeBlockers.isEmpty {
-                                readinessBlockedBanner
-                            }
-
-                            packagingTypeSelectorCard
-                            coreBuildAndSigningCard
-                            distributionAndBotCard
-                            changelogAndAdvancedCard
-                        }
+        GeometryReader { proxy in
+            let layoutMode = BuildWorkbenchLayoutMode.resolve(availableWidth: proxy.size.width)
+            Group {
+                switch layoutMode {
+                case .split:
+                    HSplitView {
+                        leftWorkbenchColumn
+                            .frame(minWidth: 440, idealWidth: 600, maxWidth: 760)
+                        rightWorkbenchColumn(scrollable: false)
+                            .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                case .stacked:
+                    // 上下堆叠时先把两个滚动区交给 VSplitView，控制坞固定在整个窗口最底部；
+                    // 若把坞留在左栏内部，它会停在分栏分隔线上，看起来像悬浮在窗口中间。
+                    VStack(spacing: 0) {
+                        VSplitView {
+                            leftWorkbenchScroll
+                                .frame(minHeight: 280, maxHeight: .infinity)
+                            rightWorkbenchColumn(scrollable: true)
+                                .frame(minHeight: 300, maxHeight: .infinity)
+                        }
+                        leftLaunchDock
+                    }
                 }
-                .clipped()
-
-                leftLaunchDock
             }
-            .frame(minWidth: 400, idealWidth: 452)
-
-            // Right: 构建流水线遥测 + 专业实时日志控制台
-            VStack(spacing: 14) {
-                pipelineProgressCard
-                logConsoleCard
-            }
-            .padding(16)
-            .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: proxy.size.width, height: proxy.size.height)
         }
         .sheet(isPresented: $store.showReadinessBlockerSheet) {
             readinessBlockerSheet
+        }
+        .task(id: logSearchQuery) {
+            if logSearchQuery.isEmpty {
+                debouncedLogSearchQuery = ""
+                return
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            if !Task.isCancelled {
+                debouncedLogSearchQuery = logSearchQuery
+            }
         }
         .sheet(isPresented: $showSavePresetSheet) {
             savePresetSheet
@@ -159,6 +148,95 @@ struct BuildWorkbenchView: View {
         }
     }
 
+    /// 四步有序配置工作流与吸底发版控制坞。
+    private var leftWorkbenchColumn: some View {
+        VStack(spacing: 0) {
+            leftWorkbenchScroll
+            leftLaunchDock
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// 左侧配置滚动区（不含吸底控制坞），供左右分栏与上下堆叠两种布局复用。
+    private var leftWorkbenchScroll: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    Picker("", selection: Binding(
+                        get: { project.workbenchMode },
+                        set: { mode in store.updateProject(project.id) { $0.workbenchMode = mode } }
+                    )) {
+                        ForEach(BuildWorkbenchMode.allCases) { mode in
+                            Label(mode.title, systemImage: mode.iconName).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+
+                    Spacer(minLength: 4)
+
+                    if project.environmentTag != .none {
+                        StatusPill(text: project.environmentTag.shortBadge, tint: project.environmentTag.swiftUIColor)
+                    }
+                }
+
+                if project.workbenchMode == .wizard {
+                    BuildWizardView(
+                        store: store,
+                        project: project,
+                        readiness: readiness,
+                        availabilities: availabilities
+                    )
+                } else {
+                    compactGitAndPresetsCard
+
+                    if !nonTypeBlockers.isEmpty {
+                        readinessBlockedBanner
+                    }
+
+                    packagingTypeSelectorCard
+                    coreBuildAndSigningCard
+                    distributionAndBotCard
+                    changelogAndAdvancedCard
+                }
+            }
+            .padding(16)
+            // 吸底控制坞占用滚动视口下方空间，底部额外留白让滚到底时最后一张卡片完整露出，
+            // 而不是被视口边缘齐齐切断。
+            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .clipped()
+    }
+
+    /// 构建流水线遥测与实时日志控制台。
+    ///
+    /// - `scrollable == false`（宽窗口 HSplitView）：直接铺满整列，日志台吃掉剩余高度。
+    /// - `scrollable == true`（窄窗口 VSplitView 下半栏）：分栏高度可能小于内容高度，
+    ///   必须可滚动，否则 VStack 会被居中溢出并裁掉「构建流水线」标题顶部。
+    @ViewBuilder
+    private func rightWorkbenchColumn(scrollable: Bool) -> some View {
+        if scrollable {
+            ScrollView(.vertical) {
+                VStack(spacing: 14) {
+                    pipelineProgressCard
+                    logConsoleCard.frame(minHeight: 320)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        } else {
+            VStack(spacing: 14) {
+                pipelineProgressCard
+                logConsoleCard
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+    }
+
     // MARK: - Compact Git Branch & Quick Presets Control Strip
 
     private var compactGitAndPresetsCard: some View {
@@ -174,6 +252,7 @@ struct BuildWorkbenchView: View {
                                 .font(AppFont.bodySemibold)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                                .help(git.currentBranch.isEmpty ? "Git 仓库" : git.currentBranch)
 
                             if !git.hasOngoingGitOperation && git.behindCount == 0 && !git.hasUncommittedChanges {
                                 StatusPill(text: "干净", icon: "checkmark.circle.fill", tint: .green)
@@ -294,7 +373,7 @@ struct BuildWorkbenchView: View {
                                         store.deletePreset(id: preset.id, for: project.id)
                                     } label: {
                                         Image(systemName: "xmark")
-                                            .font(.system(size: 9, weight: .bold))
+                                            .font(.system(size: 10, weight: .bold))
                                             .foregroundStyle(.secondary)
                                     }
                                     .buttonStyle(.plain)
@@ -414,6 +493,8 @@ struct BuildWorkbenchView: View {
     /// 左侧吸底发版控制坞：始终停靠在配置区底部，实时预览产物名并提供「批量队列 / 查看阻断 / 开始打包」统一主入口
     private var leftLaunchDock: some View {
         let canLaunchBuild = scan != nil && readiness.canBuild && (currentTypeAvailability?.canPackage ?? false)
+        // 与上方阻断横幅保持同一口径：打包类型相关的阻断已经单独展示在类型卡里，不再重复计数。
+        let visibleBlockerCount = nonTypeBlockers.isEmpty ? readiness.blockers.count : nonTypeBlockers.count
         let activeDist = store.effectiveSelectedDistribution(for: project)
         let distLabel = activeDist?.name ?? "仅本地打包"
 
@@ -435,6 +516,7 @@ struct BuildWorkbenchView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .help(previewName)
                     Spacer(minLength: 6)
                     Text("\(project.selectedConfiguration) · \(distLabel)")
                         .font(AppFont.ui(11.5))
@@ -469,7 +551,7 @@ struct BuildWorkbenchView: View {
                     Button {
                         store.showReadinessBlockerSheet = true
                     } label: {
-                        Label("阻断 (\(readiness.blockers.count))", systemImage: "exclamationmark.triangle.fill")
+                        Label("阻断 (\(visibleBlockerCount))", systemImage: "exclamationmark.triangle.fill")
                             .font(AppFont.caption)
                     }
                     .buttonStyle(.bordered)
@@ -653,7 +735,7 @@ struct BuildWorkbenchView: View {
                     } else {
                         HStack(spacing: 3) {
                             Image(systemName: "lock.fill")
-                                .font(.system(size: 9, weight: .semibold))
+                                .font(.system(size: 10, weight: .semibold))
                             Text("不可用")
                                 .font(.system(size: 10.5, weight: .medium))
                         }
@@ -1410,18 +1492,6 @@ struct BuildWorkbenchView: View {
 
     // MARK: - Step 4: Changelog & Integrated Advanced Options
 
-    private var activeAdvancedBadges: [String] {
-        var tags: [String] = []
-        if project.cleanBeforeBuild { tags.append("Clean") }
-        if project.autoIncrementBuild { tags.append("自增Build") }
-        if project.selectedPackagingType == .development && project.fastPackForDev { tags.append("极速封装") }
-        if !project.preBuildScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !project.postBuildScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            tags.append("脚本钩子")
-        }
-        return tags
-    }
-
     private var changelogAndAdvancedCard: some View {
         SurfaceCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
@@ -1481,152 +1551,7 @@ struct BuildWorkbenchView: View {
 
                 Divider()
 
-                DisclosureGroup(isExpanded: $showAdvancedOptions) {
-                    VStack(alignment: .leading, spacing: 11) {
-                        HStack {
-                            Text("IPA 命名规范")
-                                .font(AppFont.body)
-                                .frame(width: 88, alignment: .leading)
-                            Picker("", selection: Binding(
-                                get: { project.namingRule },
-                                set: { v in store.updateProject(project.id) { $0.namingRule = v } }
-                            )) {
-                                ForEach(IPANamingRule.allCases) { rule in
-                                    Text("\(rule.title) · \(rule.example)").tag(rule)
-                                }
-                            }
-                            .labelsHidden()
-                            .pickerStyle(.menu)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .padding(.top, 8)
-
-                        BuildGovernancePanelView(store: store, project: project)
-                        Divider()
-
-                        VStack(spacing: 0) {
-                            if project.selectedPackagingType == .development {
-                                SettingsToggleRow(
-                                    icon: "bolt.fill",
-                                    title: "Dev 包极速封装",
-                                    subtitle: "校验签名后直接封装 Payload，跳过冗长 exportArchive",
-                                    isOn: Binding(
-                                        get: { project.fastPackForDev },
-                                        set: { v in store.updateProject(project.id) { $0.fastPackForDev = v } }
-                                    ),
-                                    compact: true
-                                )
-                                Divider().padding(.horizontal, 10)
-                            }
-
-                            SettingsToggleRow(
-                                icon: "sparkles",
-                                title: "编译前 Clean",
-                                subtitle: "清除旧构建缓存后再归档，排查缓存污染时建议开启",
-                                isOn: Binding(
-                                    get: { project.cleanBeforeBuild },
-                                    set: { v in store.updateProject(project.id) { $0.cleanBeforeBuild = v } }
-                                ),
-                                compact: true
-                            )
-                            Divider().padding(.horizontal, 10)
-
-                            SettingsToggleRow(
-                                icon: "plus.circle",
-                                title: "自动自增 Build 号",
-                                subtitle: "每次成功打包前自动递增 CFBundleVersion，避免 TestFlight 重复上传",
-                                isOn: Binding(
-                                    get: { project.autoIncrementBuild },
-                                    set: { v in store.updateProject(project.id) { $0.autoIncrementBuild = v } }
-                                ),
-                                compact: true
-                            )
-
-                            if project.signingMode != .manual {
-                                Divider().padding(.horizontal, 10)
-                                SettingsToggleRow(
-                                    icon: "arrow.triangle.2.circlepath",
-                                    title: "自动更新签名",
-                                    subtitle: "允许 xcodebuild 自动从 Apple Developer 拉取并更新描述文件",
-                                    isOn: Binding(
-                                        get: { project.allowProvisioningUpdates },
-                                        set: { v in store.updateProject(project.id) { $0.allowProvisioningUpdates = v } }
-                                    ),
-                                    compact: true
-                                )
-                            }
-                        }
-                        .background(
-                            ElevatedInnerWellBackground(
-                                cornerRadius: AppRadius.innerCard,
-                                isSelected: false,
-                                accent: store.accentPalette.color
-                            )
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
-                                .strokeBorder(
-                                    colorScheme == .light
-                                        ? Color(red: 0.08, green: 0.15, blue: 0.30).opacity(0.10)
-                                        : Color.white.opacity(0.10),
-                                    lineWidth: AppStroke.hairline
-                                )
-                        )
-
-                        HStack {
-                            Text("额外编译参数")
-                                .font(AppFont.body)
-                                .frame(width: 88, alignment: .leading)
-                            TextField("可选，如 -quiet", text: Binding(
-                                get: { project.extraXcodebuildArgs },
-                                set: { v in store.updateProject(project.id) { $0.extraXcodebuildArgs = v } }
-                            ))
-                            .textFieldStyle(.roundedBorder)
-                            .font(AppFont.monoSmall)
-                        }
-
-                        Divider()
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("打包前自定义脚本（Pre-Build Hook，可选）")
-                                .font(AppFont.caption)
-                                .foregroundStyle(.secondary)
-                            TextField("如：echo \"Building $IPA_BUILDER_VERSION\"", text: Binding(
-                                get: { project.preBuildScript },
-                                set: { v in store.updateProject(project.id) { $0.preBuildScript = v } }
-                            ))
-                            .textFieldStyle(.roundedBorder)
-                            .font(AppFont.monoSmall)
-
-                            Text("打包后自定义脚本（Post-Build Hook，如自动上传 dSYM 到 Bugly / Sentry）")
-                                .font(AppFont.caption)
-                                .foregroundStyle(.secondary)
-                                .padding(.top, 2)
-                            TextField("可用变量：$IPA_BUILDER_IPA_PATH / $IPA_BUILDER_DSYM_PATH / $IPA_BUILDER_VERSION", text: Binding(
-                                get: { project.postBuildScript },
-                                set: { v in store.updateProject(project.id) { $0.postBuildScript = v } }
-                            ))
-                            .textFieldStyle(.roundedBorder)
-                            .font(AppFont.monoSmall)
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Text("高级选项（命名 / Clean / 脚本钩子）")
-                            .font(AppFont.bodyMedium)
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 6)
-                        if !activeAdvancedBadges.isEmpty {
-                            Text(activeAdvancedBadges.joined(separator: " · "))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(store.accentPalette.color)
-                                .lineLimit(1)
-                        }
-                    }
-                }
+                BuildAdvancedOptionsSection(store: store, project: project)
             }
         }
     }
@@ -1674,7 +1599,9 @@ struct BuildWorkbenchView: View {
                                 .truncationMode(.tail)
                         } else if let scan {
                             let idLabel = scan.bundleIdentifier.isEmpty ? "—" : scan.bundleIdentifier
-                            Text("就绪：\(project.selectedScheme) · \(project.selectedPackagingType.title) · \(idLabel)")
+                            let summaryParts = [project.selectedScheme, project.selectedPackagingType.title, idLabel]
+                                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                            Text("就绪：\(summaryParts.joined(separator: " · "))")
                                 .font(AppFont.captionRegular)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -1740,6 +1667,7 @@ struct BuildWorkbenchView: View {
                                     .font(AppFont.bodySemibold)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
+                                    .help(rec.ipaFileName)
                                 Text("\(rec.formattedFileSize) · 耗时 \(rec.formattedDuration) · 已存入软件沙盒")
                                     .font(AppFont.captionRegular)
                                     .foregroundStyle(.secondary)
@@ -2154,15 +2082,16 @@ struct BuildWorkbenchView: View {
             VStack(spacing: 0) {
                 // 专业 IDE 级两行自适应日志控制台头部
                 VStack(spacing: 9) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         StudioSectionBadge(icon: "terminal.fill", size: 22)
                         Text("实时构建日志")
                             .font(AppFont.bodySemibold)
+                            .lineLimit(1)
                             .fixedSize()
                         Text("\(filteredLogs.count) 行")
-                            .font(AppFont.code(11, weight: .medium))
+                            .font(AppFont.code(10.5, weight: .medium))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6.5)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Color.primary.opacity(0.06), in: Capsule())
                             .fixedSize()
@@ -2209,56 +2138,31 @@ struct BuildWorkbenchView: View {
 
                         Spacer(minLength: 6)
 
-                        HStack(spacing: 6) {
-                            Button {
+                        HStack(spacing: 4) {
+                            logHeaderIconButton(icon: "doc.on.doc", help: "复制完整构建日志", disabled: store.logStore.lines.isEmpty) {
                                 ClipboardHelper.copy(store.logStore.joinedPlainText())
                                 store.showToast("已复制完整构建日志")
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                                    .font(.system(size: 11.5))
-                                    .frame(width: 22, height: 18)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(store.logStore.lines.isEmpty)
-                            .help("复制完整构建日志")
-
-                            Button {
+                            logHeaderIconButton(icon: "square.and.arrow.down", help: "导出构建日志为文件", disabled: store.logStore.lines.isEmpty) {
                                 let name = "\(project.selectedScheme.isEmpty ? "IPABuilder" : project.selectedScheme)_build.log"
                                 store.exportBuildLogs(defaultName: name, content: store.logStore.joinedPlainText())
-                            } label: {
-                                Image(systemName: "square.and.arrow.down")
-                                    .font(.system(size: 11.5))
-                                    .frame(width: 22, height: 18)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(store.logStore.lines.isEmpty)
-                            .help("导出构建日志为文件")
-
-                            Button {
+                            logHeaderIconButton(icon: "trash", help: "清空控制台日志", disabled: store.logStore.lines.isEmpty) {
                                 store.logStore.clear()
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 11.5))
-                                    .frame(width: 22, height: 18)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(store.logStore.lines.isEmpty)
-                            .help("清空控制台日志")
                         }
                         .fixedSize()
                     }
 
-                    HStack(spacing: 8) {
-                        HStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Image(systemName: "magnifyingglass")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.tertiary)
-                            TextField("搜索日志关键字...", text: $logSearchQuery)
+                            TextField("搜索日志...", text: $logSearchQuery)
                                 .textFieldStyle(.plain)
                                 .font(AppFont.captionRegular)
+                                .frame(minWidth: 40)
                             if !logSearchQuery.isEmpty {
                                 Button {
                                     logSearchQuery = ""
@@ -2283,7 +2187,7 @@ struct BuildWorkbenchView: View {
                                     lineWidth: AppStroke.hairline
                                 )
                         )
-                        .frame(maxWidth: .infinity)
+                        .frame(minWidth: 64, maxWidth: .infinity)
 
                         Picker("", selection: $logFilterOnlyIssues) {
                             Text("全部").tag(false)
@@ -2305,101 +2209,92 @@ struct BuildWorkbenchView: View {
 
                 Divider()
 
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 3) {
-                            if filteredLogs.isEmpty {
-                                if isBuildContextForCurrentProject && !store.logStore.lines.isEmpty {
-                                    VStack(spacing: 8) {
-                                        Image(systemName: "line.3.horizontal.decrease.circle")
-                                            .font(.system(size: 24))
-                                            .foregroundStyle(.tertiary)
-                                        Text("当前筛选条件下无匹配日志（共 \(store.logStore.lines.count) 行构建日志）")
-                                            .font(AppFont.secondary)
-                                            .foregroundStyle(.secondary)
-                                        Button("重置筛选") {
-                                            logSearchQuery = ""
-                                            logFilterOnlyIssues = false
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 54)
-                                } else {
-                                    VStack(spacing: 8) {
-                                        Image(systemName: "terminal")
-                                            .font(.system(size: 26))
-                                            .foregroundStyle(.tertiary)
-                                        Text("点击「开始打包」后，此处将实时输出编译、签名、分发与通知日志")
-                                            .font(AppFont.secondary)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 64)
+                Group {
+                    if filteredLogs.isEmpty {
+                        if isBuildContextForCurrentProject && !store.logStore.lines.isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: "line.3.horizontal.decrease.circle")
+                                    .font(.system(size: 24))
+                                    .foregroundStyle(.tertiary)
+                                Text("当前筛选条件下无匹配日志（共 \(store.logStore.lines.count) 行构建日志）")
+                                    .font(AppFont.secondary)
+                                    .foregroundStyle(.secondary)
+                                Button("重置筛选") {
+                                    logSearchQuery = ""
+                                    debouncedLogSearchQuery = ""
+                                    logFilterOnlyIssues = false
                                 }
-                            } else {
-                                ForEach(filteredLogs) { line in
-                                    let isTargeted = (line.id == scrollTargetLogID)
-                                    let accentBar: Color? = {
-                                        switch line.level {
-                                        case .error: return .red
-                                        case .warning: return .orange
-                                        case .command: return store.accentPalette.color
-                                        default: return nil
-                                        }
-                                    }()
-                                    HStack(alignment: .top, spacing: 6) {
-                                        if let bar = accentBar {
-                                            Capsule(style: .continuous)
-                                                .fill(bar)
-                                                .frame(width: 2.5)
-                                                .padding(.vertical, 2)
-                                        }
-                                        Text(line.text)
-                                            .font(AppFont.monoSmall)
-                                            .foregroundStyle(colorForLog(line.level))
-                                            .textSelection(.enabled)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                    }
-                                    .padding(.horizontal, isTargeted ? 5 : (accentBar != nil ? 3 : 0))
-                                    .padding(.vertical, isTargeted ? 2 : 0.5)
-                                    .background(
-                                        isTargeted
-                                            ? Color.red.opacity(0.18)
-                                            : (line.level == .error ? Color.red.opacity(0.06) : Color.clear),
-                                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    )
-                                    .id(line.id)
-                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(.vertical, 54)
+                        } else {
+                            VStack(spacing: 8) {
+                                Image(systemName: "terminal")
+                                    .font(.system(size: 26))
+                                    .foregroundStyle(.tertiary)
+                                Text("点击「开始打包」后，此处将实时输出编译、签名、分发与通知日志")
+                                    .font(AppFont.secondary)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(.vertical, 64)
                         }
-                        .padding(12)
+                    } else {
+                        BuildLogTerminalView(
+                            lines: filteredLogs,
+                            revision: store.logStore.revision,
+                            autoScroll: logAutoScroll,
+                            targetLogID: scrollTargetLogID,
+                            resolvedColorScheme: store.resolvedColorScheme,
+                            accentColor: NSColor(store.accentPalette.resolvedColor(for: store.resolvedColorScheme)),
+                            onCopyLine: { lineText in
+                                ClipboardHelper.copy(lineText)
+                                store.showToast("已复制该行日志")
+                            }
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .background(
-                        colorScheme == .light
-                            ? Color.white.opacity(store.backdropStyle.usesGlassSurface ? 0.66 : 0.88)
-                            : Color(nsColor: .textBackgroundColor).opacity(store.backdropStyle.usesGlassSurface ? 0.48 : 0.68)
-                    )
-                    .onChange(of: store.logStore.revision) { _, _ in
-                        if store.logStore.lines.isEmpty {
-                            highlightedErrorIndex = -1
-                            scrollTargetLogID = nil
-                            return
-                        }
-                        guard logAutoScroll, let lastID = filteredLogs.last?.id else { return }
-                        proxy.scrollTo(lastID, anchor: .bottom)
-                    }
-                    .onChange(of: scrollTargetLogID) { _, newID in
-                        guard let newID else { return }
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            proxy.scrollTo(newID, anchor: .center)
-                        }
+                }
+                .background(
+                    colorScheme == .light
+                        ? Color.white.opacity(store.backdropStyle.usesGlassSurface ? 0.66 : 0.88)
+                        : Color(nsColor: .textBackgroundColor).opacity(store.backdropStyle.usesGlassSurface ? 0.48 : 0.68)
+                )
+                .onChange(of: store.logStore.revision) { _, _ in
+                    if store.logStore.lines.isEmpty {
+                        highlightedErrorIndex = -1
+                        scrollTargetLogID = nil
                     }
                 }
             }
+            // 日志内容区是直角矩形背景，必须裁成卡片圆角，否则四个直角会溢出卡片边界形成灰白毛边。
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous))
         }
-        .frame(maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func logHeaderIconButton(
+        icon: String,
+        help: String,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(disabled ? Color.secondary.opacity(0.45) : Color.primary.opacity(0.84))
+                .frame(width: 24, height: 22)
+                .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.11), lineWidth: AppStroke.hairline)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(help)
     }
 
     // MARK: - Pre-Flight Readiness Blocker Sheet
@@ -2487,27 +2382,8 @@ struct BuildWorkbenchView: View {
         guard isBuildContextForCurrentProject else { return [] }
         return store.logStore.filteredLines(
             onlyErrorsAndWarnings: logFilterOnlyIssues,
-            searchText: logSearchQuery
+            searchText: debouncedLogSearchQuery
         )
-    }
-
-    private func colorForLog(_ level: BuildLogLevel) -> Color {
-        if colorScheme == .light {
-            switch level {
-            case .info: return Color(red: 0.12, green: 0.15, blue: 0.22)
-            case .command: return store.accentPalette.color
-            case .success: return Color(red: 0.06, green: 0.52, blue: 0.24)
-            case .warning: return Color(red: 0.76, green: 0.40, blue: 0.02)
-            case .error: return Color(red: 0.78, green: 0.12, blue: 0.16)
-            }
-        }
-        switch level {
-        case .info: return .primary.opacity(0.88)
-        case .command: return .accentColor
-        case .success: return .green
-        case .warning: return .orange
-        case .error: return .red
-        }
     }
 
     private func quickActionTitle(_ action: ReadinessQuickAction) -> String {

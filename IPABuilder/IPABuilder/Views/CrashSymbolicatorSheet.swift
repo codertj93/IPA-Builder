@@ -119,7 +119,7 @@ struct CrashSymbolicatorSheet: View {
                     Spacer()
 
                     if inputMode == 0 {
-                        if let dev = store.deviceHub.availableDevices.first {
+                        if let dev = store.deviceHub.primaryDevice {
                             Button {
                                 Task {
                                     let logs = await DeviceHubService.listCrashLogs(device: dev)
@@ -275,7 +275,7 @@ struct CrashSymbolicatorSheet: View {
 
                 HStack(spacing: 10) {
                     Picker("", selection: $selectedDSYMPath) {
-                        Text("从产物库历史归档中选择 .dSYM.zip...").tag("")
+                        Text("选择 dSYM 归档").tag("")
                         ForEach(dsymHistoryRecords) { rec in
                             if let path = rec.dsymZipPath {
                                 let uuidHint = rec.dsymUUIDs.first.map { " · \($0.prefix(8))" } ?? ""
@@ -435,7 +435,7 @@ struct CrashSymbolicatorSheet: View {
                 )
                 self.parsedLog = result
                 self.isSymbolicating = false
-                self.store.showToast("✅ 已完成业务帧符号化还原")
+                self.store.showToast("已完成业务帧符号化还原")
             } catch {
                 self.isSymbolicating = false
                 self.symbolicatorError = error.localizedDescription

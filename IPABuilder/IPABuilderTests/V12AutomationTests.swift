@@ -298,7 +298,7 @@ final class V12AutomationTests: XCTestCase {
         try renderPNG(MenuBarConsoleView(store: store), size: NSSize(width: 360, height: 540), mode: .dark, path: "\(outDir)/menubar_v2_dark.png")
         try renderPNG(MenuBarConsoleView(store: store), size: NSSize(width: 360, height: 540), mode: .light, path: "\(outDir)/menubar_v2_light.png")
 
-        // 5. SidebarDeviceStatusCard 3 States + Main Sidebar Light/Dark Audit
+        // 5. 主导航栏在真机在线/断开/未连接状态下的 Light/Dark Audit
         store.deviceHub.devices = [
             ConnectedIOSDevice(
                 identifier: "CORE-DEV-001",

@@ -94,7 +94,7 @@ struct IPAInspectorTreemapView: View {
             VStack(alignment: .leading, spacing: 14) {
                 SectionHeaderRow(
                     title: "包体构成与体积分布（Treemap）",
-                    subtitle: "按解包后真实字节占比可视化展示各模块体积分布（总解包体积 \(result.formattedUncompressedSize)）",
+                    subtitle: "按解包真实字节占比展示各模块体积（总计 \(result.formattedUncompressedSize)）",
                     icon: "square.grid.2x2.fill"
                 ) {
                     StatusPill(text: "压缩率 \(compressionPercent)%", tint: .indigo)

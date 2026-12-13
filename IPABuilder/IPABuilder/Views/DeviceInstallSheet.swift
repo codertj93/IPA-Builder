@@ -150,7 +150,7 @@ struct DeviceInstallSheet: View {
 
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 12) {
-                                    Image(systemName: device.model.lowercased().contains("ipad") ? "ipad" : "iphone")
+                                    Image(systemName: device.resolvedHandheldFamily.symbolName)
                                         .font(.system(size: 22))
                                         .foregroundStyle(eligibility.canInstall ? Color.accentColor : Color.secondary)
                                         .frame(width: 30)
@@ -242,7 +242,7 @@ struct DeviceInstallSheet: View {
                                         }
                                         .buttonStyle(.borderedProminent)
                                         .controlSize(.small)
-                                        .disabled(!eligibility.canInstall || isReadingPolicy || store.isInstallingToDevice)
+                                        .disabled(!eligibility.canInstall || isReadingPolicy || store.isInstallingToDevice || store.deviceHub.isBatchInstalling)
                                     }
                                 }
 
@@ -293,6 +293,11 @@ struct DeviceInstallSheet: View {
                         let targets = eligibleDevices
                         Task {
                             let outcomes = await store.batchInstallIPA(target.ipaPath, to: targets)
+                            guard !outcomes.isEmpty else {
+                                lastResultSucceeded = false
+                                lastResultMessage = "未开始安装，请确认设备和当前任务状态"
+                                return
+                            }
                             let ok = outcomes.filter(\.succeeded).count
                             lastResultSucceeded = ok == outcomes.count
                             lastResultMessage = "并发安装完成：\(ok)/\(outcomes.count) 台设备安装成功"
@@ -309,7 +314,7 @@ struct DeviceInstallSheet: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.regular)
-                    .disabled(isReadingPolicy || store.isInstallingToDevice)
+                    .disabled(isReadingPolicy || store.isInstallingToDevice || store.deviceHub.isBatchInstalling)
                 }
                 Spacer()
                 Button("完成") { dismiss() }

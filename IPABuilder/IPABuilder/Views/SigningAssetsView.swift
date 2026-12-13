@@ -9,6 +9,7 @@ struct SigningAssetsView: View {
 
     @State private var activeSection: Int = 0 // 0 = 描述文件, 1 = 签名证书
     @State private var searchText: String = ""
+    @State private var debouncedSearchText: String = ""
     @State private var profileHealthFilter: String = "all" // all | valid | expiring | expired
     @State private var showCleanupExpiredConfirm = false
     @State private var showTeamVaultSheet = false
@@ -27,7 +28,7 @@ struct SigningAssetsView: View {
             default:
                 break
             }
-            let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let q = debouncedSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !q.isEmpty {
                 let hay = "\(p.name) \(p.appIDPattern) \(p.teamID) \(p.teamName) \(p.uuid) \(p.profileType.rawValue)".lowercased()
                 if !hay.contains(q.lowercased()) { return false }
@@ -37,7 +38,7 @@ struct SigningAssetsView: View {
     }
 
     private var filteredIdentities: [SigningIdentityInfo] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = debouncedSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return store.localSigningIdentities }
         return store.localSigningIdentities.filter {
             $0.name.localizedCaseInsensitiveContains(q) || $0.sha1.localizedCaseInsensitiveContains(q)
@@ -59,11 +60,11 @@ struct SigningAssetsView: View {
                             .font(AppFont.pageTitle)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
+                        // 说明文案允许折行，窄窗口下不再被尾部按钮挤成省略号。
                         Text("管理本机签名证书与描述文件，自动预警临期与已过期项")
                             .font(AppFont.secondary)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .layoutPriority(1)
 
@@ -232,6 +233,16 @@ struct SigningAssetsView: View {
                 Task { await store.refreshSigningAssets() }
             }
         }
+        .task(id: searchText) {
+            if searchText.isEmpty {
+                debouncedSearchText = ""
+                return
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            if !Task.isCancelled {
+                debouncedSearchText = searchText
+            }
+        }
         .sheet(isPresented: $showTeamVaultSheet) {
             TeamSigningVaultSheet(store: store)
         }
@@ -366,7 +377,7 @@ struct SigningAssetsView: View {
             }
         }()
 
-        return SurfaceCard(padding: 14) {
+        return ListRowSurface(padding: 14) {
             VStack(alignment: .leading, spacing: 9) {
                 HStack(alignment: .center, spacing: 8) {
                     StatusPill(text: profile.profileType.rawValue, tint: typeTint)
@@ -376,7 +387,7 @@ struct SigningAssetsView: View {
                     StatusPill(text: expiryPill.text, tint: expiryPill.tint)
                     Spacer(minLength: 6)
                     if let exp = profile.expirationDate {
-                        Text("到期：\(exp.formatted(date: .abbreviated, time: .omitted))")
+                        Text("到期：\(AppDateFormat.formatDate(exp))")
                             .font(AppFont.captionRegular)
                             .foregroundStyle(.secondary)
                             .fixedSize()
@@ -466,7 +477,7 @@ struct SigningAssetsView: View {
                 ScrollView {
                     LazyVStack(spacing: 10) {
                         ForEach(filteredIdentities) { cert in
-                            SurfaceCard(padding: 14) {
+                            ListRowSurface(padding: 14) {
                                 HStack(spacing: 12) {
                                     Image(systemName: cert.isDistribution ? "checkmark.seal.fill" : "wrench.and.screwdriver.fill")
                                         .font(.system(size: 17))

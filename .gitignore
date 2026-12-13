@@ -23,6 +23,10 @@ playground.xcworkspace
 .build/
 .swiftpm/xcode/xcuserdata/
 
+# LLVM 原始剖析数据（构建插桩的运行时产物，不是源码）
+*.profraw
+*.profdata
+
 # Build Outputs & Temp Artifacts
 build/
 dist/

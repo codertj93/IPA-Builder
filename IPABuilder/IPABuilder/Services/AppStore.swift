@@ -238,7 +238,8 @@ final class AppStore {
     // 实时任务状态
     var scanningProjectIDs: Set<UUID> = []
     var repairingProjectIDs: Set<UUID> = []
-    var isRefreshingBuildContext: Bool = false
+    private var buildContextRequests: [UUID: UUID] = [:]
+    var isRefreshingBuildContext: Bool { !buildContextRequests.isEmpty }
     var toolchainInfo = ToolchainEnvironmentInfo()
     var isRefreshingToolchain = false
 
@@ -346,6 +347,7 @@ final class AppStore {
     private let vaultURL: URL
     private let isCustomStorageDirectory: Bool
     private let inMemoryOnly: Bool
+    var allowsAutomaticDeviceDiscovery: Bool { !inMemoryOnly }
     private var isLoadingPersistedState: Bool = false
     @ObservationIgnored private static let persistQueue = DispatchQueue(label: "com.ipabuilder.mac.persist", qos: .utility)
     @ObservationIgnored private var pendingPersistWorkItem: DispatchWorkItem?
@@ -383,19 +385,24 @@ final class AppStore {
                     case .connected(let dev):
                         let name = DeviceHubService.displayName(for: dev, privacyMode: self.presentationPrivacyMode)
                         let mode = dev.transport == "wired" ? "USB" : "Wi-Fi"
-                        self.showToast("📱 真机已连接：\(name)（\(mode)）")
+                        self.showToast("真机已连接：\(name)（\(mode)）")
                     case .disconnected(let dev):
                         let name = DeviceHubService.displayName(for: dev, privacyMode: self.presentationPrivacyMode)
-                        self.showToast("⚠️ 真机已断开连接：\(name)", isError: true)
+                        self.showToast("真机已断开连接：\(name)", isError: true)
                     }
                 }
                 deviceHub.startHotPlugMonitoring()
 
-                Task {
-                    await refreshToolchain()
-                    await refreshSigningAssets()
-                    await deviceHub.refreshDevices(force: true, silent: true)
-                    await checkForUpdates(userInitiated: false)
+                Task(priority: .utility) {
+                    // 首帧渲染优先：延迟 150ms 让主窗口瞬时完成首屏落盘，再并发探测环境/签名/真机
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    await withTaskGroup(of: Void.self) { group in
+                        group.addTask { await self.refreshToolchain() }
+                        group.addTask { await self.refreshSigningAssets() }
+                        group.addTask { await self.deviceHub.refreshDevices(force: true, silent: true) }
+                    }
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    await self.checkForUpdates(userInitiated: false)
                 }
             }
         } else {
@@ -418,16 +425,16 @@ final class AppStore {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            let weakStore = self
-            Task { @MainActor in
-                weakStore?.deviceHub.stopHotPlugMonitoring()
-                weakStore?.deviceHub.cleanupTempMediaFiles()
-                weakStore?.ascTracker.stopAll()
-                weakStore?.flushPendingPersist()
+            MainActor.assumeIsolated {
+                self?.deviceHub.livePreview.terminateForAppExit()
+                self?.deviceHub.stopHotPlugMonitoring()
+                self?.deviceHub.cleanupTempMediaFiles()
+                self?.ascTracker.stopAll()
+                self?.flushPendingPersist()
             }
         }
 
-        // 仅在窗口激活时轻检物理真机，杜绝高频后台死循环轮询耗电
+        // 仅在窗口激活且距上次扫描超过 15 秒时轻检物理真机（USB 插拔已有 IOKit 实时监听），避免 Cmd+Tab 频繁拉起 devicectl
         appActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -435,7 +442,7 @@ final class AppStore {
         ) { [weak self] _ in
             let weakStore = self
             Task { @MainActor in
-                await weakStore?.deviceHub.refreshDevices(force: false, silent: true)
+                await weakStore?.deviceHub.refreshDevices(force: false, silent: true, minInterval: 15.0)
             }
         }
 
@@ -1313,14 +1320,27 @@ final class AppStore {
         let config = proj.selectedConfiguration.isEmpty ? scan.activeConfiguration : proj.selectedConfiguration
         guard !scheme.isEmpty, !config.isEmpty else { return }
 
-        isRefreshingBuildContext = true
-        defer { isRefreshingBuildContext = false }
+        let request = UUID()
+        buildContextRequests[projectID] = request
+        defer {
+            if buildContextRequests[projectID] == request { buildContextRequests.removeValue(forKey: projectID) }
+        }
 
         let refreshed = await ProjectScanner.refreshBuildContext(for: scan, scheme: scheme, configuration: config)
-        guard let freshIdx = projects.firstIndex(where: { $0.id == projectID }) else { return }
+        guard buildContextRequests[projectID] == request,
+              let freshIdx = projects.firstIndex(where: { $0.id == projectID }),
+              projects[freshIdx].lastScan?.scannedAt == scan.scannedAt else { return }
         // 避免并发切换时旧结果覆盖新选择
         guard projects[freshIdx].selectedScheme == scheme || projects[freshIdx].selectedScheme.isEmpty,
               projects[freshIdx].selectedConfiguration == config || projects[freshIdx].selectedConfiguration.isEmpty else {
+            return
+        }
+        guard let refreshed else {
+            updateProject(projectID) {
+                $0.selectedScheme = scan.activeScheme
+                $0.selectedConfiguration = scan.activeConfiguration
+            }
+            showToast("无法读取新配置，已恢复上次扫描的设置。请检查 Xcode 依赖后重试。", isError: true)
             return
         }
         projects[freshIdx].lastScan = refreshed
@@ -1738,7 +1758,7 @@ final class AppStore {
         defer { isOperatingGit = false }
 
         let res = await GitService.pullLatest(at: proj.rootPath)
-        showToast(res.succeeded ? "✅ \(res.message)" : "❌ \(res.message)", isError: !res.succeeded)
+        showToast(res.message, isError: !res.succeeded)
         if res.succeeded {
             await rescanProject(id: projectID, afterBranchChange: true)
         }
@@ -1767,7 +1787,7 @@ final class AppStore {
             // 切换分支成功后立即对新分支执行全量工程扫描与配置重校验
             await rescanProject(id: projectID, afterBranchChange: true)
         } else {
-            showToast("❌ \(res.message)", isError: true)
+            showToast("\(res.message)", isError: true)
         }
         return res
     }
@@ -1801,7 +1821,7 @@ final class AppStore {
         }
         guard let proj = projects.first(where: { $0.id == projectID }) else { return }
         let report = readinessReport(for: proj)
-        if !report.canBuild && !bypassWarnings {
+        if !report.canBuild {
             showReadinessBlockerSheet = true
             return
         }
@@ -1813,6 +1833,10 @@ final class AppStore {
             Task {
                 let liveStatus = await GitService.preBuildCheck(at: rootPath, fetchTimeout: 4.5)
                 self.isCheckingPreBuildGit = false
+                guard liveStatus.isGitRepo else {
+                    self.showToast("无法确认 Git 工作区状态，请检查工程目录后重新扫描。", isError: true)
+                    return
+                }
                 self.applyGitStatusToProject(projectID: projectID, status: liveStatus)
 
                 if liveStatus.needsPreBuildAttention {
@@ -1837,6 +1861,17 @@ final class AppStore {
         guard let proj = projects.first(where: { $0.id == projectID }),
               let scan = proj.lastScan else {
             showToast("请先完成工程扫描", isError: true)
+            return
+        }
+
+        // 队列及 Git 检查结束后也要复核，等待期间签名或分发条件可能已经改变。
+        let report = readinessReport(for: proj)
+        guard buildContextRequests[projectID] == nil else {
+            showToast("正在读取工程配置，请稍后再试", isError: true)
+            return
+        }
+        guard report.canBuild else {
+            showToast(report.blockers.first?.detail ?? "请先解决打包阻断项", isError: true)
             return
         }
 
@@ -2031,13 +2066,13 @@ final class AppStore {
                     self.updateProject(projectID) { $0.lastBuiltCommitHash = resolvedHash }
                 }
                 if let failedBot = record.botOutcomes.first(where: { !$0.succeeded }) {
-                    self.showToast("⚠️ 打包成功，但「\(failedBot.botName)」推送失败：\(failedBot.message)", isError: true)
+                    self.showToast("打包成功，但「\(failedBot.botName)」推送失败：\(failedBot.message)", isError: true)
                 } else if let failedEmail = record.emailOutcomes.first(where: { !$0.succeeded }) {
-                    self.showToast("⚠️ 打包成功，但邮件「\(failedEmail.configName)」发送失败：\(failedEmail.message)", isError: true)
+                    self.showToast("打包成功，但邮件「\(failedEmail.configName)」发送失败：\(failedEmail.message)", isError: true)
                 } else if let alert = sizeAlert, alert.isRegression {
                     self.showToast(alert.summary, isError: true)
                 } else {
-                    self.showToast("🎉 \(record.ipaFileName) 打包成功 (\(record.formattedFileSize))")
+                    self.showToast("\(record.ipaFileName) 打包成功 (\(record.formattedFileSize))")
                 }
                 self.startTrackingTestFlightBuildIfNeeded(record: record, request: request)
                 if proj.buildIncrementStrategy == .writeToSource || (proj.buildIncrementStrategy == .none && proj.autoIncrementBuild) {
@@ -2582,21 +2617,28 @@ final class AppStore {
     }
 
     func installIPA(_ ipaPath: String, to device: ConnectedIOSDevice) async -> (Bool, String) {
+        guard !isInstallingToDevice, !deviceHub.isBatchInstalling else {
+            return (false, "已有安装任务，请等待完成")
+        }
         isInstallingToDevice = true
         defer { isInstallingToDevice = false }
         let res = await DeviceInstallService.installIPA(ipaPath: ipaPath, to: device)
-        showToast(res.succeeded ? "📱 \(res.message)" : "❌ \(res.message)", isError: !res.succeeded)
+        showToast(res.message, isError: !res.succeeded)
         return res
     }
 
     func batchInstallIPA(_ ipaPath: String, to devices: [ConnectedIOSDevice]) async -> [BatchInstallDeviceOutcome] {
+        guard !devices.isEmpty, !isInstallingToDevice, !deviceHub.isBatchInstalling else {
+            showToast(devices.isEmpty ? "请先选择可安装的真机" : "已有安装任务，请等待完成", isError: true)
+            return []
+        }
         isInstallingToDevice = true
         defer { isInstallingToDevice = false }
         let outcomes = await deviceHub.batchInstall(ipaPath: ipaPath, to: devices)
         let okCount = outcomes.filter(\.succeeded).count
         let failCount = outcomes.count - okCount
         if failCount == 0 {
-            showToast("📱 已并发安装成功至全部 \(okCount) 台真机")
+            showToast("已并发安装成功至全部 \(okCount) 台真机")
         } else {
             showToast("并发安装完成：\(okCount) 台成功，\(failCount) 台失败", isError: okCount == 0)
         }
@@ -2694,13 +2736,13 @@ final class AppStore {
         }
 
         if !outcome.succeeded {
-            showToast("❌ 补传失败：\(outcome.message)", isError: true)
+            showToast("补传失败：\(outcome.message)", isError: true)
         } else if let failedBot = botResults.first(where: { !$0.succeeded }) {
-            showToast("⚠️ 已补传至「\(profile.name)」，但「\(failedBot.botName)」推送失败：\(failedBot.message)", isError: true)
+            showToast("已补传至「\(profile.name)」，但「\(failedBot.botName)」推送失败：\(failedBot.message)", isError: true)
         } else if let failedEmail = emailResults.first(where: { !$0.succeeded }) {
-            showToast("⚠️ 已补传至「\(profile.name)」，但邮件「\(failedEmail.configName)」发送失败：\(failedEmail.message)", isError: true)
+            showToast("已补传至「\(profile.name)」，但邮件「\(failedEmail.configName)」发送失败：\(failedEmail.message)", isError: true)
         } else {
-            showToast("✅ 已补传至「\(profile.name)」")
+            showToast("已补传至「\(profile.name)」")
         }
         return outcome
     }
@@ -2874,7 +2916,7 @@ final class AppStore {
 
     func sendTestBot(_ bot: BotConfig) async -> BotNotificationOutcome {
         let outcome = await BotNotifierService.sendTestMessage(bot: bot)
-        showToast(outcome.succeeded ? "✅ 测试消息已发送至「\(bot.name)」" : "❌ 测试失败：\(outcome.message)", isError: !outcome.succeeded)
+        showToast(outcome.succeeded ? "测试消息已发送至「\(bot.name)」" : "测试失败：\(outcome.message)", isError: !outcome.succeeded)
         return outcome
     }
 
@@ -2922,7 +2964,7 @@ final class AppStore {
 
     func sendTestEmail(_ config: EmailNotificationConfig) async -> EmailNotificationOutcome {
         let outcome = await EmailNotifierService.sendTestEmail(config: config)
-        showToast(outcome.succeeded ? "✅ \(outcome.message)（「\(config.name)」）" : "❌ 测试邮件失败：\(outcome.message)", isError: !outcome.succeeded)
+        showToast(outcome.succeeded ? "\(outcome.message)（「\(config.name)」）" : "测试邮件失败：\(outcome.message)", isError: !outcome.succeeded)
         return outcome
     }
 
@@ -3075,9 +3117,9 @@ final class AppStore {
 
         let okCount = outcomes.filter(\.succeeded).count
         if okCount == outcomes.count {
-            showToast("✅ 已成功补传 dSYM 至 \(okCount) 个平台")
+            showToast("已成功补传 dSYM 至 \(okCount) 个平台")
         } else if let firstFail = outcomes.first(where: { !$0.succeeded }) {
-            showToast("⚠️ 补传完成 (\(okCount)/\(outcomes.count))：\(firstFail.configName) \(firstFail.message)", isError: true)
+            showToast("补传完成 (\(okCount)/\(outcomes.count))：\(firstFail.configName) \(firstFail.message)", isError: true)
         }
         return outcomes
     }
@@ -3148,7 +3190,7 @@ final class AppStore {
             }
         }
         if okCount == 0, let firstError {
-            showToast("❌ 推送失败：\(firstError)", isError: true)
+            showToast("推送失败：\(firstError)", isError: true)
         } else {
             showToast("已重新发送通知：成功 \(okCount)/\(totalTargets)", isError: okCount < totalTargets)
         }
@@ -3301,12 +3343,12 @@ final class AppStore {
                             ascBuildID: lookup.buildID,
                             note: summaryNote
                         )
-                        self.showToast("✈️ \(record.projectName) v\(record.version) (\(record.buildNumber)) TestFlight 已就绪：\(summaryNote)")
+                        self.showToast("\(record.projectName) v\(record.version) (\(record.buildNumber)) TestFlight 已就绪：\(summaryNote)")
                     }
                     break
                 } else if lookup.processingState.isTerminal {
                     await MainActor.run {
-                        self.showToast("⚠️ TestFlight 处理状态异常：\(lookup.processingState.title)", isError: true)
+                        self.showToast("TestFlight 处理状态异常：\(lookup.processingState.title)", isError: true)
                     }
                     break
                 }
