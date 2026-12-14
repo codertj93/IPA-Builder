@@ -88,19 +88,15 @@ struct BuildLogTerminalView: NSViewRepresentable {
         let isPureAppend = !themeChanged
             && !oldLines.isEmpty
             && lines.count > oldLines.count
-            && lines[0].id == oldLines[0].id
-            && lines[oldLines.count - 1].id == oldLines[oldLines.count - 1].id
+            && lines.starts(with: oldLines)
 
         if isPureAppend {
             let addedRange = oldLines.count..<lines.count
             tableView.insertRows(at: IndexSet(integersIn: addedRange), withAnimation: [])
-            if autoScroll && lines.count > 0 {
+            if autoScroll && lines.count > 0 && targetLogID == nil {
                 tableView.scrollRowToVisible(lines.count - 1)
             }
-        } else if oldLines.count != lines.count
-            || oldLines.first?.id != lines.first?.id
-            || oldLines.last?.id != lines.last?.id
-            || themeChanged {
+        } else if themeChanged || oldLines != lines {
             tableView.reloadData()
             if autoScroll && lines.count > 0 && targetLogID == nil {
                 tableView.scrollRowToVisible(lines.count - 1)

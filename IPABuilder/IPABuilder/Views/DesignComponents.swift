@@ -494,6 +494,7 @@ struct ShimmerProgressBar: View {
     var secondaryAccent: Color = .accentColor.opacity(0.7)
     var isAnimating: Bool = false
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shimmerPhase: CGFloat = -0.6
 
     var body: some View {
@@ -515,7 +516,7 @@ struct ShimmerProgressBar: View {
                     )
                     .frame(width: fillWidth)
                     .overlay {
-                        if isAnimating && clamped > 0.02 && clamped < 1.0 {
+                        if isAnimating && !reduceMotion && clamped > 0.02 && clamped < 1.0 {
                             LinearGradient(
                                 colors: [Color.white.opacity(0.0), Color.white.opacity(0.45), Color.white.opacity(0.0)],
                                 startPoint: .leading,
@@ -530,16 +531,22 @@ struct ShimmerProgressBar: View {
             }
         }
         .onAppear {
-            guard isAnimating else { return }
+            guard isAnimating, !reduceMotion else { return }
             withAnimation(.linear(duration: 1.45).repeatForever(autoreverses: false)) {
                 shimmerPhase = 1.2
             }
         }
         .onChange(of: isAnimating) { _, active in
-            if active {
+            if active && !reduceMotion {
                 shimmerPhase = -0.6
                 withAnimation(.linear(duration: 1.45).repeatForever(autoreverses: false)) {
                     shimmerPhase = 1.2
+                }
+            } else {
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) {
+                    shimmerPhase = -0.6
                 }
             }
         }

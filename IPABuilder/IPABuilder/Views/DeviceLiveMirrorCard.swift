@@ -122,8 +122,6 @@ struct DeviceLiveMirrorCard: View {
     let displayName: String
     let previewStore: DeviceLivePreviewStore
     let latestScreenshot: DeviceScreenshotItem?
-    let isCapturingScreenshot: Bool
-    let onCaptureScreenshot: () -> Void
     let onOpenScreenshot: (DeviceScreenshotItem) -> Void
     let onOpenFullscreen: () -> Void
     var compactHeight = false
@@ -169,6 +167,39 @@ struct DeviceLiveMirrorCard: View {
 
             Spacer(minLength: 8)
             liveStatusPill
+            if previewStore.isLive && !previewStore.isControlling {
+                Button {
+                    previewStore.stop()
+                    Task { await previewStore.loadIdlePreviewIfNeeded(for: device, force: true) }
+                } label: {
+                    Image(systemName: "stop.fill").frame(width: 24, height: 24).contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("停止实况")
+                .help("停止实况")
+            }
+            if previewStore.isLive && (previewStore.wiredControl.phase == .idle || previewStore.isAudioEnabled) {
+                Button {
+                    previewStore.setAudioEnabled(!previewStore.isAudioEnabled, for: device)
+                } label: {
+                    Image(systemName: previewStore.isAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(previewStore.isAudioEnabled ? "在 Mac 上静音" : "在 Mac 上播放")
+                .help(previewStore.isAudioEnabled ? "在 Mac 上静音" : "重新连接实况并在 Mac 上播放声音，需要麦克风权限")
+            }
+            if previewStore.frameSize != nil || previewStore.idleImage != nil {
+                Button(action: onOpenFullscreen) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("全屏查看")
+                .help("全屏查看")
+            }
         }
     }
 
@@ -374,87 +405,45 @@ struct DeviceLiveMirrorCard: View {
     private var controls: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Button {
-                    if previewStore.isLive || previewStore.hasIntent {
-                        previewStore.stop()
-                        Task {
-                            await previewStore.loadIdlePreviewIfNeeded(for: device, force: true)
-                        }
-                    } else {
-                        previewStore.start(for: device)
-                    }
-                } label: {
-                    Label(
-                        liveButtonTitle,
-                        systemImage: previewStore.isLive ? "stop.fill" : "play.rectangle.fill"
-                    )
-                    .font(AppFont.caption)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(!device.supportsLiveStream && !previewStore.hasIntent)
-                .help(liveButtonHelp)
-
-                Button(action: onCaptureScreenshot) {
-                    Label(isCapturingScreenshot ? "截屏中..." : (device.supportsCoreDeviceCommands ? "单次截屏" : "保存画面"), systemImage: "camera.fill")
-                        .font(AppFont.caption)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isCapturingScreenshot || isPreviewConnecting || (!device.supportsCoreDeviceCommands &&
-                    (device.effectiveConnectionState != .legacyUSBConnected || !previewStore.isLive)))
-                .help(device.supportsCoreDeviceCommands ? "获取系统截屏" : "开始实况后可保存当前画面")
-
-                if previewStore.isLive {
+                if !previewStore.isLive {
                     Button {
-                        previewStore.setAudioEnabled(!previewStore.isAudioEnabled, for: device)
+                        if previewStore.hasIntent {
+                            previewStore.stop()
+                            Task {
+                                await previewStore.loadIdlePreviewIfNeeded(for: device, force: true)
+                            }
+                        } else {
+                            previewStore.start(for: device)
+                        }
                     } label: {
-                        Image(systemName: previewStore.isAudioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                            .font(.system(size: 11, weight: .semibold))
+                        Label(
+                            liveButtonTitle,
+                            systemImage: previewStore.hasIntent ? "stop.fill" : "play.rectangle.fill"
+                        )
+                        .font(AppFont.caption)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!previewStore.isAudioEnabled && previewStore.wiredControl.phase != .idle)
-                    .accessibilityLabel(previewStore.isAudioEnabled ? "在 Mac 上静音" : "在 Mac 上播放")
-                    .help(previewStore.isAudioEnabled ? "在 Mac 上静音" :
-                            (previewStore.wiredControl.phase == .idle ? "重新连接实况并在 Mac 上播放声音，需要麦克风权限" : "请先切回仅观看，再开启 Mac 播放"))
-                }
-            }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                    .disabled(!device.supportsLiveStream && !previewStore.hasIntent)
+                    .help(liveButtonHelp)
 
-            if previewStore.isLive {
-                HStack(spacing: 10) {
+                }
+                if previewStore.isLive {
                     if !previewStore.isFullscreenPresented {
                         WiredControlBar(device: device, displayName: displayName, store: previewStore)
                     }
-                    Button(action: onOpenFullscreen) {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .accessibilityLabel("全屏查看实况")
-                    .help("全屏查看实况")
+                } else if !isPreviewConnecting {
+                    DeviceControlHelp(reason: device.controlBlockReason)
                 }
-            } else if previewStore.frameSize != nil || previewStore.idleImage != nil {
-                Button(action: onOpenFullscreen) {
-                    Label(
-                        previewStore.frameSize == nil ? "全屏查看当前画面" : "全屏查看实况",
-                        systemImage: "arrow.up.left.and.arrow.down.right"
-                    )
-                        .font(AppFont.captionRegular)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-            } else {
-                Text(
-                    previewStore.idlePreviewMessage
-                        ?? (device.supportsCoreDeviceCommands ? "静态截屏仅在点击“单次截屏”时创建" : "开启实况后可保存画面")
-                )
-                    .font(AppFont.captionRegular)
-                    .foregroundStyle(previewStore.idlePreviewMessage == nil ? Color.secondary : Color.orange)
             }
+            .frame(maxWidth: .infinity)
 
-            if !previewStore.isLive {
-                DeviceControlHelp(reason: device.controlBlockReason)
+            if !previewStore.hasIntent, let message = previewStore.idlePreviewMessage {
+                Text(message)
+                    .font(AppFont.captionRegular)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if let audioNotice = previewStore.audioNotice, previewStore.hasIntent {
@@ -476,14 +465,6 @@ struct DeviceLiveMirrorCard: View {
                 }
             }
 
-            if let notice = previewStore.wiredControl.lastNotice, previewStore.isControlling {
-                Text(notice)
-                    .font(AppFont.captionRegular)
-                    .foregroundStyle(.orange)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
             if case let .unavailable(message) = previewStore.phase {
                 Text(message)
                     .font(AppFont.captionRegular)
@@ -502,7 +483,7 @@ struct DeviceLiveMirrorCard: View {
 
     private var liveButtonTitle: String {
         if isPreviewConnecting { return "取消连接" }
-        return previewStore.isLive ? "停止实况" : "打开实况"
+        return "打开实况"
     }
 
     private var liveButtonHelp: String {
@@ -582,7 +563,7 @@ struct DeviceLiveMirrorFullscreenSheet: View {
                 }
                 Spacer()
                 if previewStore.isLive, !privacyMode, let sourceName = previewStore.sourceName {
-                    StatusPill(text: sourceName, icon: "display", tint: .green)
+                    StatusPill(text: sourceName, icon: "display", tint: .green).lineLimit(1).truncationMode(.middle)
                 }
                 if previewStore.isLive {
                     WiredControlBar(device: device, displayName: displayName, store: previewStore)
@@ -677,8 +658,8 @@ struct DeviceHelperGuide: View {
                 }
             }
             Text(updating ? "将替换手机上的旧版操控助手，保留同一个应用。"
-                          : "在这台手机上安装助手后，可直接在实况画面里点按、滑动和返回主屏幕。")
-            Text("保持手机解锁，若提示信任开发者，请先核对身份。操控时 iOS 可能使屏幕变暗，点「仅观看」即可结束操控。")
+                          : "在这台手机上安装助手后，可直接在实况画面里点按或滑动。")
+            Text("保持手机解锁，若提示信任开发者，请先核对身份。操控时 iOS 可能使屏幕变暗，点「退出操控」可保留实况。")
                 .foregroundStyle(.secondary)
             Divider()
             Text("仅观看、截图和全屏查看无需安装。")
@@ -715,7 +696,7 @@ struct DeviceControlGuide: View {
             Label("用 USB 连接 iOS 17 或更高版本的手机，解锁并信任这台 Mac。", systemImage: "1.circle")
             Label("开启手机的开发者模式。请开发团队在 Mac 上准备包含这台手机的助手开发描述文件。", systemImage: "2.circle")
             Label("开始实况，点「操控手机」。首次使用时核对设备，再点「安装并操控」。已有兼容助手会直接连接。", systemImage: "3.circle")
-            Label("在画面上点击或拖动，点「主屏幕」返回桌面。点「仅观看」结束操控。", systemImage: "4.circle")
+            Label("在画面上点击或拖动，点「退出操控」返回观看。", systemImage: "4.circle")
             Divider()
             HStack {
                 Text("仅观看无需安装。").foregroundStyle(.secondary)
@@ -761,8 +742,6 @@ private struct WiredControlBar: View {
     @State private var forceProfileReload = false
     @State private var initiated = false
     @State private var showDetails = false
-    @State private var showKeyboardPopover = false
-    @State private var keyboardText = ""
     @State private var teams: [String] = []
 
     private func connect(_ team: String, install: Bool = false) {
@@ -830,72 +809,20 @@ private struct WiredControlBar: View {
                 Text(session.progress)
                 Button("取消") { store.stopControl() }
             case .active:
-                if session.busy { ProgressView().controlSize(.small).help("手机正在响应") }
-                Button("主屏幕") { store.sendHome(to: device) }.disabled(session.busy)
-                Button {
-                    showKeyboardPopover = true
-                } label: {
-                    Image(systemName: "keyboard")
-                }
-                .disabled(session.busy)
-                .help("向真机当前焦点输入框发送文本")
-                .accessibilityLabel("发送键盘文本")
-                .popover(isPresented: $showKeyboardPopover, arrowEdge: .top) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("向真机输入文本")
-                            .font(AppFont.bodySemibold)
-                        Text("发送前请先在真机画面点击要输入的文本框。")
-                            .font(AppFont.captionRegular)
-                            .foregroundStyle(.secondary)
-                        TextField("输入账号、链接或验证码...", text: $keyboardText)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 240)
-                            .onSubmit {
-                                submitKeyboardText()
-                            }
-                        HStack {
-                            Spacer()
-                            Button("取消") { showKeyboardPopover = false }
-                            Button("发送") { submitKeyboardText() }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(keyboardText.isEmpty || session.busy)
-                        }
-                    }
-                    .padding(14)
-                    .environment(\.colorScheme, appStore.resolvedColorScheme)
-                    .preferredColorScheme(appStore.resolvedColorScheme)
-                }
-                Menu {
-                    Button {
-                        store.sendSystemButton(.appSwitcher, to: device)
-                    } label: {
-                        Label("多任务切换", systemImage: "square.stack")
-                    }
-                    Divider()
-                    Button {
-                        store.sendSystemButton(.volumeUp, to: device)
-                    } label: {
-                        Label("音量 +", systemImage: "speaker.plus")
-                    }
-                    Button {
-                        store.sendSystemButton(.volumeDown, to: device)
-                    } label: {
-                        Label("音量 -", systemImage: "speaker.minus")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                }
-                .menuStyle(.borderedButton)
-                .disabled(session.busy)
-                .help("更多真机快捷键（多任务 / 音量）")
-                .accessibilityLabel("更多真机快捷键")
-                Button("仅观看", systemImage: "eye") { store.stopControl() }
-                    .help("结束操控并保留实况。60 秒不操作也会自动切回仅观看。")
-                    .accessibilityLabel("结束操控，切回仅观看")
+                Button("退出操控") { store.stopControl() }
+                    .controlSize(.regular)
+                    .help("结束操控并保留实况")
             case .idle, .failed, .needsInstall:
                 if let reason = device.controlBlockReason {
-                    Text("仅观看").foregroundStyle(.secondary)
-                    DeviceControlHelp(reason: reason)
+                    if device.connectionState == .usbUnverified || device.connectionState == .usbLocked {
+                        Button("重新检测") {
+                            Task { await appStore.deviceHub.refreshDevices(force: true) }
+                        }
+                        .disabled(appStore.deviceHub.isScanning)
+                    } else {
+                        Text("仅观看").foregroundStyle(.secondary)
+                    }
+                    DeviceControlHelp(reason: reason).labelStyle(.iconOnly).help(reason)
                 } else {
                     Button {
                         if session.phase == .idle { checking = true }
@@ -903,11 +830,11 @@ private struct WiredControlBar: View {
                     } label: {
                         if checking { Text("正在检查手机") }
                         else if case .failed = session.phase { Label("连接帮助", systemImage: "exclamationmark.circle") }
-                        else { Label("操控手机", systemImage: "cursorarrow.click") }
+                        else { Text("操控手机") }
                     }
+                    .controlSize(.regular)
                     .disabled(checking)
-                    .help("操控时 iOS 可能使手机屏幕变暗。点「仅观看」或 60 秒不操作即可结束操控。")
-                    if !checking { DeviceControlHelp(reason: nil) }
+                    .help("操控时 iOS 可能使手机屏幕变暗。点「退出操控」可保留实况，闲置 60 秒后自动结束。")
                 }
             }
         }
@@ -968,19 +895,10 @@ private struct WiredControlBar: View {
             forceProfileReload = false
             initiated = false
             showDetails = false
-            showKeyboardPopover = false
-            keyboardText = ""
             teams = []
         }
     }
 
-    private func submitKeyboardText() {
-        let payload = keyboardText
-        guard !payload.isEmpty else { return }
-        store.sendText(payload, to: device)
-        keyboardText = ""
-        showKeyboardPopover = false
-    }
 }
 
 /// 手势坐标以实际视频区域为准，排除机身边框与全屏留白。

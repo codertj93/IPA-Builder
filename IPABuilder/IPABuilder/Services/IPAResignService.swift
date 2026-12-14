@@ -331,25 +331,28 @@ nonisolated enum IPAResignService {
         if cancellationBox.isCancelled { throw IPAResignError.cancelled }
 
         let workDir = fm.temporaryDirectory.appendingPathComponent("ipabuilder-resign-work-\(UUID().uuidString)")
-        defer { try? fm.removeItem(at: workDir) }
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
 
-        // 若采用独立 .p12 导入模式：构建零污染临时隔离 Keychain，用完 defer 立即销毁
+        // 若采用独立 .p12 导入模式：构建零污染临时隔离 Keychain，先注销钥匙串再删工作目录，避免竞态残留
         var tempKeychainPath: String? = nil
         var signIdentity = request.signingIdentity?.sha1 ?? ""
         defer {
             if let kc = tempKeychainPath {
-                // 在独立后台队列异步销毁临时钥匙串，绝不阻塞 Swift 协作线程池
+                // 在独立后台队列异步销毁临时钥匙串后再清理 workDir，绝不阻塞 Swift 协作线程池且避免提前删库
                 DispatchQueue.global(qos: .utility).async {
                     let proc = Process()
                     proc.executableURL = URL(fileURLWithPath: "/usr/bin/security")
                     proc.arguments = ["delete-keychain", kc]
+                    proc.standardInput = FileHandle.nullDevice
                     proc.standardOutput = FileHandle.nullDevice
                     proc.standardError = FileHandle.nullDevice
                     try? proc.run()
                     proc.waitUntilExit()
                     try? FileManager.default.removeItem(atPath: kc)
+                    try? FileManager.default.removeItem(at: workDir)
                 }
+            } else {
+                try? fm.removeItem(at: workDir)
             }
         }
 

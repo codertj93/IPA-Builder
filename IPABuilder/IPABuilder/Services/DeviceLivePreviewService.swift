@@ -68,21 +68,6 @@ final class DeviceLivePreviewStore {
         inputService.pointer(phase, at: point, size: size, for: device.physicalIdentityKey)
     }
 
-    func sendHome(to device: ConnectedIOSDevice) {
-        guard acceptsInput(for: device) else { return }
-        inputService.home(for: device.physicalIdentityKey)
-    }
-
-    func sendSystemButton(_ button: DeviceSystemButton, to device: ConnectedIOSDevice) {
-        guard acceptsInput(for: device) else { return }
-        inputService.systemButton(button, for: device.physicalIdentityKey)
-    }
-
-    func sendText(_ text: String, to device: ConnectedIOSDevice) {
-        guard acceptsInput(for: device) else { return }
-        inputService.text(text, for: device.physicalIdentityKey)
-    }
-
     func sendScroll(at point: CGPoint, deltaX: CGFloat, deltaY: CGFloat, size: CGSize, device: ConnectedIOSDevice) {
         guard acceptsInput(for: device) else { return }
         inputService.scroll(at: point, deltaX: deltaX, deltaY: deltaY, size: size, for: device.physicalIdentityKey)

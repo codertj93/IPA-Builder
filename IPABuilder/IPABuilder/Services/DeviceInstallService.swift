@@ -4,14 +4,15 @@ import Foundation
 nonisolated enum DeviceConnectionState: String, Sendable, Hashable, Codable {
     case coreDeviceReady     // iOS 17+ CoreDevice 隧道已连接（全功能：直装 IPA、应用管理、沙盒、截屏、崩溃日志、进程控制）
     case usbNeedsTrust       // USB 已物理接入，等待在手机点击「信任此电脑」或解锁完成 CoreDevice 握手
-    case usbLocked           // USB 已物理接入且已配对，但设备锁屏/睡眠导致 CoreDevice 隧道暂时中断（实况需解锁，与命令能力无关）
+    case usbLocked           // 设备明确报告需要解锁
+    case usbUnverified       // 物理连接存在，尚未确认管理通道
     case legacyUSBConnected  // USB 已物理接入的传统协议设备（如 iPhone X / iOS 16 及以下，CoreDevice 不支持但可获取真实 UDID、白名单体检与登记）
     case offline             // 历史已配对设备，当前已拔出/离线
 
     var sortPriority: Int {
         switch self {
         case .coreDeviceReady: return 0
-        case .usbLocked: return 1
+        case .usbLocked, .usbUnverified: return 1
         case .usbNeedsTrust: return 2
         case .legacyUSBConnected: return 3
         case .offline: return 4
@@ -249,12 +250,25 @@ nonisolated struct ConnectedIOSDevice: Identifiable, Sendable, Hashable {
         return parts.isEmpty ? "--" : parts.joined(separator: " · ")
     }
 
+    var pairingAndLockLabel: String {
+        switch effectiveConnectionState {
+        case .usbLocked: return "已配对 · 已锁屏"
+        case .usbUnverified: return "状态待确认"
+        case .usbNeedsTrust: return "等待信任"
+        case .legacyUSBConnected: return "传统 USB"
+        case .offline: return "离线"
+        case .coreDeviceReady:
+            return transport == "wired" && pairingState == "paired" ? "已配对 · 已解锁" : "在线"
+        }
+    }
+
     var tunnelSummaryLabel: String {
         switch effectiveConnectionState {
         case .legacyUSBConnected:
             return "USB 有线 · 传统协议 (iOS ≤ 16)"
         case .usbNeedsTrust:
             return "USB 有线 · 等待信任配对"
+        case .usbUnverified: return "USB 有线 · 管理状态未确认"
         case .usbLocked:
             return "USB 有线 · 设备已锁定"
         case .offline:
@@ -271,6 +285,7 @@ nonisolated struct ConnectedIOSDevice: Identifiable, Sendable, Hashable {
         switch effectiveConnectionState {
         case .usbNeedsTrust:
             return "USB · 待信任"
+        case .usbUnverified: return "USB · 待确认"
         case .usbLocked:
             return "USB · 已锁定"
         case .legacyUSBConnected:
@@ -377,7 +392,36 @@ nonisolated enum DeviceInstallService {
             arguments: ["devicectl", "list", "devices", "--timeout", "15", "--json-output", tmpFile.path]
         )
         let data = (res.succeeded ? (try? Data(contentsOf: tmpFile)) : nil) ?? Data()
-        return parseDevicesJSON(data, attachedUSBDevices: attachedUSB)
+        let devices = parseDevicesJSON(data, attachedUSBDevices: attachedUSB)
+        return await resolvePairedUSBDevices(devices) { device in
+            await DeviceHubService.checkLockState(device: device)
+        }
+    }
+
+    /// 空闲的 CoreDevice 隧道也会报告断开，只有实际查询才能区分休眠隧道和锁屏。
+    /// - Parameters:
+    ///   - devices: 已与物理 USB 序列号交叉核验的设备快照。
+    ///   - checkLock: 返回是否需要密码，查询失败时返回空值。
+    /// - Returns: 仅将确认已解锁的配对设备提升为可管理状态。
+    static func resolvePairedUSBDevices(
+        _ devices: [ConnectedIOSDevice],
+        checkLock: @escaping @Sendable (ConnectedIOSDevice) async -> Bool?
+    ) async -> [ConnectedIOSDevice] {
+        await withTaskGroup(of: (Int, Bool?).self) { group in
+            for (index, device) in devices.enumerated() where (device.connectionState == .usbUnverified || device.connectionState == .coreDeviceReady)
+                && device.pairingState == "paired" && device.transport == "wired" && device.isAvailableNow {
+                group.addTask { (index, await checkLock(device)) }
+            }
+            var resolved = devices
+            for await (index, locked) in group {
+                guard let locked else {
+                    resolved[index].connectionState = .usbUnverified
+                    continue
+                }
+                resolved[index].connectionState = locked ? .usbLocked : .coreDeviceReady
+            }
+            return resolved.sorted(by: compareDiscoveredDevices)
+        }
     }
 
     /// 纯函数解析 devicectl JSON 并与 IOKit USB 物理设备交叉融合：
@@ -619,14 +663,14 @@ nonisolated enum DeviceInstallService {
                     parsed[idx].transport = "wired"
                     if parsed[idx].connectionState == .offline {
                         // 物理线已插入 Mac 但 CoreDevice 隧道尚未就绪，按配对态细分：
-                        // 已配对但隧道断 → 锁屏/睡眠；未配对 → 待信任；不支持 → 传统协议。
+                        // 已配对但隧道断 → 等待异步核验；未配对 → 待信任；不支持 → 传统协议。
                         switch parsed[idx].pairingState {
                         case "unsupported":
                             parsed[idx].connectionState = .legacyUSBConnected
                         case "unpaired":
                             parsed[idx].connectionState = .usbNeedsTrust
                         default:
-                            parsed[idx].connectionState = .usbLocked
+                            parsed[idx].connectionState = .usbUnverified
                         }
                         parsed[idx].isAvailableNow = true
                     }
@@ -933,6 +977,14 @@ nonisolated enum DeviceInstallService {
                 badgeText: "需 Xcode 装包",
                 blockingReason: "Apple 官方 devicectl 命令行工具仅支持 iOS 17+ 真机直接装包；当前老机型可在此复制 UDID 与核验白名单，请通过 Xcode「Devices and Simulators」安装 IPA。",
                 allowCopyUDID: true
+            )
+        }
+        if !device.supportsCoreDeviceCommands {
+            let locked = device.effectiveConnectionState == .usbLocked
+            return DeviceInstallEligibility(
+                canInstall: false,
+                badgeText: locked ? "等待解锁" : "状态待确认",
+                blockingReason: locked ? "请解锁手机后重新检测。" : "请保持 USB 连接并重新检测管理通道。"
             )
         }
         if let deviceFamilyCode = device.resolvedHandheldFamily.installFamilyCode,

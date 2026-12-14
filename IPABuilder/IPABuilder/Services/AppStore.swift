@@ -3,6 +3,7 @@ import SwiftUI
 import Observation
 import AppKit
 import UniformTypeIdentifiers
+import OSLog
 
 enum WorkspaceTab: String, CaseIterable, Identifiable {
     case overview
@@ -117,6 +118,15 @@ nonisolated private struct PersistedState: Codable, Sendable {
         animateBackdrop = try c.decodeIfPresent(Bool.self, forKey: .animateBackdrop) ?? true
         showMenuBarExtra = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarExtra) ?? true
     }
+}
+
+/// 一次历史快照对应的清理范围，确认时复核，避免删除预览后新增的产物。
+nonisolated struct VaultPrunePreview: Sendable, Equatable {
+    let recordsToRemove: [BuildRecord]
+    let orphanFilesToRemove: [String]
+    let fileSizes: [String: Int64]
+    var reclaimableBytes: Int64 { fileSizes.values.reduce(0, +) }
+    var count: Int { recordsToRemove.count + orphanFilesToRemove.count }
 }
 
 nonisolated enum VaultPrunePolicy: Hashable, Sendable {
@@ -350,6 +360,8 @@ final class AppStore {
     var allowsAutomaticDeviceDiscovery: Bool { !inMemoryOnly }
     private var isLoadingPersistedState: Bool = false
     @ObservationIgnored private static let persistQueue = DispatchQueue(label: "com.ipabuilder.mac.persist", qos: .utility)
+    @ObservationIgnored private var persistGeneration: UInt64 = 0
+    @ObservationIgnored private var storageReadFailed = false
     @ObservationIgnored private var pendingPersistWorkItem: DispatchWorkItem?
     @ObservationIgnored private var pendingPersistState: PersistedState?
     @ObservationIgnored private var willTerminateObserver: NSObjectProtocol?
@@ -446,14 +458,16 @@ final class AppStore {
             }
         }
 
-        if let app = NSApp {
-            systemAppearanceObservation = app.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
-                let weakStore = self
-                Task { @MainActor in
-                    guard let weakStore, weakStore.themeMode == .system else { return }
-                    weakStore.syncResolvedColorScheme()
-                    weakStore.themeMode.applyToApplication()
-                }
+        if let app = NSApp { observeSystemAppearance(of: app) }
+    }
+
+    /// 跟随系统时由 AppKit 继承外观。回写 appearance 会再次触发观察并持续重绘全部窗口。
+    /// - Parameter app: 提供有效外观的应用实例。
+    func observeSystemAppearance(of app: NSApplication) {
+        systemAppearanceObservation = app.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.themeMode == .system else { return }
+                self.syncResolvedColorScheme()
             }
         }
     }
@@ -572,6 +586,7 @@ final class AppStore {
     /// 直接切换至完整全屏「真机工作台」并刷新物理真机状态
     func openDeviceHub() {
         navigate(to: .devices)
+        guard allowsAutomaticDeviceDiscovery else { return }
         Task { await deviceHub.refreshDevices(force: true) }
     }
 
@@ -741,8 +756,8 @@ final class AppStore {
         forwardStack.removeAll()
 
         switchProjectDraftContext(from: selectedProjectID, to: targetProjectID)
-        selectedTab = targetTab
-        selectedProjectID = targetProjectID
+        if selectedTab != targetTab { selectedTab = targetTab }
+        if selectedProjectID != targetProjectID { selectedProjectID = targetProjectID }
     }
 
     func goBack() {
@@ -750,7 +765,7 @@ final class AppStore {
         let current = NavigationRoute(tab: selectedTab, projectID: selectedProjectID)
         forwardStack.append(current)
         selectedTab = previous.tab
-        if let pid = previous.projectID, projects.contains(where: { $0.id == pid }) {
+        if let pid = previous.projectID, pid != selectedProjectID, projects.contains(where: { $0.id == pid }) {
             switchProjectDraftContext(from: selectedProjectID, to: pid)
             selectedProjectID = pid
         }
@@ -761,7 +776,7 @@ final class AppStore {
         let current = NavigationRoute(tab: selectedTab, projectID: selectedProjectID)
         backStack.append(current)
         selectedTab = next.tab
-        if let pid = next.projectID, projects.contains(where: { $0.id == pid }) {
+        if let pid = next.projectID, pid != selectedProjectID, projects.contains(where: { $0.id == pid }) {
             switchProjectDraftContext(from: selectedProjectID, to: pid)
             selectedProjectID = pid
         }
@@ -1173,10 +1188,15 @@ final class AppStore {
         buildQueue.removeAll { $0.projectID == id && $0.status == .queued }
         packagingAvailCache.removeValue(forKey: id)
         readinessCache.removeValue(forKey: id)
+        changelogDraftsByProject.removeValue(forKey: id)
         backStack.removeAll { $0.projectID == id }
         forwardStack.removeAll { $0.projectID == id }
         if selectedProjectID == id {
-            selectedProjectID = projects.first?.id
+            let nextID = projects.first?.id
+            isSwitchingProjectDraft = true
+            changelogDraft = nextID.flatMap { changelogDraftsByProject[$0] } ?? ""
+            isSwitchingProjectDraft = false
+            selectedProjectID = nextID
         }
         persist()
     }
@@ -2443,8 +2463,7 @@ final class AppStore {
 
     // MARK: - v1.0.2: 沙盒产物库智能清理（保留最近 N 个产物，精准计算释放空间）
 
-    func findOrphanedSandboxFiles(in customRoot: String? = nil) -> [(path: String, size: Int64)] {
-        let vaultRoot = customRoot ?? ProjectScanner.managedArchivesRootDirectory()
+    nonisolated private static func findOrphanedSandboxFiles(in vaultRoot: String, history buildHistory: [BuildRecord]) -> [(path: String, size: Int64)] {
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(atPath: vaultRoot) else { return [] }
 
@@ -2464,7 +2483,7 @@ final class AppStore {
             guard lower.hasSuffix(".ipa") || lower.hasSuffix(".dsym.zip") else { continue }
             let fullURL = URL(fileURLWithPath: vaultRoot).appendingPathComponent(item).standardizedFileURL
             if !referenced.contains(fullURL.path) {
-                let size = (try? fm.attributesOfItem(atPath: fullURL.path)[.size] as? Int64) ?? 0
+                guard let size = regularFileSize(fullURL.path) else { continue }
                 orphans.append((fullURL.path, size))
             }
         }
@@ -2474,14 +2493,39 @@ final class AppStore {
     func previewVaultPrune(
         policy: VaultPrunePolicy,
         customVaultRoot: String? = nil
-    ) -> (recordsToRemove: [BuildRecord], orphanFilesToRemove: [String], reclaimableBytes: Int64) {
+    ) -> VaultPrunePreview {
+        Self.previewVaultPrune(policy: policy, history: buildHistory, customVaultRoot: customVaultRoot, inMemoryOnly: inMemoryOnly)
+    }
+
+    /// 以同一份历史数据计算所有策略，避免在视图重绘时访问磁盘。
+    /// - Parameter policies: 面板显示的策略。
+    /// - Returns: 以策略索引的预览。
+    func vaultPreviews(for policies: [VaultPrunePolicy]) async -> [VaultPrunePolicy: VaultPrunePreview] {
+        let history = buildHistory
+        return await Task.detached(priority: .utility) { [inMemoryOnly] in
+            var previews: [VaultPrunePolicy: VaultPrunePreview] = [:]
+            for policy in policies {
+                previews[policy] = Self.previewVaultPrune(policy: policy, history: history, customVaultRoot: nil, inMemoryOnly: inMemoryOnly)
+            }
+            return previews
+        }.value
+    }
+
+    nonisolated private static func previewVaultPrune(
+        policy: VaultPrunePolicy, history buildHistory: [BuildRecord], customVaultRoot: String?, inMemoryOnly: Bool
+    ) -> VaultPrunePreview {
         var toRemove: [BuildRecord] = []
 
         switch policy {
         case .orphanedSandboxFilesOnly:
-            let orphans = findOrphanedSandboxFiles(in: customVaultRoot)
-            let total = orphans.reduce(Int64(0)) { $0 + $1.size }
-            return ([], orphans.map(\.path), total)
+            // 隔离会话没有真实历史，不能把用户产物全部判为孤立文件。
+            guard !inMemoryOnly || customVaultRoot != nil else {
+                return VaultPrunePreview(recordsToRemove: [], orphanFilesToRemove: [], fileSizes: [:])
+            }
+            let root = customVaultRoot ?? ProjectScanner.managedArchivesRootDirectory()
+            let orphans = findOrphanedSandboxFiles(in: root, history: buildHistory)
+            let sizes = Dictionary(orphans.map { ($0.path, $0.size) }, uniquingKeysWith: max)
+            return VaultPrunePreview(recordsToRemove: [], orphanFilesToRemove: sizes.keys.sorted(), fileSizes: sizes)
         case .failedAndCancelledOnly:
             toRemove = buildHistory.filter { $0.status == .failed || $0.status == .cancelled }
         case .keepLatestPerProject(let keepCount):
@@ -2501,21 +2545,41 @@ final class AppStore {
             }
         }
 
-        return (toRemove, [], computeReclaimableBytes(for: toRemove))
+        let sizes = removableArtifacts(for: toRemove, history: buildHistory)
+        return VaultPrunePreview(recordsToRemove: toRemove, orphanFilesToRemove: [], fileSizes: sizes)
+    }
+
+    nonisolated private static func regularFileSize(_ path: String) -> Int64? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+              attributes[.type] as? FileAttributeType == .typeRegular else { return nil }
+        return attributes[.size] as? Int64
+    }
+
+    /// 预估和删除使用同一份路径去重规则，保留记录引用的文件始终优先。
+    /// - Parameters:
+    ///   - records: 请求移除的记录。
+    ///   - history: 全部工程的历史快照。
+    /// - Returns: 仅由待删除记录引用的普通产物文件与字节数。
+    nonisolated private static func removableArtifacts(
+        for records: [BuildRecord], history: [BuildRecord]
+    ) -> [String: Int64] {
+        let ids = Set(records.map(\.id))
+        var candidates = Set<String>()
+        var retained = Set<String>()
+        for record in history {
+            for path in [record.ipaPath, record.dsymZipPath].compactMap({ $0 }) where path.hasPrefix("/") {
+                let key = URL(fileURLWithPath: path).standardizedFileURL.path
+                guard key.lowercased().hasSuffix(".ipa") || key.lowercased().hasSuffix(".dsym.zip") else { continue }
+                if ids.contains(record.id) { candidates.insert(key) } else { retained.insert(key) }
+            }
+        }
+        var result: [String: Int64] = [:]
+        for path in candidates.subtracting(retained) { result[path] = regularFileSize(path) }
+        return result
     }
 
     func computeReclaimableBytes(for records: [BuildRecord]) -> Int64 {
-        let fm = FileManager.default
-        var totalBytes: Int64 = 0
-        for rec in records {
-            if let ipa = rec.ipaPath, fm.fileExists(atPath: ipa) {
-                totalBytes += (try? fm.attributesOfItem(atPath: ipa)[.size] as? Int64) ?? (rec.ipaSizeBytes ?? 0)
-            }
-            if let dsym = rec.dsymZipPath, fm.fileExists(atPath: dsym) {
-                totalBytes += (try? fm.attributesOfItem(atPath: dsym)[.size] as? Int64) ?? (rec.dsymSizeBytes ?? 0)
-            }
-        }
-        return totalBytes
+        Self.removableArtifacts(for: records, history: buildHistory).values.reduce(0, +)
     }
 
     /// 异步重算沙盒产物库磁盘占用（始终在后台线程遍历目录，杜绝切入历史记录页或删除产物时阻塞主线程）
@@ -2545,17 +2609,14 @@ final class AppStore {
 
         var freedBytes: Int64 = 0
         if deleteFiles {
-            freedBytes = computeReclaimableBytes(for: targets)
-            let fm = FileManager.default
-            for rec in targets {
-                if let ipa = rec.ipaPath, fm.fileExists(atPath: ipa) {
-                    try? fm.removeItem(atPath: ipa)
+            for (path, size) in Self.removableArtifacts(for: targets, history: buildHistory) {
+                do {
+                    try FileManager.default.removeItem(atPath: path)
+                    freedBytes += size
+                    fileAvailability.setKnown(false, forPath: path)
+                } catch {
+                    Logger(subsystem: "IPABuilder", category: "Vault").error("产物删除失败，错误码 \((error as NSError).code)")
                 }
-                if let dsym = rec.dsymZipPath, fm.fileExists(atPath: dsym) {
-                    try? fm.removeItem(atPath: dsym)
-                }
-                fileAvailability.setKnown(false, forPath: rec.ipaPath)
-                fileAvailability.setKnown(false, forPath: rec.dsymZipPath)
             }
         }
 
@@ -2577,22 +2638,36 @@ final class AppStore {
     func pruneVault(
         policy: VaultPrunePolicy,
         deleteFiles: Bool = true,
-        customVaultRoot: String? = nil
+        customVaultRoot: String? = nil,
+        confirmed: VaultPrunePreview? = nil
     ) -> (removedCount: Int, freedBytes: Int64) {
         let preview = previewVaultPrune(policy: policy, customVaultRoot: customVaultRoot)
+        if let confirmed, confirmed != preview {
+            showToast("产物已变化，请重新打开清理面板核对。", isError: true)
+            return (0, 0)
+        }
         if policy == .orphanedSandboxFilesOnly {
+            guard deleteFiles else { return (0, 0) }
             guard !preview.orphanFilesToRemove.isEmpty else {
                 showToast("沙盒目录中暂无孤立的旧 IPA / dSYM 文件")
                 return (0, 0)
             }
-            let fm = FileManager.default
+            var count = 0
+            var freed: Int64 = 0
             for path in preview.orphanFilesToRemove {
-                try? fm.removeItem(atPath: path)
+                guard let size = Self.regularFileSize(path) else { continue }
+                do {
+                    try FileManager.default.removeItem(atPath: path)
+                    count += 1
+                    freed += size
+                    fileAvailability.setKnown(false, forPath: path)
+                } catch {
+                    Logger(subsystem: "IPABuilder", category: "Vault").error("孤立文件删除失败，错误码 \((error as NSError).code)")
+                }
             }
             refreshManagedVaultSize()
-            let freedStr = FormatHelper.bytes(preview.reclaimableBytes)
-            showToast("已清理 \(preview.orphanFilesToRemove.count) 个孤立沙盒文件，释放 \(freedStr) 空间")
-            return (preview.orphanFilesToRemove.count, preview.reclaimableBytes)
+            showToast("已清理 \(count) 个孤立文件，释放 \(FormatHelper.bytes(freed)) 空间", isError: count != preview.count)
+            return (count, freed)
         }
 
         guard !preview.recordsToRemove.isEmpty else {
@@ -3069,6 +3144,10 @@ final class AppStore {
     /// 针对历史产物的一键「补传 dSYM」（严格校验 Bundle ID 匹配，绝不允许跨应用补传；补传结果按平台覆写更新不留残余旧错标）
     @discardableResult
     func reuploadDSYM(for record: BuildRecord, configIDs: [UUID]) async -> [DSYMUploadOutcome] {
+        guard !isReuploadingDSYM else {
+            showToast("已有符号表补传任务正在执行，请稍候", isError: true)
+            return []
+        }
         guard let dsymPath = record.dsymZipPath, FileManager.default.fileExists(atPath: dsymPath) else {
             showToast("该历史产物缺少本地 .dSYM.zip 文件，无法补传", isError: true)
             return []
@@ -3124,7 +3203,16 @@ final class AppStore {
         return outcomes
     }
 
+    @ObservationIgnored private var resendingNotificationRecordIDs: Set<UUID> = []
+
     func resendBotNotifications(for record: BuildRecord) async {
+        guard !resendingNotificationRecordIDs.contains(record.id) else {
+            showToast("该产物的通知正在重新发送，请稍候", isError: true)
+            return
+        }
+        resendingNotificationRecordIDs.insert(record.id)
+        defer { resendingNotificationRecordIDs.remove(record.id) }
+
         let hasCloudLink = record.primaryDownloadURL != nil
             || record.distributionOutcomes.contains(where: { $0.platform == .testFlight && $0.succeeded })
         guard hasCloudLink else {
@@ -3200,9 +3288,9 @@ final class AppStore {
         guard let target = buildHistory.first(where: { $0.id == id }) else { return }
         let res = removeHistoryRecords([target], deleteFiles: deleteFile)
         if deleteFile && res.freedBytes > 0 {
-            showToast("已删除记录并彻底清理本地 IPA（释放 \(FormatHelper.bytes(res.freedBytes))）")
+            showToast("已删除记录（释放 \(FormatHelper.bytes(res.freedBytes))）")
         } else if deleteFile {
-            showToast("已删除记录并清理本地文件")
+            showToast("已删除记录，未释放磁盘空间")
         } else {
             showToast("已移除该条历史记录（保留沙盒 IPA 文件）")
         }
@@ -3512,13 +3600,22 @@ final class AppStore {
         await computeAndStoreManagedVaultSize()
     }
 
+    @ObservationIgnored private var vaultScanGeneration: UInt64 = 0
+
     private func computeAndStoreManagedVaultSize() async {
+        guard !inMemoryOnly else { return }
+        vaultScanGeneration &+= 1
+        let generation = vaultScanGeneration
         let vaultPath = ProjectScanner.managedArchivesRootDirectory()
         let size: Int64 = await Task.detached(priority: .utility) {
             ProjectScanner.computeDirectorySize(atPath: vaultPath)
         }.value
-        toolchainInfo.managedVaultPath = vaultPath
-        toolchainInfo.managedVaultSizeBytes = size
+        guard generation == vaultScanGeneration,
+              toolchainInfo.managedVaultPath != vaultPath || toolchainInfo.managedVaultSizeBytes != size else { return }
+        var updated = toolchainInfo
+        updated.managedVaultPath = vaultPath
+        updated.managedVaultSizeBytes = size
+        toolchainInfo = updated
     }
 
     // MARK: - 自定义窗口背景图管理（安全拷贝至软件专属目录，防止原图被删失效）
@@ -3641,8 +3738,14 @@ final class AppStore {
         isLoadingPersistedState = true
         defer { isLoadingPersistedState = false }
 
-        guard let data = try? Data(contentsOf: storageURL),
-              let state = try? JSONDecoder().decode(PersistedState.self, from: data) else {
+        let state: PersistedState
+        do {
+            state = try JSONDecoder().decode(PersistedState.self, from: Data(contentsOf: storageURL))
+        } catch CocoaError.fileReadNoSuchFile where !FileManager.default.fileExists(atPath: vaultURL.path) {
+            return
+        } catch {
+            storageReadFailed = true
+            showToast("无法读取本地配置，已暂停保存以保留原始数据。", isError: true)
             return
         }
         self.projects = state.projects
@@ -3669,6 +3772,10 @@ final class AppStore {
             self.emailConfigs = hydrated.emails
             self.dsymUploadConfigs = hydrated.dsymConfigs
         } else {
+            if FileManager.default.fileExists(atPath: vaultURL.path) {
+                storageReadFailed = true
+                showToast("无法读取加密保险箱，已暂停保存以保护现有配置。", isError: true)
+            }
             self.distributionProfiles = state.distributionProfiles
             self.botConfigs = state.botConfigs
             self.emailConfigs = state.emailConfigs
@@ -3696,7 +3803,12 @@ final class AppStore {
 
     func persist(immediately: Bool = false) {
         guard !inMemoryOnly, !isLoadingPersistedState else { return }
-
+        guard !storageReadFailed else {
+            showToast("原配置读取失败，本次更改未保存。请恢复配置后重启。", isError: true)
+            return
+        }
+        persistGeneration &+= 1
+        let generation = persistGeneration
         let snapshot = PersistedState(
             projects: projects,
             distributionProfiles: distributionProfiles,
@@ -3715,69 +3827,100 @@ final class AppStore {
         let targetStorageURL = storageURL
         let targetVaultURL = vaultURL
 
-        // 单元测试隔离目录或显式立即落盘场景：同步原子写入，保证立即可读
+        pendingPersistState = snapshot
+        pendingPersistWorkItem?.cancel()
         if immediately || isCustomStorageDirectory {
-            pendingPersistWorkItem?.cancel()
-            pendingPersistWorkItem = nil
-            pendingPersistState = nil
-            Self.writePersistedSnapshot(snapshot, storageURL: targetStorageURL, vaultURL: targetVaultURL)
+            flushPendingPersist()
             return
         }
 
-        // 真实运行态：180ms 防抖合并并投递至后台串行队列加密落盘，彻底消除主线程掉帧
-        pendingPersistState = snapshot
-        pendingPersistWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
-            Self.writePersistedSnapshot(snapshot, storageURL: targetStorageURL, vaultURL: targetVaultURL)
+            let saved = Self.writePersistedSnapshot(snapshot, storageURL: targetStorageURL, vaultURL: targetVaultURL)
             Task { @MainActor [weak self] in
-                self?.pendingPersistState = nil
+                // 旧写入完成时，更新的快照可能已在等待退出前强制落盘。
+                guard let self, self.persistGeneration == generation else { return }
+                self.finishPersistence(saved: saved)
             }
         }
         pendingPersistWorkItem = workItem
         Self.persistQueue.asyncAfter(deadline: .now() + 0.18, execute: workItem)
     }
 
-    /// 退出前立即同步落盘所有尚未写入的防抖快照，确保 0 丢数据
-    func flushPendingPersist() {
-        guard !inMemoryOnly, let snapshot = pendingPersistState else { return }
-        pendingPersistWorkItem?.cancel()
+    private func finishPersistence(saved: Bool) {
         pendingPersistWorkItem = nil
-        pendingPersistState = nil
-        let targetStorageURL = storageURL
-        let targetVaultURL = vaultURL
-        Self.persistQueue.sync {
-            Self.writePersistedSnapshot(snapshot, storageURL: targetStorageURL, vaultURL: targetVaultURL)
+        if saved {
+            pendingPersistState = nil
+        } else {
+            showToast("配置保存失败，请检查磁盘空间和目录权限后重试。", isError: true)
         }
     }
 
+    /// 同步保存必须排在已启动的后台写入之后，防止旧快照覆盖新配置。
+    func flushPendingPersist() {
+        guard !inMemoryOnly, let snapshot = pendingPersistState else { return }
+        persistGeneration &+= 1
+        pendingPersistWorkItem?.cancel()
+        let targetStorageURL = storageURL
+        let targetVaultURL = vaultURL
+        let saved = Self.persistQueue.sync {
+            Self.writePersistedSnapshot(snapshot, storageURL: targetStorageURL, vaultURL: targetVaultURL)
+        }
+        finishPersistence(saved: saved)
+    }
+
+    /// 状态文件只接收脱敏数据，写入失败时恢复上一版加密内容。
+    /// - Parameters:
+    ///   - raw: 一次保存对应的不可变快照。
+    ///   - storageURL: 配置文件位置。
+    ///   - vaultURL: 加密保险箱位置。
+    /// - Returns: 两份文件是否均已保存。
     nonisolated private static func writePersistedSnapshot(
         _ raw: PersistedState,
         storageURL: URL,
         vaultURL: URL
-    ) {
+    ) -> Bool {
         let (cleanDists, cleanBots, cleanEmails, cleanDSYMs, secrets) = KeychainService.extractAndRedact(
             distributions: raw.distributionProfiles,
             bots: raw.botConfigs,
             emails: raw.emailConfigs,
             dsymConfigs: raw.dsymUploadConfigs
         )
-        let savedToVault: Bool
-        if secrets.isEmpty {
-            KeychainService.clearVaultIfPresent(vaultURL: vaultURL)
-            savedToVault = true
-        } else {
-            savedToVault = KeychainService.saveSecretsMap(secrets, vaultURL: vaultURL)
-        }
-
-        var stateToWrite = raw
-        if savedToVault {
-            stateToWrite.distributionProfiles = cleanDists
-            stateToWrite.botConfigs = cleanBots
-            stateToWrite.emailConfigs = cleanEmails
-            stateToWrite.dsymUploadConfigs = cleanDSYMs
-        }
-        if let data = try? JSONEncoder().encode(stateToWrite) {
-            try? data.write(to: storageURL, options: .atomic)
+        var state = raw
+        state.distributionProfiles = cleanDists
+        state.botConfigs = cleanBots
+        state.emailConfigs = cleanEmails
+        state.dsymUploadConfigs = cleanDSYMs
+        let files = FileManager.default
+        let logger = Logger(subsystem: "IPABuilder", category: "Persistence")
+        do {
+            let data = try JSONEncoder().encode(state)
+            let hasVault = files.fileExists(atPath: vaultURL.path)
+            if secrets.isEmpty {
+                try data.write(to: storageURL, options: .atomic)
+                if hasVault { try files.removeItem(at: vaultURL) }
+                return true
+            }
+            let previous = hasVault ? try Data(contentsOf: vaultURL) : nil
+            guard KeychainService.saveSecretsMap(secrets, vaultURL: vaultURL) else {
+                logger.error("保险箱保存失败，取消配置写入")
+                return false
+            }
+            do {
+                try data.write(to: storageURL, options: .atomic)
+            } catch {
+                logger.error("配置写入失败，正在恢复保险箱")
+                if let previous {
+                    try previous.write(to: vaultURL, options: .atomic)
+                    try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: vaultURL.path)
+                } else {
+                    try files.removeItem(at: vaultURL)
+                }
+                return false
+            }
+            return true
+        } catch {
+            logger.error("本地配置保存或恢复失败，错误码 \((error as NSError).code)")
+            return false
         }
     }
 }

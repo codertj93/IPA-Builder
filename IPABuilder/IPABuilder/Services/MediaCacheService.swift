@@ -474,7 +474,7 @@ nonisolated final class MediaCacheService: @unchecked Sendable {
 @Observable
 final class FileAvailabilityCache {
     private(set) var statuses: [String: Bool] = [:]
-    @ObservationIgnored private var inFlightPaths: Set<String> = []
+    @ObservationIgnored private var activeProbes: [String: UUID] = [:]
 
     /// 读取缓存中的文件存在状态；若尚未探测则在后台轻量探测并异步回填，绝不阻塞主线程渲染
     func exists(atPath path: String?) -> Bool {
@@ -496,30 +496,27 @@ final class FileAvailabilityCache {
     /// 已知状态即时写入（例如刚成功归档 IPA/dSYM 或刚删除文件时，免等待即刻同步 UI）
     func setKnown(_ exists: Bool, forPath path: String?) {
         guard let path, !path.isEmpty else { return }
-        statuses[path] = exists
+        activeProbes[path] = nil
+        if statuses[path] != exists { statuses[path] = exists }
     }
 
     func invalidate(paths: [String]) {
         for p in paths where !p.isEmpty {
+            activeProbes[p] = nil
             statuses.removeValue(forKey: p)
         }
     }
 
     func invalidateAll() {
+        activeProbes.removeAll()
         statuses.removeAll()
     }
 
     private func scheduleProbe(paths: [String], forceRefresh: Bool = false) {
-        let targets: [String]
-        if forceRefresh {
-            targets = paths
-        } else {
-            targets = paths.filter { statuses[$0] == nil && !inFlightPaths.contains($0) }
-        }
+        let targets = paths.filter { activeProbes[$0] == nil && (forceRefresh || statuses[$0] == nil) }
         guard !targets.isEmpty else { return }
-        for path in targets {
-            inFlightPaths.insert(path)
-        }
+        let ticket = UUID()
+        for path in targets { activeProbes[path] = ticket }
 
         Task { [weak self] in
             let results = await Task.detached(priority: .utility) { () -> [String: Bool] in
@@ -533,12 +530,13 @@ final class FileAvailabilityCache {
             }.value
 
             guard let self else { return }
-            for (path, exists) in results {
-                self.inFlightPaths.remove(path)
-                if self.statuses[path] != exists {
-                    self.statuses[path] = exists
-                }
+            // 已知状态或缓存失效优先于旧磁盘查询，一批文件只发布一次变化。
+            var changes: [String: Bool] = [:]
+            for (path, exists) in results where self.activeProbes[path] == ticket {
+                self.activeProbes[path] = nil
+                if self.statuses[path] != exists { changes[path] = exists }
             }
+            if !changes.isEmpty { self.statuses.merge(changes) { _, new in new } }
         }
     }
 }

@@ -42,9 +42,13 @@ struct ProjectOverviewView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(isPresented: $showVersionEditor) {
             versionEditorSheet
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
         }
         .sheet(item: $inspectingProfile) { profile in
             profileDetailSheet(profile)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
         }
         .sheet(isPresented: $showBranchSwitcher) {
             GitBranchSwitcherSheet(store: store, project: project)

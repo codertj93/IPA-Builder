@@ -126,6 +126,13 @@ class PersistentClient:
             self._stream = None
         self._buffer.clear()
 
+    def stop_if_connected(self):
+        """回执超时后不能为发送停止命令再次连接，否则会再等待一次完整超时。"""
+        if self._stream is not None:
+            with contextlib.suppress(OSError, ValueError):
+                self._stream.settimeout(1)
+                self.send({"action": "stop"})
+
     def _ensure_stream(self):
         if self._stream is None:
             stream = self._connect()
@@ -161,6 +168,9 @@ class PersistentClient:
             return self._send_once(payload)
         except OSError:
             self.close()
+            # 回执丢失时手机可能已执行手势，重发会造成二次点击或重复输入。
+            if command.get("action") != "ping":
+                raise ConnectionError("操控回执中断，请核对手机状态后重新连接。")
             if not reused:
                 raise
             return self._send_once(payload)
@@ -300,7 +310,7 @@ def prepare_installed_test(products, team, environment):
     return app, manifest
 
 
-HELPER_BUILD = "4"
+HELPER_BUILD = "6"
 HELPER_NAME = "IPA 助手"
 
 
@@ -350,7 +360,7 @@ def existing_test(directory, udid, team, environment):
         app = apps[0]
         if (not isinstance(app, dict) or app.get("bundleIdentifier") != identifier
                 or app.get("builtByDeveloper") is not True or app.get("version") != "1.0"
-                or str(app.get("bundleVersion")) not in {"1", "2", "3"}):
+                or str(app.get("bundleVersion")) not in {"1", "2", "3", "4", "5"}):
             raise ValueError("手机上的助手版本与当前工作台不兼容，未覆盖安装。")
         return None, True
     if not apps:
@@ -436,18 +446,16 @@ def control(project, destination, token, port, connect, team, apps, stopping, de
                 command = json.loads(line)
                 if command.get("action") == "stop":
                     return
+                if command.get("action") not in ("tap", "hold", "drag"):
+                    raise ValueError("不支持的操控手势")
                 result = client.send(command)
-                if result.startswith("SOFT:"):
-                    emit("notice", result[5:])
-                    emit("ack")
-                elif result != "OK":
+                if result != "OK":
                     raise RuntimeError(result)
                 else:
                     emit("ack")
         finally:
             if ready:
-                with contextlib.suppress(OSError, ValueError):
-                    client.send({"action": "stop"})
+                client.stop_if_connected()
             client.close()
             terminate_job(job)
 

@@ -183,6 +183,7 @@ nonisolated enum ShellRunner {
 
                 let stdoutPipe = Pipe()
                 let stderrPipe = Pipe()
+                proc.standardInput = FileHandle.nullDevice
                 proc.standardOutput = stdoutPipe
                 proc.standardError = stderrPipe
 
@@ -258,6 +259,7 @@ nonisolated enum ShellRunner {
 
                 let stdoutPipe = Pipe()
                 let stderrPipe = Pipe()
+                proc.standardInput = FileHandle.nullDevice
                 proc.standardOutput = stdoutPipe
                 proc.standardError = stderrPipe
 
@@ -276,6 +278,8 @@ nonisolated enum ShellRunner {
                 do {
                     if cancellationBox?.isCancelled == true { throw CancellationError() }
                     try proc.run()
+                    try? stdoutPipe.fileHandleForWriting.close()
+                    try? stderrPipe.fileHandleForWriting.close()
                     cancellationBox?.attach(proc)
                     proc.waitUntilExit()
                     cancellationBox?.detach()

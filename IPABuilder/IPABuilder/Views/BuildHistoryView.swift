@@ -151,8 +151,8 @@ enum BuildHistoryGrouper {
             }
 
         case .byVersion:
-            let distinctProjectCount = Set(sorted.map(\.projectID)).count
-            let separateByProject = isMultiProjectScope && distinctProjectCount > 1
+            let firstProject = sorted.first?.projectID
+            let separateByProject = isMultiProjectScope && sorted.contains { $0.projectID != firstProject }
 
             struct VersionBucket {
                 let id: String
@@ -167,17 +167,10 @@ enum BuildHistoryGrouper {
                 let key = separateByProject
                     ? "ver:\(rec.projectID.uuidString)::\(normVer)"
                     : "ver:\(normVer)"
-                if var existing = bucketsByKey[key] {
-                    existing.records.append(rec)
-                    bucketsByKey[key] = existing
-                } else {
-                    bucketsByKey[key] = VersionBucket(
-                        id: key,
-                        projectName: rec.projectName,
-                        normalizedVersion: normVer,
-                        records: [rec]
-                    )
-                }
+                // 下标原地修改，避免同一版本反复构建时逐条复制整个历史数组。
+                bucketsByKey[key, default: VersionBucket(
+                    id: key, projectName: rec.projectName, normalizedVersion: normVer, records: []
+                )].records.append(rec)
             }
 
             let orderedBuckets = bucketsByKey.values.sorted { lhs, rhs in
@@ -253,11 +246,12 @@ struct BuildHistoryView: View {
 
     private var records: [BuildRecord] {
         let base = (project != nil && !scopeAllProjects) ? store.historyForSelectedProject() : store.buildHistory
+        let query = debouncedSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if statusFilter == "all", packTypeFilter == nil, query.isEmpty { return base }
         return base.filter { rec in
             if statusFilter == "succeeded" && rec.status != .succeeded { return false }
             if statusFilter == "failed" && rec.status != .failed && rec.status != .cancelled { return false }
             if let packTypeFilter, rec.packagingType != packTypeFilter { return false }
-            let query = debouncedSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
             if query.isEmpty { return true }
             return rec.projectName.localizedCaseInsensitiveContains(query) ||
                 rec.ipaFileName.localizedCaseInsensitiveContains(query) ||
@@ -267,15 +261,8 @@ struct BuildHistoryView: View {
         }
     }
 
-    private var groupedSections: [BuildHistorySection] {
-        BuildHistoryGrouper.group(
-            records: records,
-            mode: groupingMode,
-            isMultiProjectScope: scopeAllProjects || project == nil
-        )
-    }
-
     var body: some View {
+        let records = self.records
         VStack(spacing: 0) {
             // 软件沙盒 IPA 产物库顶部概览条（第一行：标题与产物库操作）
             HStack(spacing: 10) {
@@ -421,7 +408,10 @@ struct BuildHistoryView: View {
                             secondaryAccent: store.accentPalette.secondaryGradientColor
                         )
 
-                        ForEach(groupedSections) { section in
+                        ForEach(BuildHistoryGrouper.group(
+                            records: records, mode: groupingMode,
+                            isMultiProjectScope: scopeAllProjects || project == nil
+                        )) { section in
                             let isCollapsed = collapsedSectionIDs.contains(section.id)
                             Section {
                                 if !isCollapsed {
@@ -449,7 +439,7 @@ struct BuildHistoryView: View {
                 debouncedSearchText = ""
                 return
             }
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            try? await Task.sleep(for: .milliseconds(60))
             if !Task.isCancelled {
                 debouncedSearchText = searchText
             }
@@ -483,6 +473,8 @@ struct BuildHistoryView: View {
             }
             .padding(20)
             .frame(width: 720, height: 500)
+            .environment(\.colorScheme, store.resolvedColorScheme)
+            .preferredColorScheme(store.resolvedColorScheme)
         }
         .sheet(isPresented: Binding(
             get: { qrPreviewURL != nil },
@@ -507,10 +499,13 @@ struct BuildHistoryView: View {
                         }
                         Button("关闭") { qrPreviewURL = nil }
                             .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.cancelAction)
                     }
                 }
                 .padding(24)
                 .frame(width: 340)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
             }
         }
         .sheet(item: $installTarget) { target in
@@ -518,9 +513,13 @@ struct BuildHistoryView: View {
         }
         .sheet(item: $redistributingRecord) { rec in
             redistributeSheet(record: rec)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
         }
         .sheet(item: $reuploadingDSYMRecord) { rec in
             reuploadDSYMSheet(record: rec)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
         }
         .sheet(isPresented: $showPruneSheet) {
             VaultPruneSheet(store: store)

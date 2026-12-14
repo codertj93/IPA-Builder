@@ -38,9 +38,9 @@ nonisolated enum LiveAudioLog {
         let directory = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         if let handle = try? FileHandle(forWritingTo: url) {
-            handle.seekToEndOfFile()
-            handle.write(Data(line.utf8))
-            try? handle.close()
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data(line.utf8))
         } else {
             try? Data(line.utf8).write(to: url)
         }
@@ -308,7 +308,10 @@ nonisolated final class CaptureSessionGate: @unchecked Sendable {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 lock.lock()
-                if isBusy {
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(returning: false)
+                } else if isBusy {
                     waiters.append((id, continuation))
                     lock.unlock()
                 } else {

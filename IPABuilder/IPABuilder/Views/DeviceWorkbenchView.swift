@@ -218,14 +218,16 @@ struct DeviceWorkbenchView: View {
     }
 
     private var developerAppsCount: Int {
-        hub.installedApps.filter { $0.isDeveloperApp || $0.bundleIdentifier == activeProjectBundleID }.count
+        let bundleID = activeProjectBundleID
+        return hub.installedApps.lazy.filter { $0.isDeveloperApp || $0.bundleIdentifier == bundleID }.count
     }
 
     private var filteredApps: [DeviceInstalledApp] {
         let base: [DeviceInstalledApp]
         switch appFilter {
         case .developer:
-            base = hub.installedApps.filter { $0.isDeveloperApp || $0.bundleIdentifier == activeProjectBundleID }
+            let bundleID = activeProjectBundleID
+            base = hub.installedApps.filter { $0.isDeveloperApp || $0.bundleIdentifier == bundleID }
         case .all:
             base = hub.installedApps
         }
@@ -237,8 +239,9 @@ struct DeviceWorkbenchView: View {
     }
 
     private var activeProjectInstalledApp: DeviceInstalledApp? {
-        guard !activeProjectBundleID.isEmpty else { return nil }
-        return hub.installedApps.first(where: { $0.bundleIdentifier == activeProjectBundleID })
+        let bundleID = activeProjectBundleID
+        guard !bundleID.isEmpty else { return nil }
+        return hub.installedApps.first(where: { $0.bundleIdentifier == bundleID })
     }
 
     /// 远程进程控制不可用时的统一说明。
@@ -443,7 +446,7 @@ struct DeviceWorkbenchView: View {
             guard !disableAutoRefreshOnAppear else { return }
             Task {
                 await hub.refreshDevices(force: !hub.hasCompletedInitialScan, silent: true)
-                await hub.loadDetailsForSelectedDevice()
+                await hub.loadDetailsForSelectedDevice(force: false)
                 if selectedSection == .overview, let device = activeOnlineDevice {
                     await livePreview.loadIdlePreviewIfNeeded(for: device)
                 }
@@ -452,6 +455,11 @@ struct DeviceWorkbenchView: View {
         .onDisappear {
             hub.isWorkbenchVisible = false
             livePreview.stop()
+        }
+        .onChange(of: livePreview.isLive) { _, live in
+            guard live, let device = activeOnlineDevice,
+                  device.connectionState == .usbUnverified || device.connectionState == .usbLocked else { return }
+            Task { await hub.refreshDevices(silent: true, minInterval: 0) }
         }
         .onChange(of: hub.selectedDeviceID) { _, _ in
             showLivePreviewFullscreen = false
@@ -484,7 +492,7 @@ struct DeviceWorkbenchView: View {
                 debouncedAppSearchQuery = ""
                 return
             }
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            try? await Task.sleep(for: .milliseconds(60))
             if !Task.isCancelled {
                 debouncedAppSearchQuery = appSearchQuery
             }
@@ -723,13 +731,13 @@ struct DeviceWorkbenchView: View {
                             .lineLimit(1)
                             .help(displayName)
 
-                        StatusPill(text: device.transportLabel, icon: device.transport == "wired" ? "cable.connector" : "wifi", tint: .green)
+                        StatusPill(text: device.transportLabel, icon: device.transport == "wired" ? "cable.connector" : "wifi", tint: device.supportsCoreDeviceCommands ? .green : .orange)
                         if !device.osVersion.isEmpty {
                             StatusPill(text: "iOS \(device.osVersion)", tint: .blue)
                         }
                         if device.developerModeDisabled {
                             StatusPill(text: "未开开发者模式", icon: "exclamationmark.triangle.fill", tint: .orange)
-                        } else if hub.isDeviceLocked == true {
+                        } else if device.supportsCoreDeviceCommands && hub.isDeviceLocked == true {
                             StatusPill(text: "已锁屏", icon: "lock.fill", tint: .orange)
                         }
                     }
@@ -785,15 +793,15 @@ struct DeviceWorkbenchView: View {
                     .disabled(isWorkingAction || !device.supportsCoreDeviceCommands)
 
                     Button {
-                        triggerScreenshotCapture()
+                        triggerScreenshotCapture(openDiagnostics: !livePreview.hasIntent)
                     } label: {
-                        Label(device.supportsCoreDeviceCommands ? "截屏" : "保存画面", systemImage: "camera.fill")
+                        Label(isCapturingScreenshot ? "截屏中…" : (device.supportsCoreDeviceCommands ? "截屏" : "保存画面"), systemImage: "camera.fill")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .fixedSize()
                     .disabled(isWorkingAction || (!device.supportsCoreDeviceCommands &&
-                        (device.effectiveConnectionState != .legacyUSBConnected || !livePreview.isLive)))
+                        (!device.supportsLiveStream || !livePreview.isLive)))
                     .help(device.supportsCoreDeviceCommands ? "获取系统截屏" : "在设备概览开启实况后保存画面")
 
                     Button {
@@ -936,8 +944,8 @@ struct DeviceWorkbenchView: View {
                 leftLabel: "机身容量",
                 leftValue: device.formattedStorageCapacity.isEmpty ? "--" : device.formattedStorageCapacity,
                 rightLabel: "配对与解锁",
-                rightValue: "\(device.pairingState == "unpaired" ? "未信任" : "已配对") · \(hub.isDeviceLocked == true ? "已锁屏" : (hub.isDeviceLocked == false ? "已解锁" : "在线"))",
-                rightTint: hub.isDeviceLocked == true ? .orange : .green
+                rightValue: device.pairingAndLockLabel,
+                rightTint: device.supportsCoreDeviceCommands ? .green : .orange
             )
             specLedgerDoubleRow(
                 leftLabel: "交互硬件",
@@ -1239,10 +1247,6 @@ struct DeviceWorkbenchView: View {
                             displayName: DeviceHubService.displayName(for: device, privacyMode: store.presentationPrivacyMode),
                             previewStore: livePreview,
                             latestScreenshot: hub.latestScreenshot(forDeviceID: device.id),
-                            isCapturingScreenshot: isCapturingScreenshot,
-                            onCaptureScreenshot: {
-                                triggerScreenshotCapture(openDiagnostics: false)
-                            },
                             onOpenScreenshot: { shot in
                                 lightboxScreenshot = shot
                             },
@@ -2913,6 +2917,11 @@ struct DeviceWorkbenchView: View {
         isCapturingScreenshot = true
         Task {
             let res = await hub.captureScreenshot(for: target)
+            defer {
+                isWorkingAction = false
+                isCapturingScreenshot = false
+            }
+            guard activeOnlineDevice?.physicalIdentityKey == target.physicalIdentityKey else { return }
             actionFeedback = res
             if res.0, let newest = hub.latestScreenshot(forDeviceID: targetDeviceID) {
                 selectedScreenshotID = newest.id
@@ -2920,8 +2929,6 @@ struct DeviceWorkbenchView: View {
                     selectedSection = .captureDiagnostics
                 }
             }
-            isWorkingAction = false
-            isCapturingScreenshot = false
         }
     }
 
@@ -2937,6 +2944,8 @@ struct DeviceWorkbenchView: View {
     }
 
     private func chooseAndBatchInstallLocalIPA() {
+        guard !hub.isBatchInstalling, !store.isInstallingToDevice, !isWorkingAction,
+              !batchInstallableDevices.isEmpty else { return }
         let panel = NSOpenPanel()
         panel.title = "选择要安装到 \(batchInstallableDevices.count) 台可直装真机的 IPA 文件"
         panel.canChooseDirectories = false

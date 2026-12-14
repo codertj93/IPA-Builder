@@ -87,6 +87,8 @@ struct BuildWizardView: View {
                     .controlSize(.mini)
                     .popover(isPresented: $showGlossaryPopover) {
                         microGlossaryPopover
+                            .environment(\.colorScheme, store.resolvedColorScheme)
+                            .preferredColorScheme(store.resolvedColorScheme)
                     }
                 }
 

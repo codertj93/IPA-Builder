@@ -102,7 +102,7 @@ struct DeviceRosterPopover: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(hub.coreDeviceReadyDevices.isEmpty || hub.isBatchInstalling)
+            .disabled(hub.coreDeviceReadyDevices.isEmpty || hub.isBatchInstalling || store.isInstallingToDevice)
             .fixedSize()
         }
     }
@@ -290,7 +290,7 @@ struct DeviceRosterPopover: View {
     private func connectionTint(_ state: DeviceConnectionState) -> Color {
         switch state {
         case .coreDeviceReady: return .green
-        case .usbLocked: return .yellow
+        case .usbLocked, .usbUnverified: return .yellow
         case .usbNeedsTrust: return .orange
         case .legacyUSBConnected: return .blue
         case .offline: return .secondary

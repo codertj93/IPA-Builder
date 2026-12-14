@@ -4,6 +4,28 @@ import SwiftUI
 
 @MainActor
 final class V12FoundationTests: XCTestCase {
+    func testSystemAppearanceNotificationDoesNotRewriteWindowOverrides() async throws {
+        let app = try XCTUnwrap(NSApp)
+        let store = AppStore(inMemoryOnly: true)
+        let expected = AppThemeMode.detectSystemColorScheme()
+        store.syncResolvedColorScheme(systemOverride: expected == .dark ? .light : .dark)
+        let window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)
+        window.appearance = NSAppearance(named: .darkAqua)
+        store.observeSystemAppearance(of: app)
+        // 模拟系统重复通知，避免测试更改用户的系统外观。
+        func notifyAppearanceChange() {
+            app.willChangeValue(forKey: "effectiveAppearance")
+            app.didChangeValue(forKey: "effectiveAppearance")
+        }
+        for _ in 0..<10 { notifyAppearanceChange() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while store.resolvedColorScheme != expected && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(store.resolvedColorScheme, expected)
+        XCTAssertEqual(window.appearance?.name, .darkAqua)
+    }
+
     func testThemeAtomicSyncResolvesDeterministicColorSchemeAcrossModes() {
         let store = AppStore(inMemoryOnly: true)
 

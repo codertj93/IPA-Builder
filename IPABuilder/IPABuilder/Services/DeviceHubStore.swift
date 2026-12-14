@@ -113,6 +113,7 @@ final class DeviceHubStore {
     var isBatchInstalling: Bool = false
 
     @ObservationIgnored private var inFlightScanTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var usbGeneration: UInt64 = 0
     @ObservationIgnored private var pendingForceRescan: Bool = false
     @ObservationIgnored private var lastScanAt: Date = .distantPast
     @ObservationIgnored private var usbMonitor: USBDeviceHotPlugMonitor? = nil
@@ -151,15 +152,15 @@ final class DeviceHubStore {
 
     /// 返回指定真机最近一张截屏，供机身预览和截屏完成后的选中状态使用。
     func latestScreenshot(forDeviceID deviceID: String) -> DeviceScreenshotItem? {
-        screenshots(forDeviceID: deviceID).first
+        capturedScreenshots.lazy.filter { $0.deviceID == deviceID }.max { $0.capturedAt < $1.capturedAt }
     }
 
     var primaryDevice: ConnectedIOSDevice? {
         if let sel = selectedDeviceID,
-           let found = availableDevices.first(where: { $0.id == sel }) {
+           let found = devices.first(where: { $0.isAvailableNow && $0.id == sel }) {
             return found
         }
-        return availableDevices.first
+        return devices.first(where: \.isAvailableNow)
     }
 
     /// 启动底层 IOKit Apple USB 热插拔实时监听（0% 空闲 CPU，插拔/切换 iPhone 毫秒级感知）
@@ -186,6 +187,7 @@ final class DeviceHubStore {
     /// - 插入时：静默探测 + CoreDevice 隧道握手 2.2s 后补检一次；
     /// - 拔出时：单次静默探测立即同步离线状态，绝不反复轮询。
     func handleUSBHotPlugEvent(attached: Bool) {
+        usbGeneration &+= 1
         followUpScanTask?.cancel()
         followUpScanTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -252,6 +254,15 @@ final class DeviceHubStore {
                 self.hasCompletedInitialScan = true
             }
 
+            let generation = self.usbGeneration
+            let discovered = await self.deviceDiscovery()
+            // 枚举期间可能换机或切换选择，旧拓扑的结果不能回写。
+            guard generation == self.usbGeneration else { return }
+            let list = DeviceInstallService.canonicalizeDiscoveredDevices(discovered)
+            if list == self.devices, let selected = self.selectedDeviceID,
+               list.contains(where: { $0.id == selected && $0.isAvailableNow }) {
+                return
+            }
             let prevAvailableByID = Dictionary(
                 self.availableDevices.map { ($0.id, $0) },
                 uniquingKeysWith: { first, _ in first }
@@ -262,8 +273,6 @@ final class DeviceHubStore {
             )
             let prevSelectedID = self.selectedDeviceID
             let previousSelection = prevSelectedID.flatMap { prevAvailableByID[$0] }
-            let discovered = await self.deviceDiscovery()
-            let list = DeviceInstallService.canonicalizeDiscoveredDevices(discovered)
             let newAvailableByID = Dictionary(
                 list.filter(\.isAvailableNow).map { ($0.id, $0) },
                 uniquingKeysWith: { first, _ in first }
@@ -280,7 +289,7 @@ final class DeviceHubStore {
                 newAvailableByKey[$0.physicalIdentityKey] == nil
             }
 
-            self.devices = list
+            if self.devices != list { self.devices = list }
 
             // 1. CoreDevice 句柄变化时先迁移同一物理设备的缓存，避免一次普通重连被误判为新设备。
             for previous in prevAvailableByKey.values {
@@ -331,8 +340,8 @@ final class DeviceHubStore {
                     }
                 }
                 if self.isWorkbenchVisible {
-                    for dev in newlyConnected where dev.supportsCoreDeviceCommands {
-                        Task { await self.loadDetails(for: dev.id, force: true) }
+                    for dev in newlyConnected where dev.supportsCoreDeviceCommands && dev.id == self.selectedDeviceID {
+                        Task { await self.loadDetails(for: dev.id, force: false) }
                     }
                 }
             } else if let currentID = self.selectedDeviceID,
@@ -467,7 +476,9 @@ final class DeviceHubStore {
         loadingDeviceIDs.insert(targetDeviceID)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            async let lockedTask = DeviceHubService.checkLockState(device: device)
+            // 已配对的有线设备在发现阶段完成锁定核验，避免并行重复唤醒同一隧道。
+            async let lockedTask = device.transport == "wired" && device.pairingState == "paired"
+                ? false : DeviceHubService.checkLockState(device: device)
             async let appsTask = DeviceHubService.loadInstalledApps(device: device)
             async let profilesTask = DeviceHubService.listProvisioningProfiles(device: device)
             async let crashesTask = DeviceHubService.listCrashLogs(device: device)
@@ -597,7 +608,7 @@ final class DeviceHubStore {
         let res: (succeeded: Bool, filePath: String?, message: String)
         if device.supportsCoreDeviceCommands {
             res = await DeviceHubService.captureScreenshot(device: device)
-        } else if device.effectiveConnectionState == .legacyUSBConnected, let frame = livePreview.currentFrame(for: device) {
+        } else if device.supportsLiveStream, let frame = livePreview.currentFrame(for: device) {
             res = await Task.detached(priority: .userInitiated) { () -> (Bool, String?, String) in
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("IPA-Live-\(UUID().uuidString).png")
                 guard let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) else {

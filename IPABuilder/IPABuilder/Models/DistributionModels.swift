@@ -375,7 +375,9 @@ nonisolated struct BotConfig: Identifiable, Codable, Sendable, Hashable {
     var mentionAll: Bool = false
     var mentionMobiles: String = ""
     var customTitleTemplate: String = "📦 {appName} iOS 新版本已打包"
-    var customBodyTemplate: String = """
+    var customBodyTemplate: String = BotConfig.defaultBodyTemplate
+
+    static let defaultBodyTemplate: String = """
     **应用版本**：v{version} (Build {build})
     **打包类型**：{packType} ({configuration})
     **代码分支**：`{branch}`
@@ -383,6 +385,44 @@ nonisolated struct BotConfig: Identifiable, Codable, Sendable, Hashable {
     **构建耗时**：{duration}
     **更新说明**：{changelog}
     """
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        platform: BotPlatform,
+        webhookURL: String = "",
+        signingSecret: String = "",
+        isEnabled: Bool = true,
+        mentionAll: Bool = false,
+        mentionMobiles: String = "",
+        customTitleTemplate: String = "📦 {appName} iOS 新版本已打包",
+        customBodyTemplate: String = BotConfig.defaultBodyTemplate
+    ) {
+        self.id = id
+        self.name = name
+        self.platform = platform
+        self.webhookURL = webhookURL
+        self.signingSecret = signingSecret
+        self.isEnabled = isEnabled
+        self.mentionAll = mentionAll
+        self.mentionMobiles = mentionMobiles
+        self.customTitleTemplate = customTitleTemplate
+        self.customBodyTemplate = customBodyTemplate
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        platform = try c.decodeIfPresent(BotPlatform.self, forKey: .platform) ?? .feishu
+        webhookURL = try c.decodeIfPresent(String.self, forKey: .webhookURL) ?? ""
+        signingSecret = try c.decodeIfPresent(String.self, forKey: .signingSecret) ?? ""
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        mentionAll = try c.decodeIfPresent(Bool.self, forKey: .mentionAll) ?? false
+        mentionMobiles = try c.decodeIfPresent(String.self, forKey: .mentionMobiles) ?? ""
+        customTitleTemplate = try c.decodeIfPresent(String.self, forKey: .customTitleTemplate) ?? "📦 {appName} iOS 新版本已打包"
+        customBodyTemplate = try c.decodeIfPresent(String.self, forKey: .customBodyTemplate) ?? Self.defaultBodyTemplate
+    }
 
     var isConfigured: Bool {
         let trimmed = webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)

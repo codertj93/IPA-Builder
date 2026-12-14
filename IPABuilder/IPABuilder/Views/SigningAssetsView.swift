@@ -238,7 +238,7 @@ struct SigningAssetsView: View {
                 debouncedSearchText = ""
                 return
             }
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            try? await Task.sleep(for: .milliseconds(60))
             if !Task.isCancelled {
                 debouncedSearchText = searchText
             }

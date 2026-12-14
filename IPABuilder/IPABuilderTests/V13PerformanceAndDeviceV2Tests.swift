@@ -229,7 +229,11 @@ final class V13PerformanceAndDeviceV2Tests: XCTestCase {
         verifyHistoryGrouping(count: 3000)
     }
 
-    private func verifyHistoryGrouping(count: Int) {
+    func testHistoryGroupingWithRepeatedBuildsOfSameVersion() {
+        verifyHistoryGrouping(count: 3000, sameVersion: true)
+    }
+
+    private func verifyHistoryGrouping(count: Int, sameVersion: Bool = false) {
         let now = Date()
         let pid = UUID()
         var records: [BuildRecord] = []
@@ -245,7 +249,7 @@ final class V13PerformanceAndDeviceV2Tests: XCTestCase {
                 scheme: "PerfApp",
                 configuration: "Release",
                 packagingType: .adHoc,
-                version: "2.\(i / 20).\(i % 10)",
+                version: sameVersion ? "1.0" : "2.\(i / 20).\(i % 10)",
                 buildNumber: "\(i + 1)",
                 gitBranch: "main",
                 changelog: "",
@@ -261,6 +265,10 @@ final class V13PerformanceAndDeviceV2Tests: XCTestCase {
         let elapsed = CFAbsoluteTimeGetCurrent() - t0
         XCTAssertFalse(byDate.isEmpty)
         XCTAssertFalse(byVer.isEmpty)
+        if sameVersion {
+            XCTAssertEqual(byVer.count, 1)
+            XCTAssertEqual(byVer.first?.records.map(\.id), records.map(\.id))
+        }
         XCTAssertLessThan(elapsed, 0.5, "\(count) 条历史记录分组排序应在 500ms 内完成，实际耗时 \(elapsed)s")
     }
 
@@ -654,11 +662,20 @@ final class V13PerformanceAndDeviceV2Tests: XCTestCase {
         let detailStd = NSSize(width: 1040, height: 800)
         let detailNarrow = NSSize(width: 820, height: 720)
 
-        // 最小窗口容易被侧栏和工具栏挤压，单独覆盖每个页签的两套主题。
+        // 空态与满载使用独立数据源，避免空态审计清空后续弹窗所需的工程与设备。
+        let empty = AppStore(inMemoryOnly: true)
         for tab in WorkspaceTab.allCases {
-            store.selectedTab = tab
             for mode in [AppThemeMode.light, .dark] {
                 let suffix = mode == .dark ? "dark" : "light"
+                for (source, scope) in [(store, "loaded"), (empty, "empty")] {
+                    source.selectedTab = tab
+                    source.themeMode = mode
+                    for size in [narrow, std] {
+                        render(MainWorkbenchView(store: source),
+                               name: "audit_\(scope)_\(Int(size.width))_\(tab.rawValue)_\(suffix)",
+                               mode: mode, size: size)
+                    }
+                }
                 render(MainWorkbenchView(store: store), name: "audit_min_\(tab.rawValue)_\(suffix)",
                        mode: mode, size: NSSize(width: 1060, height: 700))
             }
@@ -753,7 +770,7 @@ final class V13PerformanceAndDeviceV2Tests: XCTestCase {
         render(BuildQueueSheet(store: store), name: "audit_25_sheet_queue_light", mode: .light, size: NSSize(width: 640, height: 500))
         render(CrashSymbolicatorSheet(store: store), name: "audit_26_sheet_crash_dark", mode: .dark, size: NSSize(width: 860, height: 640))
         render(TeamSigningVaultSheet(store: store), name: "audit_27_sheet_vault_light", mode: .light, size: NSSize(width: 560, height: 460))
-        render(VaultPruneSheet(store: store), name: "audit_29_sheet_prune_dark", mode: .dark, size: NSSize(width: 500, height: 420))
+        render(VaultPruneSheet(store: store), name: "audit_29_sheet_prune_dark", mode: .dark, size: NSSize(width: 500, height: 590))
         render(IPAResignWorkbenchView(store: store, installTarget: .constant(nil)), name: "audit_30_ipa_resign_dark", mode: .dark, size: detailStd)
     }
 

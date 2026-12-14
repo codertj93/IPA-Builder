@@ -6,6 +6,8 @@ struct VaultPruneSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedPolicy: VaultPrunePolicy = .keepLatestPerProject(1)
+    @State private var didLoadPolicies = false
+    @State private var previews: [VaultPrunePolicy: VaultPrunePreview] = [:]
     @State private var alsoDeleteFiles: Bool = true
 
     private let policies: [VaultPrunePolicy] = [
@@ -17,14 +19,34 @@ struct VaultPruneSheet: View {
     ]
 
     var body: some View {
-        let preview = store.previewVaultPrune(policy: selectedPolicy)
+        Group {
+            if let preview = previews[selectedPolicy] {
+                content(preview)
+            } else {
+                ProgressView("正在核对产物…").frame(width: 500, height: 480)
+            }
+        }
+        .task(id: store.buildHistory) {
+            previews = [:]
+            let result = await store.vaultPreviews(for: policies)
+            guard !Task.isCancelled else { return }
+            // 打包完成可能更新历史，不能在用户确认删除前自动切换清理范围。
+            if !didLoadPolicies {
+                selectedPolicy = policies.first { (result[$0]?.count ?? 0) > 0 } ?? selectedPolicy
+                didLoadPolicies = true
+            }
+            previews = result
+        }
+    }
+
+    private func content(_ preview: VaultPrunePreview) -> some View {
         let reclaimStr = FormatHelper.bytes(preview.reclaimableBytes)
         let targetCount = selectedPolicy == .orphanedSandboxFilesOnly
             ? preview.orphanFilesToRemove.count
             : preview.recordsToRemove.count
         let canPrune = targetCount > 0
 
-        VStack(alignment: .leading, spacing: 15) {
+        return VStack(alignment: .leading, spacing: 15) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("智能清理沙盒产物库")
                     .font(AppFont.pageTitle)
@@ -42,10 +64,9 @@ struct VaultPruneSheet: View {
 
                 ForEach(policies, id: \.self) { policy in
                     let isSelected = selectedPolicy == policy
-                    let pPreview = store.previewVaultPrune(policy: policy)
-                    let pCount = policy == .orphanedSandboxFilesOnly
-                        ? pPreview.orphanFilesToRemove.count
-                        : pPreview.recordsToRemove.count
+                    let pPreview = previews[policy]
+                    let pCount = pPreview?.count ?? 0
+                    let bytes = pPreview?.reclaimableBytes ?? 0
                     Button {
                         selectedPolicy = policy
                     } label: {
@@ -56,7 +77,7 @@ struct VaultPruneSheet: View {
                                 .font(AppFont.bodyMedium)
                             Spacer()
                             if pCount > 0 {
-                                let sizeNote = pPreview.reclaimableBytes > 0 ? " · \(FormatHelper.bytes(pPreview.reclaimableBytes))" : ""
+                                let sizeNote = bytes > 0 ? " · \(FormatHelper.bytes(bytes))" : ""
                                 let unit = policy == .orphanedSandboxFilesOnly ? "个文件" : "条"
                                 Text("可清理 \(pCount) \(unit)\(sizeNote)")
                                     .font(AppFont.caption)
@@ -79,8 +100,8 @@ struct VaultPruneSheet: View {
                 }
             }
 
-            if selectedPolicy != .orphanedSandboxFilesOnly {
-                Toggle("同时删除沙盒目录中的 .ipa 与 .dSYM.zip 文件", isOn: $alsoDeleteFiles)
+            if selectedPolicy != .orphanedSandboxFilesOnly && !preview.fileSizes.isEmpty {
+                Toggle("同时删除未被保留记录引用的 IPA 与 dSYM 压缩包", isOn: $alsoDeleteFiles)
                     .toggleStyle(.checkbox)
                     .font(AppFont.body)
             }
@@ -96,7 +117,7 @@ struct VaultPruneSheet: View {
                     Text("将彻底删除 \(targetCount) 个未关联历史记录的孤立沙盒文件，释放约 \(reclaimStr) 磁盘空间。")
                         .font(AppFont.bodyMedium)
                 } else {
-                    Text("预计移除 \(targetCount) 条历史记录" + (alsoDeleteFiles && preview.reclaimableBytes > 0 ? "，释放约 \(reclaimStr) 磁盘空间。" : "（保留沙盒文件）。"))
+                    Text("预计移除 \(targetCount) 条历史记录" + (alsoDeleteFiles && !preview.fileSizes.isEmpty ? "，释放约 \(reclaimStr) 磁盘空间。" : "，不删除文件。"))
                         .font(AppFont.bodyMedium)
                 }
                 Spacer()
@@ -116,7 +137,7 @@ struct VaultPruneSheet: View {
                     .keyboardShortcut(.cancelAction)
                 if canPrune {
                     Button(role: .destructive) {
-                        store.pruneVault(policy: selectedPolicy, deleteFiles: selectedPolicy == .orphanedSandboxFilesOnly ? true : alsoDeleteFiles)
+                        store.pruneVault(policy: selectedPolicy, deleteFiles: selectedPolicy == .orphanedSandboxFilesOnly ? true : alsoDeleteFiles, confirmed: preview)
                         dismiss()
                     } label: {
                         let suffix = ((selectedPolicy == .orphanedSandboxFilesOnly || alsoDeleteFiles) && preview.reclaimableBytes > 0)
@@ -139,14 +160,5 @@ struct VaultPruneSheet: View {
         .frame(width: 500)
         .environment(\.colorScheme, store.resolvedColorScheme)
         .preferredColorScheme(store.resolvedColorScheme)
-        .onAppear {
-            // 智能默认选中首个「确实有可清理内容」的策略，避免一打开就落在 0 项死胡同
-            if let actionable = policies.first(where: { policy in
-                let p = store.previewVaultPrune(policy: policy)
-                return policy == .orphanedSandboxFilesOnly ? !p.orphanFilesToRemove.isEmpty : !p.recordsToRemove.isEmpty
-            }) {
-                selectedPolicy = actionable
-            }
-        }
     }
 }

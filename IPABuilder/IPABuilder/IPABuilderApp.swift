@@ -3,7 +3,14 @@ import AppKit
 
 @main
 struct IPABuilderApp: App {
+    #if DEBUG
+    // 宿主测试与界面自动化不能读取用户工程或启动真实设备扫描。
+    @State private var store = AppStore(inMemoryOnly:
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ||
+        ProcessInfo.processInfo.arguments.contains("--isolated-ui-test"))
+    #else
     @State private var store = AppStore()
+    #endif
 
     init() {
         AppTypography.registerBundledFonts()

@@ -21,18 +21,12 @@ struct BuildWorkbenchView: View {
     let project: IOSProjectRecord
     @Environment(\.colorScheme) private var colorScheme
 
-    @State private var logFilterOnlyIssues = false
-    @State private var logAutoScroll = true
-    @State private var logSearchQuery = ""
-    @State private var debouncedLogSearchQuery = ""
     @State private var showAllSchemesInPicker = false
     @State private var showSavePresetSheet = false
     @State private var newPresetName = ""
     @State private var installTarget: DeviceInstallTarget? = nil
     @State private var qrPreviewURL: String? = nil
     @State private var showBranchSwitcher = false
-    @State private var highlightedErrorIndex: Int = -1
-    @State private var scrollTargetLogID: UUID? = nil
 
     private var scan: ProjectScanResult? { project.lastScan }
     private var readiness: BuildReadinessReport { store.readinessReport(for: project) }
@@ -97,19 +91,13 @@ struct BuildWorkbenchView: View {
         }
         .sheet(isPresented: $store.showReadinessBlockerSheet) {
             readinessBlockerSheet
-        }
-        .task(id: logSearchQuery) {
-            if logSearchQuery.isEmpty {
-                debouncedLogSearchQuery = ""
-                return
-            }
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            if !Task.isCancelled {
-                debouncedLogSearchQuery = logSearchQuery
-            }
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
         }
         .sheet(isPresented: $showSavePresetSheet) {
             savePresetSheet
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
         }
         .sheet(item: $installTarget) { target in
             DeviceInstallSheet(store: store, target: target)
@@ -140,10 +128,13 @@ struct BuildWorkbenchView: View {
                         }
                         Button("关闭") { qrPreviewURL = nil }
                             .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.cancelAction)
                     }
                 }
                 .padding(24)
                 .frame(width: 340)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
             }
         }
     }
@@ -2075,10 +2066,133 @@ struct BuildWorkbenchView: View {
         .frame(maxWidth: .infinity)
     }
 
-    // MARK: - Live Terminal Log Console
-
     private var logConsoleCard: some View {
-        SurfaceCard(padding: 0) {
+        BuildLogConsole(store: store, scheme: project.selectedScheme,
+                        isBuildContextForCurrentProject: isBuildContextForCurrentProject)
+            .id(project.id)
+    }
+
+    // MARK: - Pre-Flight Readiness Blocker Sheet
+
+    private var readinessBlockerSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.system(size: 28))
+                    .foregroundStyle(.red)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("当前配置暂不具备打包能力")
+                        .font(AppFont.pageTitle)
+                    Text("请先解决以下阻断项，确保打包流程可靠执行。")
+                        .font(AppFont.secondary)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(readiness.blockers) { item in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Image(systemName: "xmark.octagon.fill")
+                                    .foregroundStyle(.red)
+                                Text(item.title)
+                                    .font(AppFont.bodySemibold)
+                                Spacer()
+                                if let action = item.quickAction {
+                                    Button(quickActionTitle(action)) {
+                                        store.performQuickAction(action, for: project.id)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+                            }
+                            Text(item.detail)
+                                .font(AppFont.secondary)
+                                .foregroundStyle(.secondary)
+                            if let suggestion = item.suggestion {
+                                Text("建议方案：\(suggestion)")
+                                    .font(AppFont.caption)
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                        .padding(12)
+                        .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                                .strokeBorder(Color.red.opacity(0.20), lineWidth: AppStroke.hairline)
+                        )
+                    }
+                }
+            }
+            .frame(maxHeight: 300)
+
+            Divider()
+
+            HStack {
+                Button {
+                    store.importProvisioningProfile(for: project.id)
+                    store.showReadinessBlockerSheet = false
+                } label: {
+                    Label("导入 .mobileprovision", systemImage: "square.and.arrow.down")
+                }
+                .buttonStyle(.bordered)
+
+                Spacer()
+
+                Button("我知道了") {
+                    store.showReadinessBlockerSheet = false
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 540)
+    }
+
+    private func quickActionTitle(_ action: ReadinessQuickAction) -> String {
+        switch action {
+        case .podInstall: return "一键 pod install"
+        case .flutterPubGet: return "运行 flutter pub get"
+        case .nodeInstall: return "安装 JS 依赖"
+        case .switchToManualSigning: return "切换手动签名"
+        case .switchToSupportedPackagingType: return "切回可用类型"
+        case .importProvisioningProfile: return "导入描述文件"
+        case .openInXcode: return "打开 Xcode"
+        case .rescan: return "重新扫描"
+        }
+    }
+}
+
+
+/// 高频日志更新和搜索输入仅触发控制台重算，避免重复构建整个打包表单。
+private struct BuildLogConsole: View {
+    let store: AppStore
+    let scheme: String
+    let isBuildContextForCurrentProject: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var logFilterOnlyIssues = false
+    @State private var logAutoScroll = true
+    @State private var logSearchQuery = ""
+    @State private var debouncedLogSearchQuery = ""
+    @State private var highlightedErrorIndex: Int = -1
+    @State private var scrollTargetLogID: UUID? = nil
+
+    private var filteredLogs: [BuildLogLine] {
+        guard isBuildContextForCurrentProject else { return [] }
+        return store.logStore.filteredLines(
+            onlyErrorsAndWarnings: logFilterOnlyIssues,
+            searchText: debouncedLogSearchQuery
+        )
+    }
+
+    var body: some View {
+        let filteredLogs = self.filteredLogs
+        let errorIDs = filteredLogs.compactMap { $0.level == .error ? $0.id : nil }
+        return SurfaceCard(padding: 0) {
             VStack(spacing: 0) {
                 // 专业 IDE 级两行自适应日志控制台头部
                 VStack(spacing: 9) {
@@ -2096,12 +2210,11 @@ struct BuildWorkbenchView: View {
                             .background(Color.primary.opacity(0.06), in: Capsule())
                             .fixedSize()
 
-                        let errorIDs = filteredLogs.filter { $0.level == .error }.map(\.id)
                         if !errorIDs.isEmpty {
                             HStack(spacing: 3) {
                                 Button {
                                     logAutoScroll = false
-                                    let prev = highlightedErrorIndex <= 0 ? (errorIDs.count - 1) : (highlightedErrorIndex - 1)
+                                    let prev = highlightedErrorIndex <= 0 || highlightedErrorIndex >= errorIDs.count ? (errorIDs.count - 1) : (highlightedErrorIndex - 1)
                                     highlightedErrorIndex = prev
                                     scrollTargetLogID = errorIDs[prev]
                                 } label: {
@@ -2139,15 +2252,15 @@ struct BuildWorkbenchView: View {
                         Spacer(minLength: 6)
 
                         HStack(spacing: 4) {
-                            logHeaderIconButton(icon: "doc.on.doc", help: "复制完整构建日志", disabled: store.logStore.lines.isEmpty) {
+                            logHeaderIconButton(icon: "doc.on.doc", help: "复制完整构建日志", disabled: !isBuildContextForCurrentProject || store.logStore.lines.isEmpty) {
                                 ClipboardHelper.copy(store.logStore.joinedPlainText())
                                 store.showToast("已复制完整构建日志")
                             }
-                            logHeaderIconButton(icon: "square.and.arrow.down", help: "导出构建日志为文件", disabled: store.logStore.lines.isEmpty) {
-                                let name = "\(project.selectedScheme.isEmpty ? "IPABuilder" : project.selectedScheme)_build.log"
+                            logHeaderIconButton(icon: "square.and.arrow.down", help: "导出构建日志为文件", disabled: !isBuildContextForCurrentProject || store.logStore.lines.isEmpty) {
+                                let name = "\(scheme.isEmpty ? "IPABuilder" : scheme)_build.log"
                                 store.exportBuildLogs(defaultName: name, content: store.logStore.joinedPlainText())
                             }
-                            logHeaderIconButton(icon: "trash", help: "清空控制台日志", disabled: store.logStore.lines.isEmpty) {
+                            logHeaderIconButton(icon: "trash", help: "清空控制台日志", disabled: !isBuildContextForCurrentProject || store.logStore.lines.isEmpty) {
                                 store.logStore.clear()
                             }
                         }
@@ -2262,17 +2375,26 @@ struct BuildWorkbenchView: View {
                         ? Color.white.opacity(store.backdropStyle.usesGlassSurface ? 0.66 : 0.88)
                         : Color(nsColor: .textBackgroundColor).opacity(store.backdropStyle.usesGlassSurface ? 0.48 : 0.68)
                 )
-                .onChange(of: store.logStore.revision) { _, _ in
-                    if store.logStore.lines.isEmpty {
-                        highlightedErrorIndex = -1
-                        scrollTargetLogID = nil
-                    }
+                .onChange(of: errorIDs) { _, ids in
+                    guard let target = scrollTargetLogID else { return }
+                    highlightedErrorIndex = ids.firstIndex(of: target) ?? -1
+                    if highlightedErrorIndex == -1 { scrollTargetLogID = nil }
                 }
             }
             // 日志内容区是直角矩形背景，必须裁成卡片圆角，否则四个直角会溢出卡片边界形成灰白毛边。
             .clipShape(RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: logSearchQuery) {
+            if logSearchQuery.isEmpty {
+                debouncedLogSearchQuery = ""
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(60))
+            if !Task.isCancelled {
+                debouncedLogSearchQuery = logSearchQuery
+            }
+        }
     }
 
     private func logHeaderIconButton(
@@ -2295,107 +2417,5 @@ struct BuildWorkbenchView: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .help(help)
-    }
-
-    // MARK: - Pre-Flight Readiness Blocker Sheet
-
-    private var readinessBlockerSheet: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                Image(systemName: "exclamationmark.shield.fill")
-                    .font(.system(size: 28))
-                    .foregroundStyle(.red)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("当前配置暂不具备打包能力")
-                        .font(AppFont.pageTitle)
-                    Text("请先解决以下阻断项，确保打包流程可靠执行。")
-                        .font(AppFont.secondary)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Divider()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(readiness.blockers) { item in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Image(systemName: "xmark.octagon.fill")
-                                    .foregroundStyle(.red)
-                                Text(item.title)
-                                    .font(AppFont.bodySemibold)
-                                Spacer()
-                                if let action = item.quickAction {
-                                    Button(quickActionTitle(action)) {
-                                        store.performQuickAction(action, for: project.id)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-                                }
-                            }
-                            Text(item.detail)
-                                .font(AppFont.secondary)
-                                .foregroundStyle(.secondary)
-                            if let suggestion = item.suggestion {
-                                Text("建议方案：\(suggestion)")
-                                    .font(AppFont.caption)
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                        }
-                        .padding(12)
-                        .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
-                                .strokeBorder(Color.red.opacity(0.20), lineWidth: AppStroke.hairline)
-                        )
-                    }
-                }
-            }
-            .frame(maxHeight: 300)
-
-            Divider()
-
-            HStack {
-                Button {
-                    store.importProvisioningProfile(for: project.id)
-                    store.showReadinessBlockerSheet = false
-                } label: {
-                    Label("导入 .mobileprovision", systemImage: "square.and.arrow.down")
-                }
-                .buttonStyle(.bordered)
-
-                Spacer()
-
-                Button("我知道了") {
-                    store.showReadinessBlockerSheet = false
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(22)
-        .frame(width: 540)
-    }
-
-    private var filteredLogs: [BuildLogLine] {
-        guard isBuildContextForCurrentProject else { return [] }
-        return store.logStore.filteredLines(
-            onlyErrorsAndWarnings: logFilterOnlyIssues,
-            searchText: debouncedLogSearchQuery
-        )
-    }
-
-    private func quickActionTitle(_ action: ReadinessQuickAction) -> String {
-        switch action {
-        case .podInstall: return "一键 pod install"
-        case .flutterPubGet: return "运行 flutter pub get"
-        case .nodeInstall: return "安装 JS 依赖"
-        case .switchToManualSigning: return "切换手动签名"
-        case .switchToSupportedPackagingType: return "切回可用类型"
-        case .importProvisioningProfile: return "导入描述文件"
-        case .openInXcode: return "打开 Xcode"
-        case .rescan: return "重新扫描"
-        }
     }
 }

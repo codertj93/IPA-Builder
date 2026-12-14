@@ -367,7 +367,20 @@ private struct SidebarNavigationSection: View {
     }
 
     private func sidebarNavItem(tab: WorkspaceTab, isProjectScoped: Bool) -> some View {
-        let isSelected = store.selectedTab == tab
+        SidebarNavigationRow(store: store, tab: tab, isSelected: store.selectedTab == tab,
+                             isProjectScoped: isProjectScoped)
+    }
+}
+
+/// 徽标状态只由所属行订阅，日志进度和 USB 刷新无需重算整组导航。
+private struct SidebarNavigationRow: View {
+    let store: AppStore
+    let tab: WorkspaceTab
+    let isSelected: Bool
+    let isProjectScoped: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
         let hasProject = store.selectedProject != nil
         let isMuted = isProjectScoped && !hasProject && tab != .history
 
@@ -439,7 +452,9 @@ private struct SidebarNavigationSection: View {
                             .background(Color.orange.opacity(0.90), in: Capsule())
                     }
                 } else if tab == .history {
-                    let count = store.historyForSelectedProject().count
+                    let count = store.selectedProjectID.map { id in
+                        store.buildHistory.lazy.filter { $0.projectID == id }.count
+                    } ?? store.buildHistory.count
                     if count > 0 {
                         Text("\(count)")
                             .font(AppFont.code(11.5, weight: .medium))
@@ -455,6 +470,7 @@ private struct SidebarNavigationSection: View {
                         let needsAttentionCount = onlineDevices.filter {
                             $0.effectiveConnectionState == .usbNeedsTrust
                                 || $0.effectiveConnectionState == .usbLocked
+                                || $0.effectiveConnectionState == .usbUnverified
                                 || $0.developerModeDisabled
                         }.count
                         let hasReadyCoreDevice = onlineDevices.contains { $0.supportsCoreDeviceCommands }
@@ -463,7 +479,7 @@ private struct SidebarNavigationSection: View {
                             : (hasReadyCoreDevice ? .green : .blue)
                         let helpText: String = {
                             if needsAttentionCount > 0 {
-                                return "当前有 \(onlineCount) 台真机在线（其中 \(needsAttentionCount) 台需解锁、信任或开启开发者模式）"
+                                return "当前有 \(onlineCount) 台真机在线（其中 \(needsAttentionCount) 台需检查连接、解锁、信任或开启开发者模式）"
                             }
                             if !hasReadyCoreDevice {
                                 return "当前有 \(onlineCount) 台传统 USB 真机在线（可观看实况与保存画面）"
@@ -519,6 +535,7 @@ private struct SidebarNavigationSection: View {
             .hoverHighlight(cornerRadius: 9, isSelected: false, accent: store.accentPalette.color)
             .contentShape(Rectangle())
         }
+        .accessibilityIdentifier("workspace.\(tab.rawValue)")
         .buttonStyle(.plain)
     }
 }

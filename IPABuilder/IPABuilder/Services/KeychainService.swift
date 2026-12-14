@@ -57,7 +57,8 @@ nonisolated enum KeychainService {
         }
 
         // 仅在必要时做一次性旧版 Keychain 平滑迁移，迁移完成后立即落盘到 AES-256-GCM 加密库，永不再弹窗
-        if allowLegacyKeychainMigration, let legacy = loadLegacyKeychainSecretsMap() {
+        if allowLegacyKeychainMigration, !FileManager.default.fileExists(atPath: targetURL.path),
+           let legacy = loadLegacyKeychainSecretsMap() {
             _ = saveSecretsMap(legacy, vaultURL: targetURL)
             return legacy
         }

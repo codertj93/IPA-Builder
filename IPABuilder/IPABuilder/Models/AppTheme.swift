@@ -74,11 +74,13 @@ enum AppThemeMode: String, CaseIterable, Identifiable, Codable, Sendable {
     func applyToApplication() {
         guard let app = NSApp else { return }
         let targetAppearance = self.targetNSAppearance
-        app.appearance = targetAppearance
+        if app.appearance?.name != targetAppearance?.name {
+            app.appearance = targetAppearance
+        }
         Self.applyAppearanceToAllWindows(app: app, targetAppearance: targetAppearance)
         // macOS 26/27 Liquid Glass NSToolbar 会在下一帧懒合成标题栏图层，补一帧主线程重绘彻底杜绝白底白字残留
         DispatchQueue.main.async {
-            guard let appNow = NSApp else { return }
+            guard let appNow = NSApp, appNow.appearance?.name == targetAppearance?.name else { return }
             Self.applyAppearanceToAllWindows(app: appNow, targetAppearance: targetAppearance)
         }
     }

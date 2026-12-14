@@ -179,7 +179,7 @@ nonisolated enum DeviceHubService {
         defer { try? FileManager.default.removeItem(at: tmp) }
         let res = await ShellRunner.run(
             executable: "/usr/bin/xcrun",
-            arguments: ["devicectl", "device", "info", "lockState", "--device", device.identifier, "--json-output", tmp.path]
+            arguments: ["devicectl", "device", "info", "lockState", "--device", device.identifier, "--timeout", "6", "--json-output", tmp.path]
         )
         guard res.succeeded, let data = try? Data(contentsOf: tmp) else { return nil }
         return parseLockStateJSON(data)

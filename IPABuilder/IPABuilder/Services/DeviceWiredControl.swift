@@ -7,6 +7,7 @@ extension ConnectedIOSDevice {
         guard supportsLiveStream else { return "请用 USB 数据线连接手机并保持解锁。" }
         switch effectiveConnectionState {
         case .usbNeedsTrust: return "请解锁手机，点「信任此电脑」，然后刷新设备。"
+        case .usbUnverified: return "管理通道状态未确认，请保持 USB 连接并重新检测。"
         case .usbLocked: return "请解锁手机，保持 USB 连接并刷新设备。"
         case .legacyUSBConnected:
             return "当前是传统 USB 连接，可以观看实况、保存画面和全屏查看。IPA 助手需要 iOS 17 或更高版本及可用的设备管理通道。更换签名无法解决此限制。"
@@ -30,8 +31,6 @@ final class DeviceWiredControl: DeviceInputChannel {
     private(set) var progress = "正在检查手机"
     private(set) var busy = false
     private(set) var targetID: String?
-    /// 非致命的交互提示（例如发送文本时手机端未聚焦输入框），不中断操控会话。
-    private(set) var lastNotice: String?
     @ObservationIgnored private var process: Process?
     @ObservationIgnored private var drainingProcess: Process?
     @ObservationIgnored private var drainWatchdog: Task<Void, Never>?
@@ -71,7 +70,6 @@ final class DeviceWiredControl: DeviceInputChannel {
         var endY: Double?
         var duration: Double?
         var aspect: Double?
-        var text: String?
     }
 
     /// 仅允许与当前设备和独立运行器同时匹配的本地开发描述文件。
@@ -184,11 +182,8 @@ final class DeviceWiredControl: DeviceInputChannel {
                         self.phase = .needsInstall(team: team, updating: event.message == "update")
                         return
                     case "ready":
-                        self.lastNotice = nil
                         self.phase = .active
                         self.scheduleIdleStop()
-                    case "notice":
-                        self.lastNotice = event.message
                     case "ack":
                         self.awaitingDrag = false
                         self.busy = false
@@ -224,15 +219,6 @@ final class DeviceWiredControl: DeviceInputChannel {
             scheduleIdleStop()
             // 等待回执时先记录手势，只有松手前已收到回执的拖动可以继续。
             origin = (point, size, .now, busy)
-        case .home:
-            guard !busy, origin == nil else { return }
-            send(Gesture(action: "home"))
-        case let .systemButton(button):
-            guard !busy, origin == nil else { return }
-            send(Gesture(action: button.rawValue))
-        case let .text(value):
-            guard !busy, origin == nil, !value.isEmpty else { return }
-            send(Gesture(action: "text", text: value))
         case let .scroll(start, end, size, duration):
             guard !busy, origin == nil, size.height > 0 else { return }
             send(Gesture(
@@ -265,7 +251,6 @@ final class DeviceWiredControl: DeviceInputChannel {
         guard let input else { return }
         do {
             scheduleIdleStop()
-            lastNotice = nil
             awaitingDrag = gesture.action == "drag"
             busy = true
             try input.write(contentsOf: JSONEncoder().encode(gesture) + Data([10]))
@@ -318,7 +303,6 @@ final class DeviceWiredControl: DeviceInputChannel {
         process = nil
         origin = nil
         targetID = nil
-        lastNotice = nil
         awaitingDrag = false
         busy = false
         phase = .idle

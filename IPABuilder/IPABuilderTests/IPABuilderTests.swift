@@ -870,10 +870,32 @@ final class IPABuilderTests: XCTestCase {
         let orphanPreview = store.previewVaultPrune(policy: .orphanedSandboxFilesOnly, customVaultRoot: tempDir.path)
         XCTAssertEqual(orphanPreview.orphanFilesToRemove.count, 1)
         XCTAssertEqual(orphanPreview.reclaimableBytes, 3072)
+        XCTAssertEqual(store.previewVaultPrune(policy: .orphanedSandboxFilesOnly).count, 0)
+        let retained = store.pruneVault(policy: .orphanedSandboxFilesOnly, deleteFiles: false, customVaultRoot: tempDir.path)
+        XCTAssertEqual(retained.removedCount, 0)
+        XCTAssertTrue(fm.fileExists(atPath: orphanIPA))
         let orphanRes = store.pruneVault(policy: .orphanedSandboxFilesOnly, deleteFiles: true, customVaultRoot: tempDir.path)
         XCTAssertEqual(orphanRes.removedCount, 1)
         XCTAssertFalse(fm.fileExists(atPath: orphanIPA))
         XCTAssertTrue(fm.fileExists(atPath: ipaA2), "孤立文件清理绝不能误删仍被历史记录引用的 IPA")
+
+        // 同路径的旧记录与保留记录共享文件，移除旧记录不应影响可安装产物。
+        store.buildHistory.append(makeRec(proj: projA, status: .failed, ipa: ipaB1))
+        let shared = store.previewVaultPrune(policy: .failedAndCancelledOnly)
+        XCTAssertEqual(shared.reclaimableBytes, 0)
+        XCTAssertEqual(store.pruneVault(policy: .failedAndCancelledOnly, confirmed: shared).removedCount, 1)
+        XCTAssertTrue(fm.fileExists(atPath: ipaB1))
+
+        // 预览后新增的文件不在确认范围内，即使同样符合清理策略也不能删除。
+        let stale = store.previewVaultPrune(policy: .orphanedSandboxFilesOnly, customVaultRoot: tempDir.path)
+        let added = try makeTempFile("New.ipa", size: 32)
+        let changed = store.pruneVault(policy: .orphanedSandboxFilesOnly, customVaultRoot: tempDir.path, confirmed: stale)
+        XCTAssertEqual(changed.removedCount, 0)
+        XCTAssertTrue(fm.fileExists(atPath: added))
+        let folder = tempDir.appendingPathComponent("Folder.ipa")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        let files = store.previewVaultPrune(policy: .orphanedSandboxFilesOnly, customVaultRoot: tempDir.path)
+        XCTAssertEqual(files.orphanFilesToRemove, [added])
     }
 
     @MainActor
@@ -2847,6 +2869,225 @@ final class IPABuilderTests: XCTestCase {
     }
 
     @MainActor
+    func testFailedVaultWriteKeepsStateRedactedAndRetryable() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = AppStore(storageDirectory: directory)
+        var profile = store.addDistributionProfile(platform: .pgyer)
+        let state = directory.appendingPathComponent("state.json")
+        let vault = directory.appendingPathComponent(".secrets.vault")
+        let original = try Data(contentsOf: state)
+        try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: false)
+        profile.pgyerAPIKey = UUID().uuidString
+        store.updateDistributionProfile(profile)
+        XCTAssertEqual(try Data(contentsOf: state), original)
+        try FileManager.default.removeItem(at: vault)
+        store.flushPendingPersist()
+        XCTAssertNil(try Data(contentsOf: state).range(of: Data(profile.pgyerAPIKey.utf8)))
+        XCTAssertEqual(AppStore(storageDirectory: directory).distributionProfiles.first?.pgyerAPIKey, profile.pgyerAPIKey)
+    }
+
+    /// 模拟从 v1.3.0 隔离副本无损升级至 v1.4.0：验证脱敏 state.json 与 AES-256-GCM 保险箱字段完整恢复且重新保存无破坏。
+    @MainActor
+    func testUpgradeFromV13PersistedStateAndVaultIsLossless() throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent("ipabuilder-v13-upgrade-\(UUID().uuidString)")
+        defer { try? files.removeItem(at: directory) }
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        let projectID = UUID()
+        let distID = UUID()
+        let botID = UUID()
+        let dsymID = UUID()
+        let historyID = UUID()
+        let stateURL = directory.appendingPathComponent("state.json")
+        let vaultURL = directory.appendingPathComponent(".secrets.vault")
+
+        let legacyV13StateJSON = """
+        {
+          "projects": [
+            {
+              "id": "\(projectID.uuidString)",
+              "name": "UpgradeDemoApp",
+              "rootPath": "/tmp/ipabuilder-demo-upgrade",
+              "selectedScheme": "UpgradeDemoApp",
+              "selectedConfiguration": "Release",
+              "selectedPackagingType": "adHoc",
+              "signingMode": "automatic"
+            }
+          ],
+          "distributionProfiles": [
+            {
+              "id": "\(distID.uuidString)",
+              "name": "Pgyer Internal",
+              "platform": "pgyer",
+              "isEnabled": true,
+              "pgyerAPIKey": ""
+            }
+          ],
+          "botConfigs": [
+            {
+              "id": "\(botID.uuidString)",
+              "name": "QA Feishu",
+              "platform": "feishu",
+              "isEnabled": true,
+              "webhookURL": "https://example.invalid/hook/v13",
+              "signingSecret": ""
+            }
+          ],
+          "emailConfigs": [],
+          "dsymUploadConfigs": [
+            {
+              "id": "\(dsymID.uuidString)",
+              "name": "Bugly Demo",
+              "platform": "bugly",
+              "isEnabled": true,
+              "boundProjectID": "\(projectID.uuidString)",
+              "boundBundleID": "com.example.upgradedemo",
+              "buglyAppID": "900012345",
+              "buglyAppKey": ""
+            }
+          ],
+          "buildHistory": [
+            {
+              "id": "\(historyID.uuidString)",
+              "projectID": "\(projectID.uuidString)",
+              "projectName": "UpgradeDemoApp",
+              "bundleIdentifier": "com.example.upgradedemo",
+              "version": "1.3.0",
+              "buildNumber": "11",
+              "packagingType": "adHoc",
+              "scheme": "UpgradeDemoApp",
+              "configuration": "Release",
+              "gitBranch": "main",
+              "changelog": "v1.3.0 baseline",
+              "startedAt": 755740800,
+              "finishedAt": 755740860,
+              "status": "succeeded",
+              "ipaSizeBytes": 24576000
+            }
+          ],
+          "themeMode": "dark",
+          "accentPalette": "oceanBlue",
+          "backdropStyle": "studioObsidian",
+          "glassIntensity": "airy",
+          "animateBackdrop": false,
+          "showMenuBarExtra": true
+        }
+        """
+        try Data(legacyV13StateJSON.utf8).write(to: stateURL, options: .atomic)
+        let savedVault = KeychainService.saveSecretsMap([
+            "dist.\(distID.uuidString).pgyerAPIKey": "v13-pgyer-token",
+            "bot.\(botID.uuidString).signingSecret": "v13-bot-secret",
+            "dsym.\(dsymID.uuidString).buglyAppKey": "v13-bugly-key"
+        ], vaultURL: vaultURL)
+        XCTAssertTrue(savedVault)
+
+        let upgraded = AppStore(storageDirectory: directory)
+        XCTAssertEqual(upgraded.projects.count, 1)
+        XCTAssertEqual(upgraded.projects.first?.id, projectID)
+        XCTAssertEqual(upgraded.buildHistory.count, 1)
+        XCTAssertEqual(upgraded.buildHistory.first?.version, "1.3.0")
+        XCTAssertEqual(upgraded.distributionProfiles.first?.pgyerAPIKey, "v13-pgyer-token")
+        XCTAssertEqual(upgraded.botConfigs.first?.webhookURL, "https://example.invalid/hook/v13")
+        XCTAssertEqual(upgraded.botConfigs.first?.signingSecret, "v13-bot-secret")
+        XCTAssertEqual(upgraded.dsymUploadConfigs.first?.buglyAppKey, "v13-bugly-key")
+        XCTAssertEqual(upgraded.themeMode, .dark)
+        XCTAssertFalse(upgraded.animateBackdrop)
+
+        // 升级后执行一次写入，确认密文仍不落入明文 state.json 且二次重启后完整保留
+        upgraded.persist(immediately: true)
+        let rewrittenState = try Data(contentsOf: stateURL)
+        XCTAssertNil(rewrittenState.range(of: Data("v13-pgyer-token".utf8)))
+        XCTAssertNil(rewrittenState.range(of: Data("v13-bot-secret".utf8)))
+        XCTAssertNil(rewrittenState.range(of: Data("v13-bugly-key".utf8)))
+        let relaunched = AppStore(storageDirectory: directory)
+        XCTAssertEqual(relaunched.distributionProfiles.first?.pgyerAPIKey, "v13-pgyer-token")
+        XCTAssertEqual(relaunched.botConfigs.first?.signingSecret, "v13-bot-secret")
+        XCTAssertEqual(relaunched.dsymUploadConfigs.first?.buglyAppKey, "v13-bugly-key")
+        XCTAssertEqual(relaunched.buildHistory.first?.id, historyID)
+    }
+
+    /// 移除当前选中工程时必须隔离更新说明草稿，防止工程 A 的变更日志串入工程 B。
+    @MainActor
+    func testRemoveSelectedProjectIsolatesChangelogDraftFromNextProject() {
+        let store = AppStore(inMemoryOnly: true)
+        let projectA = IOSProjectRecord(rootPath: "/tmp/ipabuilder-draft-a")
+        let projectB = IOSProjectRecord(rootPath: "/tmp/ipabuilder-draft-b")
+        store.projects = [projectA, projectB]
+        store.selectedProjectID = projectB.id
+        store.changelogDraft = "B 工程专属更新说明"
+
+        store.navigate(to: .build, projectID: projectA.id)
+        store.changelogDraft = "A 工程敏感热修说明"
+        XCTAssertEqual(store.effectiveChangelog(for: projectA.id), "A 工程敏感热修说明")
+        XCTAssertEqual(store.effectiveChangelog(for: projectB.id), "B 工程专属更新说明")
+
+        store.removeProject(id: projectA.id)
+        XCTAssertEqual(store.selectedProjectID, projectB.id)
+        XCTAssertEqual(store.changelogDraft, "B 工程专属更新说明")
+        XCTAssertEqual(store.effectiveChangelog(for: projectB.id), "B 工程专属更新说明")
+
+        store.removeProject(id: projectB.id)
+        XCTAssertNil(store.selectedProjectID)
+        XCTAssertEqual(store.changelogDraft, "")
+    }
+
+    /// `ShellRunner.stream` 必须挂载空输入并及时关闭父进程写端，确保读 stdin 的子进程立即 EOF 退出而不挂死。
+    func testShellRunnerStreamHandlesNonInteractiveSubprocessAndClosesPipes() async {
+        let result = await ShellRunner.stream(
+            executable: "/bin/cat",
+            arguments: []
+        ) { _, _ in }
+        XCTAssertEqual(result.exitCode, 0)
+        XCTAssertTrue(result.stdout.isEmpty)
+    }
+
+    @MainActor
+    func testFailedStateWriteRestoresPreviousVaultAndAllowsRetry() throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: directory) }
+        let store = AppStore(storageDirectory: directory)
+        var profile = store.addDistributionProfile(platform: .pgyer)
+        profile.pgyerAPIKey = UUID().uuidString
+        store.updateDistributionProfile(profile)
+        let state = directory.appendingPathComponent("state.json")
+        let vault = directory.appendingPathComponent(".secrets.vault")
+        let original = try Data(contentsOf: vault)
+
+        // 仅阻断第二次原子写入，以验证已经替换的保险箱能恢复到上一版本。
+        try files.removeItem(at: state)
+        try files.createDirectory(at: state, withIntermediateDirectories: false)
+        profile.pgyerAPIKey = UUID().uuidString
+        store.updateDistributionProfile(profile)
+        XCTAssertEqual(try Data(contentsOf: vault), original)
+        let attributes = try files.attributesOfItem(atPath: vault.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+        try files.removeItem(at: state)
+        store.flushPendingPersist()
+        XCTAssertNil(try Data(contentsOf: state).range(of: Data(profile.pgyerAPIKey.utf8)))
+        XCTAssertEqual(AppStore(storageDirectory: directory).distributionProfiles.first?.pgyerAPIKey, profile.pgyerAPIKey)
+    }
+
+    @MainActor
+    func testInvalidStateOrVaultIsPreservedUntilRecovery() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = AppStore(storageDirectory: directory)
+        store.persist(immediately: true)
+        let state = directory.appendingPathComponent("state.json")
+        let vault = directory.appendingPathComponent(".secrets.vault")
+        let invalid = Data("invalid".utf8)
+        try invalid.write(to: vault)
+        AppStore(storageDirectory: directory).persist(immediately: true)
+        XCTAssertEqual(try Data(contentsOf: vault), invalid)
+        try invalid.write(to: state)
+        AppStore(storageDirectory: directory).persist(immediately: true)
+        XCTAssertEqual(try Data(contentsOf: state), invalid)
+    }
+
+    @MainActor
     func testPersistenceSurvivesMultipleRestartsWithSecretsAndTheme() throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ipabuilder-restart-test-\(UUID().uuidString)", isDirectory: true)
@@ -4462,18 +4703,16 @@ final class DeviceInteractionRegressionTests: XCTestCase {
         func receive(_ event: DeviceInputEvent) { events.append(event) }
     }
 
-    func testPreviewInputTracksContinuousMotionAndHome() {
+    func testPreviewInputTracksContinuousMotion() {
         let channel = InputRecorder()
         let input = DeviceInputService(channel: channel)
         let size = CGSize(width: 200, height: 400)
         input.pointer(.press, at: CGPoint(x: 100, y: 100), size: size, for: "phone")
-        input.home(for: "phone")
         input.pointer(.move, at: CGPoint(x: 50, y: 200), size: size, for: "phone")
         input.pointer(.release, at: CGPoint(x: -1, y: 410), size: size, for: "phone")
-        input.home(for: "phone")
         XCTAssertEqual(channel.events, [.press(CGPoint(x: 0.5, y: 0.25), size),
                                         .move(CGPoint(x: 0.25, y: 0.5)),
-                                        .release(CGPoint(x: 0, y: 1)), .home])
+                                        .release(CGPoint(x: 0, y: 1))])
     }
 
     func testPreviewInputCancelsStaleContactsAndRejectsPartialGestures() {
@@ -4487,7 +4726,6 @@ final class DeviceInteractionRegressionTests: XCTestCase {
         input.pointer(.release, at: .zero, size: size, for: "phone")
         input.pointer(.press, at: CGPoint(x: CGFloat.nan, y: 0), size: size, for: "phone")
         input.pointer(.press, at: CGPoint(x: -1, y: 0), size: size, for: "phone")
-        input.home(for: "other")
         XCTAssertTrue(channel.events.isEmpty)
         input.pointer(.press, at: .zero, size: size, for: "phone")
         input.pointer(.release, at: .zero, size: size, for: "other")
@@ -4517,7 +4755,7 @@ final class DeviceInteractionRegressionTests: XCTestCase {
             for dark in [false, true] {
                 let root = HStack(spacing: 0) {
                     DeviceLiveMirrorCard(device: phone, displayName: phone.name, previewStore: preview,
-                        latestScreenshot: nil, isCapturingScreenshot: false, onCaptureScreenshot: {},
+                        latestScreenshot: nil,
                         onOpenScreenshot: { _ in }, onOpenFullscreen: {}).frame(width: 300)
                     DeviceLiveMirrorFullscreenSheet(device: phone, displayName: phone.name,
                                                     privacyMode: false, previewStore: preview)
@@ -4578,7 +4816,7 @@ final class DeviceInteractionRegressionTests: XCTestCase {
         let deadline = ContinuousClock.now.advanced(by: .seconds(6))
         while !preview.isLive && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         let root = DeviceLiveMirrorCard(device: phone, displayName: phone.name, previewStore: preview,
-            latestScreenshot: nil, isCapturingScreenshot: false, onCaptureScreenshot: {},
+            latestScreenshot: nil,
             onOpenScreenshot: { _ in }, onOpenFullscreen: {}).frame(width: 300, height: 740).environment(app)
         let host = NSHostingView(rootView: root)
         host.frame = CGRect(x: 0, y: 0, width: 300, height: 740)
@@ -4610,7 +4848,7 @@ final class DeviceInteractionRegressionTests: XCTestCase {
         XCTAssertEqual(before.blueComponent, during.blueComponent, accuracy: 0.005)
         try await Task.sleep(for: .milliseconds(450))
         frames.continuation.yield(first)
-        preview.sendHome(to: phone)
+        preview.sendScroll(at: CGPoint(x: 60, y: 130), deltaX: 0, deltaY: -80, size: CGSize(width: 120, height: 260), device: phone)
         try await Task.sleep(for: .milliseconds(600))
         XCTAssertTrue(preview.isControlling, "真实操作应重置空闲时间")
         let marker = directory.appendingPathComponent("fixture.closed")
@@ -4633,6 +4871,68 @@ final class DeviceInteractionRegressionTests: XCTestCase {
         await fulfillment(of: [layoutChange], timeout: 0.05)
         preview.stop()
         XCTAssertNil(preview.frameSize)
+    }
+
+    /// 现代 USB 真机处于「状态待确认」或「已锁屏」但实况已出帧时，保存当前画面应直接落盘成功。
+    func testLiveFrameCaptureSucceedsForUnverifiedAndLockedUSBDevices() async throws {
+        let bitmap = try XCTUnwrap(CGContext(
+            data: nil, width: 80, height: 160, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        bitmap.setFillColor(red: 0.25, green: 0.55, blue: 0.85, alpha: 1)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 80, height: 160))
+        let frame = try XCTUnwrap(bitmap.makeImage())
+
+        for state in [DeviceConnectionState.usbUnverified, DeviceConnectionState.usbLocked] {
+            var phone = makeDevice(identifier: "live-save-\(state.rawValue)", name: "测试真机", isAvailableNow: true)
+            phone.connectionState = state
+            phone.transport = "wired"
+            phone.pairingState = "paired"
+            XCTAssertFalse(phone.supportsCoreDeviceCommands)
+            XCTAssertTrue(phone.supportsLiveStream)
+
+            let frames = DeviceLiveFrames.makeStream()
+            let hub = DeviceHubStore(deviceDiscovery: { [phone] })
+            hub.livePreview = DeviceLivePreviewStore(liveFrameProvider: { _ in frames.stream })
+            await hub.refreshDevices(force: true)
+            hub.livePreview.start(for: phone)
+            defer {
+                hub.livePreview.stop()
+                frames.continuation.finish()
+            }
+            frames.continuation.yield(frame)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while !hub.livePreview.isLive && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(hub.livePreview.isLive)
+
+            let (ok, message) = await hub.captureScreenshot(for: phone)
+            XCTAssertTrue(ok, "state=\(state.rawValue) 保存实况画面失败：\(message)")
+            let saved = try XCTUnwrap(hub.latestScreenshot(forDeviceID: phone.id))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: saved.filePath))
+            try? FileManager.default.removeItem(atPath: saved.filePath)
+        }
+    }
+
+    /// 任务在进入 `CaptureSessionGate.acquire()` 前已被取消时，必须立即返回 false 且不占用排队名额。
+    func testCaptureSessionGatePreCancelledTaskDoesNotStealOwnership() async {
+        let gate = CaptureSessionGate()
+        let firstAcquired = await gate.acquire()
+        XCTAssertTrue(firstAcquired)
+
+        let cancelledTask = Task { () -> Bool in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await gate.acquire()
+        }
+        let cancelledAcquired = await cancelledTask.value
+        XCTAssertFalse(cancelledAcquired)
+
+        gate.release()
+        let nextAcquired = await gate.acquire()
+        XCTAssertTrue(nextAcquired)
+        gate.release()
     }
 
     /// 前一条指令完成时，尚未松手的滑动应保留起点，已经结束的输入不得重放。
@@ -4674,7 +4974,6 @@ final class DeviceInteractionRegressionTests: XCTestCase {
         XCTAssertTrue(session.busy)
         pointer(.press, 150)
         pointer(.release, 50)
-        input.home(for: phone.physicalIdentityKey)
         pointer(.press, 150)
         try await waitUntilReady()
         pointer(.release, 50)
@@ -4743,7 +5042,7 @@ final class DeviceInteractionRegressionTests: XCTestCase {
         import threading, json, subprocess
         from unittest.mock import patch
         with tempfile.TemporaryDirectory(prefix="ipabuilder-consent-") as tmp:
-            for build in ["1", "2", bridge.HELPER_BUILD, "999"]:
+            for build in ["1", "2", "3", "4", "5", bridge.HELPER_BUILD, "999"]:
                 data = json.dumps({"result":{"apps":[dict(appInfo, bundleVersion=build)]}})
                 result = subprocess.CompletedProcess([], 0, stdout=data)
                 with patch.object(bridge.subprocess, "run", return_value=result):
@@ -4964,6 +5263,37 @@ final class DeviceInteractionRegressionTests: XCTestCase {
             device: device
         )
         XCTAssertTrue(message.contains("解锁"), "应提示解锁，实际：\(message)")
+    }
+
+    @MainActor
+    func testIdlePairedTunnelRequiresExplicitLockEvidence() async throws {
+        let serial = "000081500000000000000123"
+        let usb = USBConnectedIOSHardware(rawSerialNumber: serial, normalizedUDID: "00008150-0000000000000123",
+                                         productName: "iPhone", productID: 1, bcdDevice: 0)
+        let json = """
+        {"result":{"devices":[{"identifier":"QA-CORE","hardwareProperties":{"udid":"00008150-0000000000000123",
+        "reality":"physical","platform":"iOS","deviceType":"iPhone","marketingName":"iPhone 17"},
+        "deviceProperties":{"name":"QA Phone","bootState":"booted","osVersionNumber":"27.2.1"},
+        "connectionProperties":{"transportType":"wired","tunnelState":"disconnected","pairingState":"paired"}}]}}
+        """
+        let data = Data(json.utf8)
+        let initial = DeviceInstallService.parseDevicesJSON(data, attachedUSBDevices: [usb])
+        XCTAssertEqual(initial.first?.connectionState, .usbUnverified)
+        XCTAssertTrue(initial.first?.supportsLiveStream == true)
+        let unlocked = await DeviceInstallService.resolvePairedUSBDevices(initial) { _ in false }
+        XCTAssertEqual(unlocked.first?.connectionState, .coreDeviceReady)
+        XCTAssertNil(unlocked.first?.controlBlockReason)
+        let locked = await DeviceInstallService.resolvePairedUSBDevices(unlocked) { _ in true }
+        XCTAssertEqual(locked.first?.connectionState, .usbLocked)
+        let timeout = await DeviceInstallService.resolvePairedUSBDevices(initial) { _ in nil }
+        XCTAssertEqual(timeout.first?.connectionState, .usbUnverified)
+        XCTAssertFalse(try XCTUnwrap(timeout.first).supportsCoreDeviceCommands)
+        let offline = DeviceInstallService.parseDevicesJSON(data)
+        let untouched = await DeviceInstallService.resolvePairedUSBDevices(offline) { _ in
+            XCTFail("离线记录不允许触发设备探测")
+            return false
+        }
+        XCTAssertEqual(untouched.first?.connectionState, .offline)
     }
 
     func testControlChecksConnectionBeforeSigningOrLaunchingBridge() throws {
@@ -5532,48 +5862,34 @@ final class DeviceInteractionRegressionTests: XCTestCase {
         XCTAssertEqual(policy?.supportedDeviceFamilies, Set([1, 2]))
     }
 
-    func testDeviceInputServiceValidatesTextScrollAndSystemButtons() {
+    func testDeviceInputServiceValidatesScroll() {
         let channel = InputRecorder()
         let input = DeviceInputService(channel: channel)
         let size = CGSize(width: 240, height: 520)
 
-        input.text("", for: "phone")
-        input.text(String(repeating: "a", count: 513), for: "phone")
-        input.text("hello", for: "other")
         input.scroll(at: CGPoint(x: 120, y: 260), deltaX: 2, deltaY: 3, size: size, for: "phone")
         XCTAssertTrue(channel.events.isEmpty)
 
-        input.text("test@example.com", for: "phone")
-        input.systemButton(.appSwitcher, for: "phone")
-        input.systemButton(.volumeUp, for: "phone")
-        input.systemButton(.volumeDown, for: "phone")
         input.scroll(at: CGPoint(x: 120, y: 260), deltaX: 0, deltaY: -120, size: size, for: "phone")
 
-        XCTAssertEqual(channel.events.count, 5)
-        XCTAssertEqual(channel.events[0], .text("test@example.com"))
-        XCTAssertEqual(channel.events[1], .systemButton(.appSwitcher))
-        XCTAssertEqual(channel.events[2], .systemButton(.volumeUp))
-        XCTAssertEqual(channel.events[3], .systemButton(.volumeDown))
-        if case let .scroll(start, end, recordedSize, duration) = channel.events[4] {
+        XCTAssertEqual(channel.events.count, 1)
+        if case let .scroll(start, end, recordedSize, duration) = channel.events.first {
             XCTAssertEqual(recordedSize, size)
             XCTAssertEqual(start.x, 0.5, accuracy: 0.01)
             XCTAssertLessThan(end.y, start.y)
             XCTAssertGreaterThanOrEqual(duration, 0.14)
         } else {
-            XCTFail("应生成 scroll 事件，实际为 \(channel.events[4])")
+            XCTFail("应生成滚动事件")
         }
 
-        // 拖拽进行中禁止并发触发文本或系统键。
         input.pointer(.press, at: CGPoint(x: 60, y: 60), size: size, for: "phone")
         let countBefore = channel.events.count
-        input.text("ignored", for: "phone")
-        input.systemButton(.volumeUp, for: "phone")
         input.scroll(at: CGPoint(x: 120, y: 260), deltaX: 0, deltaY: -80, size: size, for: "phone")
         XCTAssertEqual(channel.events.count, countBefore)
         input.cancel()
     }
 
-    func testWiredControlCapturesStderrAndHandlesNewActions() async throws {
+    func testWiredControlCapturesStderrAndExitsWithoutStoppingPreview() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -5595,7 +5911,6 @@ final class DeviceInteractionRegressionTests: XCTestCase {
             XCTFail("期望失败态，实际：\(crashSession.phase)")
         }
 
-        // 验证 text / systemButton / scroll 正常经管道转发并收到回执，且 cancelActiveGesture 不中断会话。
         let okScript = directory.appendingPathComponent("ok.py")
         let fixture = """
         import sys, json, pathlib
@@ -5603,9 +5918,7 @@ final class DeviceInteractionRegressionTests: XCTestCase {
         for line in sys.stdin:
             data = json.loads(line)
             with pathlib.Path(__file__).with_suffix(".log").open("a") as out:
-                print(data["action"] + ":" + str(data.get("text", "")), file=out)
-            if data["action"] == "text":
-                print('{"state":"notice","message":"请先在手机画面中点中输入框后再发送文本"}', flush=True)
+                print(data["action"], file=out)
             print('{"state":"ack","message":""}', flush=True)
         """
         try fixture.write(to: okScript, atomically: true, encoding: .utf8)
@@ -5627,18 +5940,16 @@ final class DeviceInteractionRegressionTests: XCTestCase {
         preview.cancelActiveGesture()
         XCTAssertTrue(preview.isControlling, "失焦仅取消在途手势，不应断开操控会话")
 
-        preview.sendText("QA1234", to: phone)
-        while session.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertTrue(preview.isControlling, "软提示不应断开活跃操控会话")
-        XCTAssertEqual(session.lastNotice, "请先在手机画面中点中输入框后再发送文本")
-        preview.sendSystemButton(.appSwitcher, to: phone)
-        while session.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertNil(session.lastNotice, "下一次操作应清空上一条软提示")
         preview.sendScroll(at: CGPoint(x: 60, y: 130), deltaX: 0, deltaY: -80, size: CGSize(width: 120, height: 260), device: phone)
         while session.busy && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
 
         let log = try String(contentsOf: directory.appendingPathComponent("ok.log"), encoding: .utf8)
-        XCTAssertEqual(log.split(separator: "\n"), ["text:QA1234", "appSwitcher:", "drag:"])
+        XCTAssertEqual(log.split(separator: "\n"), ["drag"])
+        preview.stopControl()
+        XCTAssertEqual(session.phase, .idle)
+        XCTAssertFalse(preview.isControlling)
+        XCTAssertTrue(preview.isLive)
+        XCTAssertNotNil(preview.frame)
 
         LiveAudioOutput.shared.suspend()
     }
@@ -5682,7 +5993,7 @@ final class DeviceInteractionRegressionTests: XCTestCase {
             accepts.append(2)
             with conn2:
                 data = conn2.recv(4096)
-                assert json.loads(data.strip())["action"] == "text"
+                assert json.loads(data.strip())["action"] == "ping"
                 conn2.sendall(b"OK\\n")
 
         t = threading.Thread(target=serve, daemon=True)
@@ -5695,10 +6006,17 @@ final class DeviceInteractionRegressionTests: XCTestCase {
         client = bridge.PersistentClient(connect, "tok")
         try:
             assert client.send({"action": "ping"}) == "OK"
-            assert client.send({"action": "home"}) == "OK"
+            assert client.send({"action": "drag"}) == "OK"
             assert len(accepts) == 1
             time.sleep(0.05)
-            assert client.send({"action": "text", "text": "hello"}) == "OK"
+            try:
+                client.send({"action": "tap"})
+                raise AssertionError("丢失回执的输入不得重发")
+            except ConnectionError as error:
+                assert "回执中断" in str(error)
+            client.stop_if_connected()
+            assert len(accepts) == 1
+            assert client.send({"action": "ping"}) == "OK"
             assert len(accepts) == 2
         finally:
             client.close()

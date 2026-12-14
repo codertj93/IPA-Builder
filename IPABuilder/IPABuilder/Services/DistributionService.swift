@@ -424,6 +424,9 @@ nonisolated enum DistributionService {
         }
 
         let fileName = URL(fileURLWithPath: filePath).lastPathComponent
+            .replacingOccurrences(of: "\"", with: "_")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
         try writeString("--\(boundary)\r\n")
         try writeString("Content-Disposition: form-data; name=\"\(fileFieldName)\"; filename=\"\(fileName)\"\r\n")
         try writeString("Content-Type: application/octet-stream\r\n\r\n")

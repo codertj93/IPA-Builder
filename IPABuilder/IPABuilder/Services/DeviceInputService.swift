@@ -1,22 +1,12 @@
 import Foundation
 
-/// 真机快捷物理/系统操作。
-nonisolated enum DeviceSystemButton: String, Equatable, Sendable {
-    case appSwitcher
-    case volumeUp
-    case volumeDown
-}
-
 /// 预览区域的输入事件。坐标从画面左上角起算，取值范围为零到一。
 nonisolated enum DeviceInputEvent: Equatable, Sendable {
     case press(CGPoint, CGSize)
     case move(CGPoint)
     case release(CGPoint)
     case scroll(start: CGPoint, end: CGPoint, size: CGSize, duration: Double)
-    case text(String)
-    case systemButton(DeviceSystemButton)
     case cancel
-    case home
 }
 
 /// 输入通道负责确认目标设备和会话状态，不能仅凭设备声明的能力接受事件。
@@ -63,23 +53,6 @@ final class DeviceInputService {
         } else {
             channel.receive(.move(position))
         }
-    }
-
-    func home(for identity: String) {
-        guard !identity.isEmpty, contact == nil, channel.acceptsInput(for: identity) else { return }
-        channel.receive(.home)
-    }
-
-    func systemButton(_ button: DeviceSystemButton, for identity: String) {
-        guard !identity.isEmpty, contact == nil, channel.acceptsInput(for: identity) else { return }
-        channel.receive(.systemButton(button))
-    }
-
-    /// 将 Mac 键盘输入的文本转发至真机当前焦点输入框（限制单次长度避免超大负载）。
-    func text(_ value: String, for identity: String) {
-        guard !identity.isEmpty, !value.isEmpty, value.count <= 512,
-              contact == nil, channel.acceptsInput(for: identity) else { return }
-        channel.receive(.text(value))
     }
 
     /// 将 Mac 触控板/滚轮滚动映射为真机画面内的平滑滑动手势。

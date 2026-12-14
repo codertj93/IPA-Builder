@@ -105,6 +105,8 @@ struct MainWorkbenchView: View {
         .sheet(isPresented: $store.showUpdateSheet) {
             if let release = store.latestAvailableRelease {
                 UpdateAvailableSheet(release: release)
+                    .environment(\.colorScheme, store.resolvedColorScheme)
+                    .preferredColorScheme(store.resolvedColorScheme)
             }
         }
     }
@@ -204,17 +206,7 @@ private struct WorkbenchDetailColumn: View {
                 if oldTab == .distribute && newTab != .distribute {
                     NotificationCenter.default.post(name: .ipaBuilderWillLeaveDistributeTab, object: nil)
                 }
-                if newTab == .history {
-                    store.refreshHistoryFileAvailability()
-                    store.refreshManagedVaultSize()
-                } else if newTab == .ipaInspector {
-                    store.refreshHistoryFileAvailability()
-                } else if newTab == .signingAssets,
-                          store.localProvisioningProfiles.isEmpty,
-                          store.localSigningIdentities.isEmpty,
-                          !store.isLoadingSigningAssets {
-                    Task { await store.refreshSigningAssets() }
-                }
+                // 历史、签名与体检页面由各自的出现回调按需刷新，避免每次切页重复触发同类查询。
             }
             .overlay(alignment: .top) {
                 if let hud = refreshHUDContent {
@@ -406,6 +398,8 @@ private struct AppKitDetachedTabHost: NSViewRepresentable {
             tab: WorkspaceTab,
             in container: CachedTabContainerNSView
         ) {
+            pendingSync?.cancel()
+            pendingSync = nil
             if activeTab == tab,
                lastThemeMode == themeMode,
                lastResolvedScheme == resolvedScheme,
@@ -413,7 +407,6 @@ private struct AppKitDetachedTabHost: NSViewRepresentable {
                 return
             }
 
-            pendingSync?.cancel()
             let work = DispatchWorkItem { [weak self, weak container] in
                 guard let self, let container else { return }
                 self.syncAppearance(themeMode: themeMode, resolvedScheme: resolvedScheme, in: container)
@@ -470,7 +463,7 @@ private struct AppKitDetachedTabHost: NSViewRepresentable {
 
             let nextHost: NSHostingView<CachedTabRootView>
             if let cached = cachedHosts[tab] {
-                cached.appearance = targetAppearance
+                if cached.appearance?.name != targetAppearance?.name { cached.appearance = targetAppearance }
                 nextHost = cached
             } else {
                 let host = NSHostingView(rootView: CachedTabRootView(store: store, tab: tab))
@@ -481,9 +474,9 @@ private struct AppKitDetachedTabHost: NSViewRepresentable {
                 nextHost = host
             }
 
-            nextHost.frame = container.bounds
+            // 同尺寸缓存页沿用已有布局，换肤时由独立路径刷新子树。
+            if nextHost.frame != container.bounds { nextHost.frame = container.bounds }
             container.addSubview(nextHost)
-            invalidateAppKitSubtree(nextHost)
             activeTab = tab
             CATransaction.commit()
         }

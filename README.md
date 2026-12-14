@@ -6,7 +6,7 @@
 
 **原生 macOS 工艺 · 为 iOS 工程师打造的工程体检、多类型 IPA 打包与自动分发工作台**
 
-[![Download macOS](https://img.shields.io/badge/Download-macOS%20DMG%20v1.3.0-0071E3?style=flat-square&logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/releases/download/v1.3.0/IPABuilder-v1.3.0-macOS.dmg)
+[![Download macOS](https://img.shields.io/badge/Download-macOS%20DMG%20v1.4.0-0071E3?style=flat-square&logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/releases/download/v1.4.0/IPABuilder-v1.4.0-macOS.dmg)
 [![macOS 14.0+](https://img.shields.io/badge/macOS-14.0%2B%20(Universal)-10B981?style=flat-square)](https://github.com/codertj93/IPA-Builder/releases/latest)
 [![SwiftUI](https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white)](https://developer.apple.com/xcode/swiftui/)
 [![License](https://img.shields.io/badge/License-MIT-6366F1?style=flat-square)](LICENSE)
@@ -17,14 +17,14 @@
 
 ## 产品功能演示（1080p · 配乐版）
 
-https://github.com/user-attachments/assets/8e401b86-e00f-40db-9421-8a41c1a5ab26
+https://github.com/user-attachments/assets/90930d11-b890-4b6a-bdad-ea338010eefb
 
 ---
 
 ## 核心能力
 
 - **全栈工程扫描、小白 3 步向导与 Git 安全流**：自动识别原生 iOS、Flutter、React Native 工程，解析多 Target / App Extensions、生成式 `INFOPLIST_KEY_*`、依赖生态与签名状态；内置 **小白 3 步场景化打包向导（`⌘⇧W`）** 与术语白话百科，同时保留专家模式（多 Xcode 绑定、环境色标、零污染 Build 注入、内测角标水印、单测门禁、`.ipabuilder.json` 构建配方与 Git 安全切分支/代码卫士）。
-- **全页式「真机工作台」（`⌘⇧D`）、USB 原生实况与有线桌面操控**：基于原生 IOKit Apple USB 硬件热插拔实时监听（0% 空闲 CPU），内置 **USB 原生实况画面（VideoToolbox 零拷贝 + 全屏查看 + 按需 Mac 音频回放）** 与 **有线桌面操控（点按/拖动/触控板双指滚动/Mac 键盘输入/多任务与音量快捷键，iOS 17+）**；支持多机目录快切与并发批量装机、本机工程 UDID 准入矩阵与沙盒文件浏览、纯 AppKit `NSTableView` 120Hz 应用管理、截屏灯箱、`.ips` 崩溃日志、描述文件管理及一键导出 **Apple Developer Portal 设备登记表 (`.txt`)**。
+- **全页式「真机工作台」（`⌘⇧D`）、USB 原生实况与有线桌面操控**：基于原生 IOKit Apple USB 硬件热插拔实时监听（0% 空闲 CPU），内置 **USB 原生实况画面（VideoToolbox 零拷贝 + 全屏查看 + 按需 Mac 音频回放）** 与 **有线桌面操控（点按、拖动和触控板双指滚动，iOS 17+）**；支持多机目录快切与并发批量装机、本机工程 UDID 准入矩阵与沙盒文件浏览、纯 AppKit `NSTableView` 120Hz 应用管理、截屏灯箱、`.ips` 崩溃日志、描述文件管理及一键导出 **Apple Developer Portal 设备登记表 (`.txt`)**。
 - **IPA 体检仪 2.0 与深度重签名工作台（`⌘4`）**：5 页签分层深度剖析（总览 / 包体分析 / 提审与安全 / 签名与 SDK / 包内探索），支持已连接真机装机兼容预检、Treemap 体积分布、`Assets.car` 图集穿透与可量化瘦身清单、`PlugIns/*.appex` 扩展与 `PrivacyInfo.xcprivacy` 提审自检、敏感密钥防泄露扫描、`codesign --verify --strict` 验签、资产一键提取，以及支持钥匙串/临时 `.p12` 的多扩展一键重签名与直装。
 - **自动/手动签名、团队签名保险箱与资产管家（`⌘5`）**：支持 Xcode 自动托管、离线手动签名、App Store Connect 云端描述文件一键同步与 AES-256-GCM 加密 `.ipabuilder-vault` 团队签名包共享；提供 14 天临期/过期预警与一键清理。
 - **多类型打包、私有云 S3 OTA 分发与 5 平台 dSYM 上传**：支持 Development / Ad-Hoc / TestFlight / Enterprise 批量队列打包（`⌘⇧Q`）、12 类结构化构建失败诊断与 5 阶段流光流水线；支持蒲公英 / fir.im / TestFlight（含 ASC 云端状态追踪）/ **私有云 HTTPS OTA（OSS / COS / R2 / S3 SigV4 自动生成 `manifest.plist`）** / 自定义 HTTP 分发，联动 5 大群机器人与多邮箱 SMTP，并独立支持 Bugly / Firebase / Sentry / 友盟+ / 自定义 HTTP 符号表隔离上传。
@@ -83,7 +83,7 @@ https://github.com/user-attachments/assets/8e401b86-e00f-40db-9421-8a41c1a5ab26
 
 ### 直接下载安装包（推荐）
 - **macOS 通用版（Apple Silicon & Intel，macOS 14.0+）**：
-  👉 前往 [GitHub Releases（含 `.dmg` / `.zip` 与 `SHA256SUMS.txt`）](https://github.com/codertj93/IPA-Builder/releases/latest) 下载，或直接获取 [IPABuilder-v1.3.0-macOS.dmg](https://github.com/codertj93/IPA-Builder/releases/download/v1.3.0/IPABuilder-v1.3.0-macOS.dmg) / [IPABuilder-v1.3.0-macOS.zip](https://github.com/codertj93/IPA-Builder/releases/download/v1.3.0/IPABuilder-v1.3.0-macOS.zip)
+  👉 前往 [GitHub Releases（含 `.dmg` / `.zip` 与 `SHA256SUMS.txt`）](https://github.com/codertj93/IPA-Builder/releases/latest) 下载，或直接获取 [IPABuilder-v1.4.0-macOS.dmg](https://github.com/codertj93/IPA-Builder/releases/download/v1.4.0/IPABuilder-v1.4.0-macOS.dmg) / [IPABuilder-v1.4.0-macOS.zip](https://github.com/codertj93/IPA-Builder/releases/download/v1.4.0/IPABuilder-v1.4.0-macOS.zip)
 - 双击 `.dmg` 将 **IPA Builder** 拖入 `Applications` 即可使用。
   > 首次打开如提示「无法验证开发者」（开源未公证应用正常提示），可在「系统设置 → 隐私与安全性」点击 **仍要打开**，或在终端执行：`xattr -cr "/Applications/IPA Builder.app"`。
 
@@ -98,6 +98,7 @@ open IPABuilder/IPABuilder.xcodeproj
 
 ## 更新日志
 
+- **v1.4.0 (Build 12)**：全面聚焦性能与稳定性深度治理——修复现代 USB 真机空闲隧道误判锁屏问题，拆分「待确认 / 已锁屏 / 就绪」状态并精简为单一「操控手机 / 退出操控」开关，杜绝丢回执手势重复执行；优化历史分组（3,000 条 P95 降至 17.6 ms）、缓存页热切页（Release 中位数提速 18.3%）并根治系统外观通知高 CPU 重复重绘；沙盒智能清理改异步预览并保护共享产物，加固 `state.json` 与 `.secrets.vault` 防覆盖回滚、`BotConfig` 弹性解码、删除工程草稿隔离、子进程管道与临时钥匙串安全清理，以及全站弹窗深浅色一致性。
 - **v1.3.0 (Build 11)**：新增真机工作台 **USB 原生实况画面（VideoToolbox 零拷贝、全屏查看与按需 Mac 音频回放）** 及 **有线桌面操控（持久长连接、点按/拖动/触控板滚动/Mac 键盘输入/多任务与音量键）**；升级设备概览 2.0、多设备搜索目录、本机工程 UDID 准入矩阵与沙盒浏览器，彻底修复热插拔换机与多机隔离串数问题；以纯 AppKit `NSTableView` 与原生 `NSTextView` 重写应用列表与 50,000 行日志终端，全面落地响应式构建布局、统一高级构建选项与全站主题/无障碍细节精修。
 - **v1.2.0 (Build 10)**：新增全页式「真机工作台」（IOKit USB 硬件热插拔零轮询监听、多机独立切换与并发批量装机、应用管理、全屏 1:1 截屏灯箱、`.ips` 崩溃日志、描述文件管理与 Apple 设备登记表 TSV 导出）、IPA 体检仪 2.0（5 页签深度分析、真机装机兼容预检、Treemap 体积分布、`Assets.car` 穿透与可量化瘦身清单、`PlugIns/*.appex` 与隐私清单/密钥防泄露扫描、资产一键提取及重签 2.0）、小白 3 步打包向导与专家工程治理（多 Xcode 绑定、环境色标、内测角标水印、`.ipabuilder.json` 构建配方）、私有云 S3 SigV4 HTTPS OTA 分发、TestFlight 云端状态追踪、AES-256-GCM 团队签名保险箱与 CLI/URL Scheme 自动化；全面落地全宽对称 Bento 布局、白天/夜间原子主题同步与有界 LRU 图像缓存引擎。
 - **v1.1.0 (Build 9)**：里程碑级视觉重塑与 120Hz 原生性能架构升级——全面落地 **Obsidian Glass Studio × Warm Ceramic** 双模式设计系统、内置 8 张 2K Retina 原创工作室壁纸（默认旗舰「曜石暖瓷」0% GPU 静帧）与 3×2 壁纸画廊、全站 Apple 精工立体风图标体系与 3D 磨砂玻璃主视觉、5 阶段流光连接轨流水线、居中 `⌘K` 工具栏胶囊、App Icon 主色环境光晕与流光骨架屏；**产物与历史新增按日期 / 语义化版本号智能折叠分组**（默认按日期分组）；重构原生 AppKit 分离式 Tab 缓存宿主（`AppKitDetachedTabHost`）并严格隔离主窗口/工具栏/侧边栏状态与异步磁盘 I/O，侧边栏切页速度提升 5×～12×。

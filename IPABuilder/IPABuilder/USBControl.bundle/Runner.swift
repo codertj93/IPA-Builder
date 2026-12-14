@@ -5,7 +5,7 @@ import Foundation
 
 /// 仅在明确启动的签名测试会话中处理本机回环端口的输入，每条请求都校验本次会话密钥。
 final class WiredInputRunner: XCTestCase {
-    /// 只接受当前会话密钥与归一化画面坐标或文本输入。
+    /// 只接受当前会话密钥与归一化画面坐标。
     private struct Command: Decodable {
         let token: String
         let action: String
@@ -15,7 +15,6 @@ final class WiredInputRunner: XCTestCase {
         let endY: Double?
         let duration: Double?
         let aspect: Double?
-        let text: String?
     }
 
     func testInputSession() async throws {
@@ -118,49 +117,9 @@ final class WiredInputRunner: XCTestCase {
     }
 
     @MainActor
-    private func hasFocusedInput(in app: XCUIApplication) -> Bool {
-        if app.keyboards.count > 0 { return true }
-        let focused = NSPredicate(format: "hasKeyboardFocus == true")
-        return app.textFields.matching(focused).firstMatch.exists
-            || app.secureTextFields.matching(focused).firstMatch.exists
-            || app.searchFields.matching(focused).firstMatch.exists
-            || app.textViews.matching(focused).firstMatch.exists
-    }
-
-    @MainActor
     private func perform(_ cmd: Command, candidates: [String], recent: String?, client: Int32) -> (message: String, app: String?) {
         switch cmd.action {
         case "ping", "stop": return ("OK", recent)
-        case "home":
-            XCUIDevice.shared.press(.home)
-            return ("OK", "com.apple.springboard")
-        case "volumeUp":
-            XCUIDevice.shared.press(.volumeUp)
-            return ("OK", recent)
-        case "volumeDown":
-            XCUIDevice.shared.press(.volumeDown)
-            return ("OK", recent)
-        case "appSwitcher":
-            let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-            let start = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.99))
-            let end = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.62))
-            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.35)
-            return ("OK", "com.apple.springboard")
-        case "text":
-            guard let text = cmd.text, !text.isEmpty, text.count <= 512 else { return ("SOFT:输入文本无效", recent) }
-            let deadline = ProcessInfo.processInfo.systemUptime + 4
-            var seen = Set<String>()
-            for id in ([recent].compactMap { $0 } + candidates + ["com.apple.springboard"]) where seen.insert(id).inserted {
-                guard ProcessInfo.processInfo.systemUptime < deadline else { return ("SOFT:确认前台应用超时", nil) }
-                let app = XCUIApplication(bundleIdentifier: id)
-                guard app.state == .runningForeground else { continue }
-                guard hasFocusedInput(in: app) else {
-                    return ("SOFT:请先在手机画面中点中输入框后再发送文本", id)
-                }
-                app.typeText(text)
-                return ("OK", id)
-            }
-            return ("SOFT:未找到可输入文本的前台应用", nil)
         case "tap", "drag", "hold": break
         default: return ("未知手势", recent)
         }
@@ -173,6 +132,12 @@ final class WiredInputRunner: XCTestCase {
             guard ProcessInfo.processInfo.systemUptime < deadline else { return ("确认前台应用超时", nil) }
             let app = XCUIApplication(bundleIdentifier: id)
             guard app.state == .runningForeground else { continue }
+            // iOS 27 的桌面动画可能持续不结束，XCTest 默认会等满 60 秒才执行已经过期的滑动。
+            // 仅测试宿主对桌面按能力关闭动画等待，其他应用保留默认同步。
+            if id == "com.apple.springboard",
+               app.responds(to: NSSelectorFromString("setIdleAnimationWaitEnabled:")) {
+                app.setValue(false, forKey: "idleAnimationWaitEnabled")
+            }
             // 竖屏手机桌面翻页只依赖方向。读取 app.frame 会额外触发一次完整的辅助功能快照。
             let pageSwipe = id == "com.apple.springboard" && isPageSwipe(cmd, x: x, y: y)
             let directionOnly = pageSwipe && aspect < 1 && UIDevice.current.userInterfaceIdiom == .phone

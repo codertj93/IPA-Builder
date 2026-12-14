@@ -1,43 +1,30 @@
-//
-//  IPABuilderUITests.swift
-//  IPABuilderUITests
-//
-//  Created by Jett on 2026/12/1.
-//
-
 import XCTest
 
 final class IPABuilderUITests: XCTestCase {
-
-    override func setUpWithError() throws {
-        // Put setup code here. This method is called before the invocation of each test method in the class.
-
-        // In UI tests it is usually best to stop immediately when a failure occurs.
-        continueAfterFailure = false
-
-        // In UI tests it’s important to set the initial state - such as interface orientation - required for your tests before they run. The setUp method is a good place to do this.
-    }
-
-    override func tearDownWithError() throws {
-        // Put teardown code here. This method is called after the invocation of each test method in the class.
-    }
-
+    /// 连续导航后，以可见页面内容验证最终选择，避免仅检查进程已启动。
     @MainActor
-    func testExample() throws {
-        // UI tests must launch the application that they test.
+    func testNavigationReturnsToDeviceWorkbench() {
         let app = XCUIApplication()
+        app.launchArguments = ["--isolated-ui-test"]
         app.launch()
-
-        // Use XCTAssert and related functions to verify your tests produce the correct results.
-        // XCUIAutomation Documentation
-        // https://developer.apple.com/documentation/xcuiautomation
+        app.activate()
+        guard app.windows.firstMatch.waitForExistence(timeout: 10) else {
+            XCTFail("未找到工作台窗口")
+            return
+        }
+        app.typeKey("d", modifierFlags: [.command, .shift])
+        let refresh = app.buttons["立即检测真机"]
+        XCTAssertTrue(refresh.waitForExistence(timeout: 5))
+        app.buttons["workspace.settings"].click()
+        XCTAssertTrue(refresh.waitForNonExistence(timeout: 5))
+        app.typeKey("d", modifierFlags: [.command, .shift])
+        XCTAssertTrue(refresh.waitForExistence(timeout: 5))
     }
 
     @MainActor
-    func testLaunchPerformance() throws {
-        // This measures how long it takes to launch your application.
-        measure(metrics: [XCTApplicationLaunchMetric()]) {
-            XCUIApplication().launch()
-        }
+    func testLaunchPerformance() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--isolated-ui-test"]
+        measure(metrics: [XCTApplicationLaunchMetric()]) { app.launch() }
     }
 }
