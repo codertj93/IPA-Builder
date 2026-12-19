@@ -5,15 +5,22 @@ import zlib
 /// 真机 App 网络抓包与联调状态仓库（纯内存 2,000 条环形上限，60ms 批量合帧）
 @Observable
 final class NetworkCaptureStore {
-    static let maxEntries = 2000
+    nonisolated static let maxEntries = 2000
     /// 内存安全预算：所有已捕获请求与响应正文总量不超过 64 MB，超出时自动释放最旧记录正文（保留状态与请求头元数据）
-    static let maxTotalPayloadBytes = 64 * 1024 * 1024
+    nonisolated static let maxTotalPayloadBytes = 64 * 1024 * 1024
 
     var isRunning: Bool = false
     var isStarting: Bool = false
     var preferredPort: UInt16 = 8888
     var listenPort: UInt16 = 8888
     var decryptHTTPS: Bool = true
+    var selectiveHTTPS = false
+    var decryptionHosts = Set<String>()
+    var sessionBypass = Set<String>()
+    var httpsModeTitle: String {
+        guard decryptHTTPS else { return "仅转发" }
+        return selectiveHTTPS ? "按需解密" : "全局解密"
+    }
     var availableInterfaces: [LANInterfaceOption] = []
     var selectedInterfaceID: String = ""
     var lastError: String? = nil
@@ -38,6 +45,10 @@ final class NetworkCaptureStore {
     /// Mac 本机与 Xcode iOS 模拟器系统代理托管状态
     var systemProxyEnabled: Bool = false
     var isTogglingSystemProxy: Bool = false
+    private(set) var isStopping = false
+    private(set) var needsProxyRestore = false
+    var proxyBusy: Bool { isStarting || isStopping || isTogglingSystemProxy }
+    var shouldEnableSystemProxy: Bool { !systemProxyEnabled && !needsProxyRestore }
     /// 弱网与延迟限速档位
     var throttlingProfile: NetworkThrottlingProfile = .disabled
     var throttlingScopedToPinnedDomains: Bool = false
@@ -70,6 +81,8 @@ final class NetworkCaptureStore {
     @ObservationIgnored private let caManager: LocalDevCAManager
     @ObservationIgnored private let systemProxyManager: SystemProxyManager
     @ObservationIgnored private var proxyServer: NetworkProxyServer?
+    @ObservationIgnored private var retainedBytes = 0
+    @ObservationIgnored private var retainedIDs = Set<UUID>()
     @ObservationIgnored private var pendingBatch: [NetworkCaptureEntry] = []
     @ObservationIgnored private var flushTask: Task<Void, Never>?
     @ObservationIgnored private let inMemoryOnly: Bool
@@ -81,7 +94,14 @@ final class NetworkCaptureStore {
         refreshLANInterfaces()
         if !inMemoryOnly {
             let mgr = systemProxyManager
-            Task { await mgr.restoreIfDirtyOnStartup() }
+            isTogglingSystemProxy = true
+            Task { [weak self] in
+                let restored = await mgr.restoreSystemProxy()
+                guard let self else { return }
+                self.needsProxyRestore = !restored
+                self.isTogglingSystemProxy = false
+                if !restored { self.lastError = "上次的本机代理尚未还原，请点击「重试还原」" }
+            }
         }
     }
 
@@ -103,21 +123,58 @@ final class NetworkCaptureStore {
         return physical.map { "http://\($0.ipAddress):\(listenPort)/setup" }
     }
 
-    func frequentTLSFailure(excluding domains: [String]) -> (host: String, count: Int)? {
+    /// 不同设备的握手不能相互抵消。
+    private struct Origin: Hashable {
+        let host: String
+        let client: String
+        let port: Int
+    }
+
+    private var sessionStart = Date.distantPast
+    private var expiryTask: Task<Void, Never>?
+    private var diagnosticClock = Date.distantPast
+
+    /// - Parameters:
+    ///   - domains: 已设置为直连的域名。
+    ///   - now: 可注入的诊断时钟。
+    /// - Returns: 同一来源在一分钟内连续发生至少三次的同类失败。
+    func frequentTLSFailure(excluding domains: [String], now: Date = Date()) -> (host: String, count: Int)? {
         guard tlsHandshakeFailureCount >= 3 else { return nil }
-        var counts: [String: Int] = [:]
-        var recovered = Set<String>()
-        for item in entries.suffix(200).reversed() {
-            let host = item.host.lowercased()
-            if item.kind == .httpsDecrypted { recovered.insert(host) }
-            if item.kind == .tlsPinnedError, !recovered.contains(host) {
-                counts[host, default: 0] += 1
+        let cutoff = max(sessionStart, max(now, diagnosticClock).addingTimeInterval(-60))
+        var counts: [Origin: (kind: NetworkTrafficKind, count: Int)] = [:]
+        var closed = Set<Origin>()
+        for item in entries.reversed() where item.timestamp > cutoff && item.scheme == "https" && item.clientIP != "HAR 导入" {
+            let key = Origin(host: item.host.lowercased(), client: item.clientIP, port: item.port)
+            guard !closed.contains(key) else { continue }
+            if item.kind.isTLSFailure {
+                if let previous = counts[key], previous.kind != item.kind {
+                    closed.insert(key)
+                } else {
+                    counts[key] = (item.kind, (counts[key]?.count ?? 0) + 1)
+                }
+            } else if [.httpsDecrypted, .mappedRemote, .mocked].contains(item.kind) {
+                closed.insert(key)
             }
         }
-        return counts.filter {
-            $0.value >= 3 && LocalDevCAManager.sanitizedHostForCert($0.key) == $0.key &&
-            !NetworkProxyServer.shouldBypassDecryption(host: $0.key, decryptHTTPS: true, userBypassDomains: domains)
-        }.max { $0.value == $1.value ? $0.key > $1.key : $0.value < $1.value }.map { ($0.key, $0.value) }
+        return counts.compactMap { key, value -> (host: String, count: Int)? in
+            guard value.count >= 3, LocalDevCAManager.sanitizedHostForCert(key.host) == key.host,
+                  !NetworkProxyServer.shouldBypassDecryption(host: key.host, decryptHTTPS: decryptHTTPS, userBypassDomains: domains, decryptionHosts: selectiveHTTPS ? decryptionHosts : nil)
+            else { return nil }
+            return (key.host, value.count)
+        }.max { $0.count == $1.count ? $0.host > $1.host : $0.count < $1.count }
+    }
+
+    private func scheduleExpiry() {
+        guard expiryTask == nil else { return }
+        expiryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self else { return }
+                self.diagnosticClock = Date()
+                if self.frequentTLSFailure(excluding: []) == nil { break }
+            }
+            self?.expiryTask = nil
+        }
     }
 
     var setupPageURLString: String {
@@ -174,10 +231,18 @@ final class NetworkCaptureStore {
         bypassDomains: [String],
         pinnedDomains: [String] = []
     ) async {
-        guard !isRunning && !isStarting else { return }
+        guard !isRunning && !proxyBusy else { return }
         if let customPort, customPort >= 1024 {
             self.preferredPort = customPort
         }
+        sessionStart = Date()
+        let generation = sessionStart
+        hasReceivedFirstTraffic = false
+        totalAcceptedConnections = 0
+        hasServedCertDownload = false
+        connectedClientIPs.removeAll()
+        hasDecryptedAnyHTTPS = false
+        tlsHandshakeFailureCount = 0
         isStarting = true
         lastError = nil
         showStopWiFiReminder = false
@@ -188,23 +253,26 @@ final class NetworkCaptureStore {
             decryptHTTPS: decryptHTTPS,
             mockRules: mockRules,
             mapRemoteRules: mapRemoteRules,
-            userBypassDomains: bypassDomains,
+            userBypassDomains: bypassDomains + sessionBypass.sorted(),
             throttlingProfile: throttlingProfile,
-            throttlingScopedHosts: throttlingScopedToPinnedDomains ? pinnedDomains : []
+            throttlingScopedHosts: throttlingScopedToPinnedDomains ? pinnedDomains : [],
+            decryptionHosts: selectiveHTTPS ? decryptionHosts : nil
         )
         await server.setCaptureHandler { [weak self] entry in
             Task { @MainActor [weak self] in
-                self?.enqueueCapturedEntry(entry)
+                guard let self, self.sessionStart == generation else { return }
+                self.enqueueCapturedEntry(entry)
             }
         }
         await server.setCertDownloadHandler { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.hasServedCertDownload = true
+                guard let self, self.sessionStart == generation else { return }
+                self.hasServedCertDownload = true
             }
         }
         await server.setClientActivityHandler { [weak self] clientIP in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.sessionStart == generation else { return }
                 self.totalAcceptedConnections += 1
                 let clean = clientIP.replacingOccurrences(of: "::ffff:", with: "")
                 if !clean.isEmpty && clean != "127.0.0.1" && clean != "::1" && !self.connectedClientIPs.contains(clean) {
@@ -239,13 +307,13 @@ final class NetworkCaptureStore {
         mapRemoteRules: [NetworkMapRemoteRule] = [],
         bypassDomains: [String],
         pinnedDomains: [String] = []
-    ) async {
-        guard newPort >= 1024 else { return }
+    ) async -> Bool {
+        guard newPort >= 1024, !proxyBusy else { return false }
+        if isRunning && newPort == listenPort { return true }
         let wasSysProxy = systemProxyEnabled
-        preferredPort = newPort
         if isRunning {
             await stopProxy()
-            guard !isRunning else { return }
+            guard !isRunning else { return false }
             showStopWiFiReminder = false
             await startProxy(
                 preferredPort: newPort,
@@ -254,12 +322,19 @@ final class NetworkCaptureStore {
                 bypassDomains: bypassDomains,
                 pinnedDomains: pinnedDomains
             )
-            if wasSysProxy && isRunning {
-                _ = await setSystemProxy(enabled: true)
+            guard isRunning else { return false }
+            if wasSysProxy {
+                let result = await setSystemProxy(enabled: true)
+                guard result.succeeded else {
+                    lastError = result.message
+                    return false
+                }
             }
         } else {
+            preferredPort = newPort
             listenPort = newPort
         }
+        return true
     }
 
     /// 一键检测本机环回与局域网 IP 代理监听通道是否畅通，帮助排查是「电脑未监听」还是「手机 Wi-Fi/防火墙阻断」
@@ -300,19 +375,29 @@ final class NetworkCaptureStore {
     }
 
     func stopProxy() async {
+        guard !proxyBusy else { return }
+        isStopping = true
+        defer { isStopping = false }
+        flushPendingBatch()
         let hadTraffic = hasReceivedFirstTraffic
         let hadRemotePhoneClient = connectedClientIPs.contains { $0 != "127.0.0.1" && $0 != "::1" }
-        if systemProxyEnabled {
+        if systemProxyEnabled || needsProxyRestore {
             guard await systemProxyManager.restoreSystemProxy() else {
+                needsProxyRestore = true
                 lastError = "系统代理尚未还原，已保留监听和备份，请检查网络设置后重试"
                 return
             }
+            needsProxyRestore = false
             systemProxyEnabled = false
         }
         if let server = proxyServer {
             await server.stop()
         }
         proxyServer = nil
+        sessionStart = .distantFuture
+        sessionBypass.removeAll()
+        expiryTask?.cancel()
+        expiryTask = nil
         isRunning = false
         if hadTraffic && hadRemotePhoneClient {
             showStopWiFiReminder = true
@@ -320,20 +405,25 @@ final class NetworkCaptureStore {
     }
 
     func setSystemProxy(enabled: Bool) async -> (succeeded: Bool, message: String) {
-        guard !isTogglingSystemProxy else { return (false, "正在切换系统代理，请稍候") }
+        guard !proxyBusy else { return (false, "正在切换系统代理，请稍候") }
         isTogglingSystemProxy = true
         defer { isTogglingSystemProxy = false }
         if enabled {
+            guard !needsProxyRestore else { return (false, "请先还原上次的本机代理设置") }
+            if systemProxyEnabled { return (true, "本机代理已开启") }
             guard isRunning else {
                 return (false, "请先开启抓包代理后再托管本机/模拟器系统代理")
             }
             let res = await systemProxyManager.enableSystemProxy(host: "127.0.0.1", port: listenPort)
+            if !res.succeeded { needsProxyRestore = await systemProxyManager.needsRestoration }
             systemProxyEnabled = res.succeeded
             return res
         } else {
             guard await systemProxyManager.restoreSystemProxy() else {
+                needsProxyRestore = true
                 return (false, "系统代理未完全还原，已保留备份，请检查网络设置后重试")
             }
+            needsProxyRestore = false
             systemProxyEnabled = false
             return (true, "已安全还原 macOS 本机与模拟器原系统代理配置")
         }
@@ -346,6 +436,8 @@ final class NetworkCaptureStore {
         pinnedDomains: [String] = []
     ) {
         guard let server = proxyServer else { return }
+        let hosts = selectiveHTTPS ? decryptionHosts : nil
+        let exclusions = bypassDomains + sessionBypass.sorted()
         let decrypt = decryptHTTPS
         let profile = throttlingProfile
         let scopedHosts = throttlingScopedToPinnedDomains ? pinnedDomains : []
@@ -354,9 +446,10 @@ final class NetworkCaptureStore {
                 decryptHTTPS: decrypt,
                 mockRules: mockRules,
                 mapRemoteRules: mapRemoteRules,
-                userBypassDomains: bypassDomains,
+                userBypassDomains: exclusions,
                 throttlingProfile: profile,
-                throttlingScopedHosts: scopedHosts
+                throttlingScopedHosts: scopedHosts,
+                decryptionHosts: hosts
             )
         }
     }
@@ -400,14 +493,14 @@ final class NetworkCaptureStore {
         try? await caManager.ensureRootCA().certDERData
     }
 
-    // MARK: - 60ms 批量入队（锁 60fps）
+    // MARK: - 短时间合并高频网络事件
 
     func enqueueCapturedEntry(_ entry: NetworkCaptureEntry) {
         if isCapturePaused && !entry.isMarker { return }
         pendingBatch.append(entry)
         if flushTask == nil {
             flushTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(60))
+                do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
                 self?.flushPendingBatch()
             }
         }
@@ -423,7 +516,7 @@ final class NetworkCaptureStore {
         for item in incoming {
             if !item.isMarker {
                 totalCapturedCount += 1
-                if !hasReceivedFirstTraffic {
+                if item.clientIP != "HAR 导入" && !hasReceivedFirstTraffic {
                     hasReceivedFirstTraffic = true
                 }
                 if item.kind == .mocked {
@@ -441,14 +534,17 @@ final class NetworkCaptureStore {
                 if item.isError {
                     errorHitCount += 1
                 }
-                if item.kind == .tlsPinnedError {
+                if item.kind.isTLSFailure {
                     tlsHandshakeFailureCount += 1
+                    if tlsHandshakeFailureCount >= 3 { scheduleExpiry() }
                 }
-                if item.kind == .httpsDecrypted || item.kind == .mappedRemote || (item.kind == .mocked && item.scheme == "https") {
+                if item.clientIP != "HAR 导入", item.scheme == "https", [.httpsDecrypted, .mappedRemote, .mocked].contains(item.kind) {
                     hasDecryptedAnyHTTPS = true
                 }
             }
-            if let existingIdx = entries.firstIndex(where: { $0.id == item.id }) {
+            retainedBytes += item.requestBodyData.count + item.responseBodyData.count
+            if !retainedIDs.insert(item.id).inserted, let existingIdx = entries.firstIndex(where: { $0.id == item.id }) {
+                retainedBytes -= entries[existingIdx].requestBodyData.count + entries[existingIdx].responseBodyData.count
                 entries[existingIdx] = item
             } else {
                 entries.append(item)
@@ -457,6 +553,12 @@ final class NetworkCaptureStore {
 
         if entries.count > Self.maxEntries {
             let overflow = entries.count - Self.maxEntries
+            for removed in entries.prefix(overflow) {
+                retainedIDs.remove(removed.id)
+                retainedBytes -= removed.requestBodyData.count + removed.responseBodyData.count
+                starredIDs.remove(removed.id)
+                if diffBaselineEntryID == removed.id { diffBaselineEntryID = nil }
+            }
             entries.removeFirst(overflow)
             if let sel = selectedEntryID, !entries.contains(where: { $0.id == sel }) {
                 selectedEntryID = nil
@@ -467,19 +569,16 @@ final class NetworkCaptureStore {
 
     /// 当捕获了大量图片/大 JSON 响应时，按时间从旧到新释放超出 64 MB 预算的原始正文，保留列表元数据与当前选中项，防止长时间抓包内存膨胀
     private func enforcePayloadMemoryBudget() {
-        var totalBytes = 0
-        for item in entries {
-            totalBytes += item.requestBodyData.count + item.responseBodyData.count
-        }
-        guard totalBytes > Self.maxTotalPayloadBytes else { return }
-        for idx in entries.indices where totalBytes > Self.maxTotalPayloadBytes {
+        guard retainedBytes > Self.maxTotalPayloadBytes else { return }
+        for idx in entries.indices where retainedBytes > Self.maxTotalPayloadBytes {
             if entries[idx].id == selectedEntryID { continue }
             let freed = entries[idx].requestBodyData.count + entries[idx].responseBodyData.count
             guard freed > 0 else { continue }
+            if !entries[idx].requestBodyData.isEmpty { entries[idx].requestBodyTruncated = true }
+            if !entries[idx].responseBodyData.isEmpty { entries[idx].responseBodyTruncated = true }
             entries[idx].requestBodyData = Data()
             entries[idx].responseBodyData = Data()
-            entries[idx].responseBodyTruncated = true
-            totalBytes -= freed
+            retainedBytes -= freed
         }
     }
 
@@ -506,6 +605,8 @@ final class NetworkCaptureStore {
     }
 
     func clearEntries(keepStarred: Bool = false) {
+        harImportTask?.cancel()
+        harImportTask = nil
         flushTask?.cancel()
         flushTask = nil
         pendingBatch.removeAll()
@@ -521,6 +622,8 @@ final class NetworkCaptureStore {
             return
         }
         entries.removeAll()
+        retainedBytes = 0
+        retainedIDs.removeAll()
         starredIDs.removeAll()
         selectedEntryID = nil
         diffBaselineEntryID = nil
@@ -537,6 +640,9 @@ final class NetworkCaptureStore {
     }
 
     func clearEntries(forHost host: String) {
+        harImportTask?.cancel()
+        harImportTask = nil
+        flushPendingBatch()
         let lower = host.lowercased()
         entries.removeAll { !$0.isMarker && $0.host.lowercased() == lower }
         if let sel = selectedEntryID, !entries.contains(where: { $0.id == sel }) {
@@ -553,6 +659,9 @@ final class NetworkCaptureStore {
     }
 
     private func recomputeCounters() {
+        retainedBytes = entries.reduce(0) { $0 + $1.requestBodyData.count + $1.responseBodyData.count }
+        retainedIDs = Set(entries.map(\.id))
+        starredIDs.formIntersection(retainedIDs)
         var total = 0
         var mocked = 0
         var mapped = 0
@@ -571,7 +680,7 @@ final class NetworkCaptureStore {
                 if let n = item.mappedRemoteRuleName { mapHits[n, default: 0] += 1 }
             }
             if item.isError { err += 1 }
-            if item.kind == .tlsPinnedError { tlsErr += 1 }
+            if item.kind.isTLSFailure { tlsErr += 1 }
         }
         totalCapturedCount = total
         mockedHitCount = mocked
@@ -583,7 +692,7 @@ final class NetworkCaptureStore {
     }
 
     func replaySelectedEntry() async {
-        guard let entry = selectedEntry, !entry.isMarker, !isReplaying else { return }
+        guard let entry = selectedEntry, entry.canReplay, !isReplaying else { return }
         isReplaying = true
         let replayed = await NetworkProxyServer.replay(entry: entry)
         isReplaying = false
@@ -682,6 +791,22 @@ final class NetworkCaptureStore {
 
     // MARK: - 过滤、高级查询语法与列排序
 
+    var hasActiveFilters: Bool {
+        focusFilter != .all || contentTypeFilter != .all || statusFilter != .all ||
+        selectedHostFilter != nil || selectedPathPrefixFilter != nil || methodFilter != "ALL" || !searchQuery.isEmpty
+    }
+
+    /// 清除当前查询条件，保留长期静音规则、排序和抓包状态。
+    func resetFilters() {
+        focusFilter = .all
+        contentTypeFilter = .all
+        statusFilter = .all
+        selectedHostFilter = nil
+        selectedPathPrefixFilter = nil
+        methodFilter = "ALL"
+        searchQuery = ""
+    }
+
     func filteredEntries(projectDomains: [String], mutedDomains: [String] = []) -> [NetworkCaptureEntry] {
         let rawQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowerProjectDomains = projectDomains.map { $0.lowercased() }
@@ -728,7 +853,7 @@ final class NetworkCaptureStore {
             case .error4xx:
                 guard let c = entry.statusCode, (400..<500).contains(c) else { return false }
             case .error5xx:
-                guard (entry.statusCode ?? 0) >= 500 || entry.kind == .tlsPinnedError || entry.errorMessage != nil else { return false }
+                guard (entry.statusCode ?? 0) >= 500 || entry.kind.isTLSFailure || entry.errorMessage != nil else { return false }
             case .slowOver1s:
                 guard entry.durationMs >= 1000 else { return false }
             }
@@ -813,20 +938,52 @@ final class NetworkCaptureStore {
         return filtered
     }
 
-    /// 导入标准 HAR 1.2 文件（兼容 Chrome DevTools / Charles / Proxyman 导出的 `.har`）并追加到当前工作台
-    @discardableResult
-    func importHARData(_ data: Data) -> Int {
+    @ObservationIgnored private var harImportTask: Task<[NetworkCaptureEntry], Error>?
+
+    /// 文件读取和解析在后台完成，清空列表或重新导入后丢弃过期结果。
+    /// - Parameter url: 用户选择的本地 HAR 文件。
+    /// - Returns: 本次加入会话的记录数。
+    /// - Throws: 文件不可读、超出预算或导入已取消。
+    func importHARFile(_ url: URL) async throws -> Int {
+        harImportTask?.cancel()
+        let task = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            guard url.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
+            let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard (info.fileSize ?? 0) <= Self.maxTotalPayloadBytes else { throw CocoaError(.fileReadTooLarge) }
+            guard info.isRegularFile == true else {
+                throw CocoaError(.fileReadUnsupportedScheme)
+            }
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            let data = try file.read(upToCount: Self.maxTotalPayloadBytes + 1) ?? Data()
+            guard data.count <= Self.maxTotalPayloadBytes else { throw CocoaError(.fileReadTooLarge) }
+            try Task.checkCancellation()
+            return Self.decodeHAR(data)
+        }
+        harImportTask = task
+        defer { if harImportTask == task { harImportTask = nil } }
+        let batch = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        guard harImportTask == task, !Task.isCancelled else { throw CancellationError() }
+        return appendHAR(batch)
+    }
+
+    /// - Parameter data: HAR 1.2 文件内容。
+    /// - Returns: 按原顺序保留最近一个会话容量的记录。
+    nonisolated static func decodeHAR(_ data: Data) -> [NetworkCaptureEntry] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let log = root["log"] as? [String: Any],
               let rawEntries = log["entries"] as? [[String: Any]] else {
-            return 0
+            return []
         }
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let isoFallback = ISO8601DateFormatter()
 
-        var importedCount = 0
-        for item in rawEntries {
+        var batch: [NetworkCaptureEntry] = []
+        for item in rawEntries.reversed() {
+            if Task.isCancelled { return [] }
+            if batch.count == maxEntries { break }
             guard let req = item["request"] as? [String: Any],
                   let urlStr = req["url"] as? String,
                   let comps = URLComponents(string: urlStr),
@@ -835,6 +992,7 @@ final class NetworkCaptureStore {
             let method = (req["method"] as? String ?? "GET").uppercased()
             let scheme = (comps.scheme ?? "https").lowercased()
             let port = comps.port ?? (scheme == "https" ? 443 : 80)
+            guard ["http", "https", "ws", "wss"].contains(scheme), (1...65535).contains(port) else { continue }
             let path = comps.percentEncodedPath.isEmpty ? "/" : comps.percentEncodedPath
             let query = comps.percentEncodedQuery ?? ""
 
@@ -886,9 +1044,8 @@ final class NetworkCaptureStore {
             totalBytes = max(totalBytes, Int64(respBodyData.count))
 
             let durationMs: Int = {
-                if let d = item["time"] as? Double { return max(0, Int(d.rounded())) }
-                if let i = item["time"] as? Int { return max(0, i) }
-                return 0
+                guard let value = item["time"] as? Double, value > 0 else { return 0 }
+                return Int(exactly: value.rounded()) ?? 0
             }()
             let startedAt: Date = {
                 if let s = item["startedDateTime"] as? String {
@@ -910,33 +1067,39 @@ final class NetworkCaptureStore {
                 durationMs: durationMs,
                 requestHeaders: reqHeaders,
                 requestBodyData: Data(reqBodyData.prefix(NetworkProxyServer.maxCaptureBodyBytes)),
+                requestBodyTruncated: reqBodyData.count > NetworkProxyServer.maxCaptureBodyBytes || (req["bodySize"] as? Int ?? 0) > reqBodyData.count,
                 responseHeaders: respHeaders,
                 responseBodyData: Data(respBodyData.prefix(NetworkProxyServer.maxCaptureBodyBytes)),
-                responseBodyTruncated: respBodyData.count > NetworkProxyServer.maxCaptureBodyBytes,
+                responseBodyTruncated: respBodyData.count > NetworkProxyServer.maxCaptureBodyBytes || totalBytes > Int64(respBodyData.count),
                 totalResponseBytes: totalBytes,
                 kind: scheme == "https" ? .httpsDecrypted : .http,
                 clientIP: "HAR 导入"
             )
-            pendingBatch.append(entry)
-            importedCount += 1
+            batch.append(entry)
         }
-        if importedCount > 0 {
+        return batch.reversed()
+    }
+
+    @discardableResult
+    func appendHAR(_ batch: [NetworkCaptureEntry]) -> Int {
+        if !batch.isEmpty {
+            pendingBatch.append(contentsOf: batch)
             flushPendingBatch()
             if selectedEntryID == nil {
                 selectedEntryID = entries.first(where: { !$0.isMarker })?.id
             }
         }
-        return importedCount
+        return batch.count
     }
 
     // MARK: - 纯函数工具：脱敏 / cURL / QA 缺陷单 / HAR / Pretty JSON
 
-    static let sensitiveHeaderKeys: Set<String> = [
+    nonisolated static let sensitiveHeaderKeys: Set<String> = [
         "authorization", "proxy-authorization", "cookie", "set-cookie",
         "x-token", "token", "x-auth-token", "x-api-key", "api-key", "apikey"
     ]
 
-    static func isSensitiveHeader(_ name: String) -> Bool {
+    nonisolated static func isSensitiveHeader(_ name: String) -> Bool {
         let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if sensitiveHeaderKeys.contains(lower) { return true }
         return lower.contains("token") || lower.contains("secret") || lower.contains("password") || lower.contains("cookie")
@@ -944,22 +1107,47 @@ final class NetworkCaptureStore {
 
     static func displayHeaderValue(name: String, value: String, maskSensitive: Bool) -> String {
         guard maskSensitive && isSensitiveHeader(name) else { return value }
-        if value.count <= 8 { return "••••••••" }
-        return "\(value.prefix(4))••••\(value.suffix(4))"
+        return "••••••••"
+    }
+
+    /// - Parameter entry: 内存中的原始请求。
+    /// - Returns: 分享时仅保留常见的非敏感环境值。
+    nonisolated static func shareURL(_ entry: NetworkCaptureEntry) -> String {
+        guard var url = URLComponents(string: entry.fullURL) else { return "https://invalid.invalid/" }
+        url.user = nil
+        url.password = nil
+        url.fragment = nil
+        url.queryItems = url.queryItems?.map { item in
+            if item.name == "env", ["qa", "prod", "dev", "test", "staging"].contains(item.value ?? "") { return item }
+            return URLQueryItem(name: item.name, value: "REDACTED")
+        }
+        var maskNext = false
+        url.path = url.path.components(separatedBy: "/").map { part in
+            defer { maskNext = isSensitiveHeader(part) || ["users", "user", "email", "phone", "session"].contains(part.lowercased()) }
+            return maskNext || part.contains("@") || part.count > 24 || Int64(part) != nil ? "REDACTED" : part
+        }.joined(separator: "/")
+        return url.string ?? "https://invalid.invalid/"
+    }
+
+    private nonisolated static func shareHeader(_ name: String, _ value: String) -> String {
+        guard ["content-type", "accept", "content-length", "content-encoding"].contains(name.lowercased()) else { return "REDACTED" }
+        return String(value.prefix(while: { $0 != ";" }))
     }
 
     static func generateCurl(for entry: NetworkCaptureEntry, maskSensitive: Bool) -> String {
+        guard entry.method.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || $0 == 45 }) else { return "" }
         var parts: [String] = ["curl -X \(entry.method)"]
-        let escapedURL = entry.fullURL.replacingOccurrences(of: "'", with: "'\\''")
+        let escapedURL = (maskSensitive ? shareURL(entry) : entry.fullURL).replacingOccurrences(of: "'", with: "'\\''")
         parts.append("'\(escapedURL)'")
         for header in entry.requestHeaders {
             let lower = header.key.lowercased()
             if lower == "host" || lower == "content-length" || lower == "accept-encoding" { continue }
-            let val = displayHeaderValue(name: header.key, value: header.value, maskSensitive: maskSensitive)
+            let val = (maskSensitive ? shareHeader(header.key, header.value) : header.value)
                 .replacingOccurrences(of: "'", with: "'\\''")
+            guard !header.key.contains("'"), !header.key.contains("\n"), !header.key.contains("\r") else { continue }
             parts.append("-H '\(header.key): \(val)'")
         }
-        if !entry.requestBodyData.isEmpty,
+        if !maskSensitive, !entry.requestBodyData.isEmpty,
            let bodyStr = String(data: entry.requestBodyData, encoding: .utf8),
            !bodyStr.isEmpty {
             let escapedBody = bodyStr.replacingOccurrences(of: "'", with: "'\\''")
@@ -975,86 +1163,58 @@ final class NetworkCaptureStore {
     ) -> String {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        let statusLine = entry.statusCode.map { "HTTP \($0) \(entry.statusReason)" } ?? (entry.errorMessage ?? entry.kind.badgeText)
-        let reqPreview = prettyPrintedJSON(from: entry.requestBodyData)
-            ?? String(data: entry.requestBodyData.prefix(2000), encoding: .utf8)
-            ?? ""
-        let respPreview = prettyPrintedJSON(from: entry.responseBodyData)
-            ?? String(data: entry.responseBodyData.prefix(4000), encoding: .utf8)
-            ?? ""
-
+        let statusLine = entry.statusCode.map { "HTTP \($0)" } ?? entry.kind.badgeText
         var lines: [String] = [
             "### 接口异常缺陷记录（自动脱敏）",
             "",
             "- **应用**：\(appName.isEmpty ? "iOS App" : appName)",
             "- **设备**：\(deviceName.isEmpty ? "真机" : deviceName)",
             "- **时间**：\(df.string(from: entry.timestamp))",
-            "- **接口**：`\(entry.method) \(entry.fullURL)`",
+            "- **接口**：`\(entry.method) \(shareURL(entry))`",
             "- **结果**：`\(statusLine)` · 耗时 `\(entry.durationMs) ms` · 响应 `\(entry.formattedSize)`"
         ]
-        if let mockName = entry.matchedMockRuleName {
-            lines.append("- **Mock 命中**：\(mockName)")
-        }
-        if let err = entry.errorMessage {
-            lines.append("- **错误详情**：\(err)")
-        }
-        if !reqPreview.isEmpty {
-            lines.append("")
-            lines.append("#### 请求体")
-            lines.append("```json")
-            lines.append(String(reqPreview.prefix(2000)))
-            lines.append("```")
-        }
-        if !respPreview.isEmpty {
-            lines.append("")
-            lines.append("#### 响应体")
-            lines.append("```json")
-            lines.append(String(respPreview.prefix(4000)))
-            lines.append("```")
-        }
-        lines.append("")
-        lines.append("#### 复现命令（已隐藏敏感凭证）")
+        lines.append("#### 脱敏请求模板（已省略正文与错误原文）")
         lines.append("```bash")
         lines.append(generateCurl(for: entry, maskSensitive: true))
         lines.append("```")
         return lines.joined(separator: "\n")
     }
 
-    static func exportRedactedHAR(entries: [NetworkCaptureEntry]) -> Data? {
+    nonisolated static func exportRedactedHAR(entries: [NetworkCaptureEntry]) -> Data? {
         let iso = ISO8601DateFormatter()
         let harEntries: [[String: Any]] = entries.filter { !$0.isMarker }.map { entry in
             let reqHeaders: [[String: String]] = entry.requestHeaders.map { h in
                 [
                     "name": h.key,
-                    "value": displayHeaderValue(name: h.key, value: h.value, maskSensitive: true)
+                    "value": shareHeader(h.key, h.value)
                 ]
             }
             let respHeaders: [[String: String]] = entry.responseHeaders.map { h in
                 [
                     "name": h.key,
-                    "value": displayHeaderValue(name: h.key, value: h.value, maskSensitive: true)
+                    "value": shareHeader(h.key, h.value)
                 ]
             }
-            let respText = String(data: entry.responseBodyData.prefix(256 * 1024), encoding: .utf8) ?? ""
+
             return [
                 "startedDateTime": iso.string(from: entry.timestamp),
                 "time": entry.durationMs,
                 "request": [
                     "method": entry.method,
-                    "url": entry.fullURL,
+                    "url": shareURL(entry),
                     "httpVersion": "HTTP/1.1",
                     "headers": reqHeaders,
                     "bodySize": entry.requestBodyData.count
                 ],
                 "response": [
                     "status": entry.statusCode ?? 0,
-                    "statusText": entry.statusReason,
+                    "statusText": HTTPURLResponse.localizedString(forStatusCode: entry.statusCode ?? 0),
                     "httpVersion": "HTTP/1.1",
                     "headers": respHeaders,
                     "content": [
                         "size": entry.totalResponseBytes,
-                        "mimeType": entry.responseContentType,
-                        "text": respText
+                        "mimeType": shareHeader("Content-Type", entry.responseContentType),
+                        "comment": "脱敏导出已省略正文"
                     ],
                     "bodySize": entry.totalResponseBytes
                 ]
@@ -1065,7 +1225,7 @@ final class NetworkCaptureStore {
                 "version": "1.2",
                 "creator": [
                     "name": "IPA Builder Network Debugger",
-                    "version": "1.5.0"
+                    "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
                 ],
                 "entries": harEntries
             ]
@@ -1073,7 +1233,7 @@ final class NetworkCaptureStore {
         return try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
     }
 
-    static func prettyPrintedJSON(from data: Data) -> String? {
+    nonisolated static func prettyPrintedJSON(from data: Data) -> String? {
         guard !data.isEmpty else { return nil }
         let cleaned = stripUTF8BOM(data)
         guard let obj = try? JSONSerialization.jsonObject(with: cleaned, options: [.fragmentsAllowed]),
@@ -1087,7 +1247,7 @@ final class NetworkCaptureStore {
 
     // MARK: - 全格式响应体/请求体智能解码器（兼容 Gzip / UTF-8 BOM / GB18030 / JSONP / 表单 / 图片 / 二进制 Hex）
 
-    enum DecodedBodyKind: String, Sendable, Equatable {
+    nonisolated enum DecodedBodyKind: String, Sendable, Equatable {
         case empty = "空内容"
         case json = "JSON"
         case jsonp = "JSONP"
@@ -1102,7 +1262,7 @@ final class NetworkCaptureStore {
         case binary = "二进制"
     }
 
-    struct DecodedBodyPayload: Sendable {
+    nonisolated struct DecodedBodyPayload: Sendable {
         let kind: DecodedBodyKind
         let encodingLabel: String
         let autoDecompressedGzip: Bool
@@ -1110,9 +1270,25 @@ final class NetworkCaptureStore {
         let rawText: String
         let prettyText: String
         let isSyntaxJSON: Bool
+
+        var canGenerateModel: Bool {
+            guard !effectiveData.isEmpty, effectiveData.count <= ModelSample.limit else { return false }
+            return isSyntaxJSON || kind == .xml || effectiveData.starts(with: "bplist00".utf8) ||
+                (kind == .text && rawText.prefix(256).trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<"))
+        }
+
+        /// - Returns: 只复制结构化正文，避免导入认证头和查询串。
+        /// - Throws: 无法识别、正文已释放或二进制属性列表无效。
+        func modelText() throws -> String {
+            guard canGenerateModel else { throw ModelSample.Failure("此正文无法识别为 JSON、XML 或 Plist") }
+            if effectiveData.starts(with: "bplist00".utf8) { return try ModelSample.text(effectiveData) }
+            let source = isSyntaxJSON && prettyText.utf8.count <= ModelSample.limit ? prettyText : rawText
+            guard source.utf8.count <= ModelSample.limit else { throw ModelSample.Failure("转换后超过 8 MiB") }
+            return source
+        }
     }
 
-    static func decodeBodyPayload(data rawData: Data, contentType: String) -> DecodedBodyPayload {
+    nonisolated static func decodeBodyPayload(data rawData: Data, contentType: String) -> DecodedBodyPayload {
         guard !rawData.isEmpty else {
             return DecodedBodyPayload(
                 kind: .empty,
@@ -1250,9 +1426,12 @@ final class NetworkCaptureStore {
         )
     }
 
-    /// 生成 Charles / Proxyman 风格标准 16 字节对齐 Hex + ASCII 视图（默认上限 64 KB，保证 60fps）
-    static func formatHexDump(_ data: Data, maxBytes: Int = 64 * 1024) -> String {
+    nonisolated static let hexPreviewLimit = 64 * 1024
+
+    /// 限制转换规模，避免大正文展开为数百万个字符。
+    static func formatHexDump(_ data: Data, maxBytes: Int = hexPreviewLimit) -> String {
         guard !data.isEmpty else { return "" }
+        let maxBytes = max(0, maxBytes)
         let slice = data.prefix(maxBytes)
         let bytes = [UInt8](slice)
         var lines: [String] = []
@@ -1280,12 +1459,12 @@ final class NetworkCaptureStore {
         }
         if data.count > maxBytes {
             lines.append("")
-            lines.append("… 其余 \(ByteCountFormatter.string(fromByteCount: Int64(data.count - maxBytes), countStyle: .file)) 未展开，请点击右上角「导出」保存完整二进制文件。")
+            lines.append("… 其余 \(ByteCountFormatter.string(fromByteCount: Int64(data.count - maxBytes), countStyle: .file)) 未展开，可导出已捕获的数据。")
         }
         return lines.joined(separator: "\n")
     }
 
-    private static func stripUTF8BOM(_ data: Data) -> Data {
+    private nonisolated static func stripUTF8BOM(_ data: Data) -> Data {
         if data.count >= 3,
            data[data.startIndex] == 0xEF,
            data[data.startIndex + 1] == 0xBB,
@@ -1295,7 +1474,7 @@ final class NetworkCaptureStore {
         return data
     }
 
-    private static func decodeTextWithCharset(_ data: Data, contentType: String) -> (String?, String) {
+    private nonisolated static func decodeTextWithCharset(_ data: Data, contentType: String) -> (String?, String) {
         let stripped = stripUTF8BOM(data)
         // 显式指定 GBK / GB2312 / GB18030
         if contentType.contains("gbk") || contentType.contains("gb2312") || contentType.contains("gb18030") {
@@ -1327,7 +1506,7 @@ final class NetworkCaptureStore {
         return (nil, "Binary")
     }
 
-    private static func isLikelyBinary(data: Data, decodedSample: String) -> Bool {
+    private nonisolated static func isLikelyBinary(data: Data, decodedSample: String) -> Bool {
         let sample = data.prefix(2048)
         guard !sample.isEmpty else { return false }
         var suspiciousCount = 0
@@ -1346,7 +1525,7 @@ final class NetworkCaptureStore {
         return !sampleChars.isEmpty && Double(replacementCount) / Double(sampleChars.count) > 0.15
     }
 
-    private static func extractPrettyJSONP(from text: String) -> String? {
+    private nonisolated static func extractPrettyJSONP(from text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let openParen = trimmed.firstIndex(of: "("),
               let closeParen = trimmed.lastIndex(of: ")"),
@@ -1363,11 +1542,11 @@ final class NetworkCaptureStore {
         return prettyPrintedJSON(from: Data(inner.utf8))
     }
 
-    private static func formatFormURLEncoded(_ text: String) -> String {
+    private nonisolated static func formatFormURLEncoded(_ text: String) -> String {
         let pairs = text.split(separator: "&")
         guard !pairs.isEmpty else { return text }
         return pairs.map { pair -> String in
-            let kv = pair.split(separator: "=", maxSplits: 1)
+            let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             let k = String(kv[0]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(kv[0])
             let v = kv.count > 1
                 ? (String(kv[1]).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(kv[1]))
@@ -1377,7 +1556,7 @@ final class NetworkCaptureStore {
     }
 
     /// 零外部依赖 Gzip 解压（zlib `inflateInit2_` with `16 + MAX_WBITS`，带 8 MB 解压炸弹防护上限）
-    static func gunzip(_ data: Data, maxOutputBytes: Int = 8 * 1024 * 1024) -> Data? {
+    nonisolated static func gunzip(_ data: Data, maxOutputBytes: Int = 8 * 1024 * 1024) -> Data? {
         guard data.count >= 18 else { return nil }
         var stream = z_stream()
         var status = inflateInit2_(&stream, 16 + MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
@@ -1413,5 +1592,25 @@ final class NetworkCaptureStore {
             return status == Z_STREAM_END || !output.isEmpty
         }
         return success ? output : nil
+    }
+}
+
+extension AppStore {
+    /// 仅在原子写入成功后提示完成，避免磁盘错误被误报为导出成功。
+    /// - Parameters:
+    ///   - url: 保存面板确认的目标。
+    ///   - makeData: 在后台生成的文件内容。
+    func saveNetworkFile(to url: URL, makeData: @escaping @Sendable () -> Data?) {
+        Task { [weak self] in
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    guard let data = makeData() else { throw CocoaError(.fileWriteUnknown) }
+                    try data.write(to: url, options: .atomic)
+                }.value
+                self?.showToast("已导出「\(url.lastPathComponent)」")
+            } catch {
+                self?.showToast("导出失败，\(error.localizedDescription)", isError: true)
+            }
+        }
     }
 }

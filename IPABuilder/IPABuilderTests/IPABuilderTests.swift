@@ -1686,7 +1686,7 @@ final class IPABuilderTests: XCTestCase {
           "items": [
             {
               "item_id": 202612,
-              "title": "IPA Builder 1.5.0 网络抓包与多语言模型生成",
+              "title": "IPA Builder 网络抓包与多语言模型生成",
               "price": 0,
               "tags": ["iOS", "macOS", "SwiftUI"]
             },
@@ -6226,5 +6226,169 @@ final class DeviceInteractionRegressionTests: XCTestCase {
             isAvailableNow: isAvailableNow,
             connectionState: isAvailableNow ? .coreDeviceReady : .offline
         )
+    }
+}
+
+extension IPABuilderTests {
+    @MainActor
+    func testHARFileKeepsLiveDiagnosticsSeparateAndHandlesExtremeDuration() async throws {
+        let capture = NetworkCaptureStore(inMemoryOnly: true)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".har")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let source = #"{"log":{"entries":[{"time":1e40,"request":{"url":"https://example.org/a"}},{"time":2.6,"request":{"url":"http://example.org/b"}},{"request":{"url":"https://example.org:99999/c"}}]}}"#
+        try Data(source.utf8).write(to: url)
+        let count = try await capture.importHARFile(url)
+        XCTAssertEqual(count, 2)
+        XCTAssertEqual(capture.entries.map(\.durationMs), [0, 3])
+        XCTAssertFalse(capture.hasReceivedFirstTraffic)
+        XCTAssertFalse(capture.hasDecryptedAnyHTTPS)
+        XCTAssertEqual(capture.selectedEntryID, capture.entries.first?.id)
+    }
+
+    @MainActor
+    func testClearDomainIncludesPendingEventsAndDropsStaleStars() {
+        let capture = NetworkCaptureStore(inMemoryOnly: true)
+        let entry = NetworkCaptureEntry(method: "GET", scheme: "https", host: "example.org", port: 443, path: "/")
+        capture.appendEntryImmediately(entry)
+        capture.starredIDs.insert(entry.id)
+        capture.enqueueCapturedEntry(NetworkCaptureEntry(method: "GET", scheme: "https", host: "example.org", port: 443, path: "/queued"))
+        capture.enqueueCapturedEntry(NetworkCaptureEntry(method: "GET", scheme: "https", host: "other.example.org", port: 443, path: "/keep"))
+        capture.clearEntries(forHost: "EXAMPLE.ORG")
+        capture.flushPendingBatch()
+        XCTAssertEqual(capture.entries.map(\.path), ["/keep"])
+        XCTAssertTrue(capture.starredIDs.isEmpty)
+        XCTAssertEqual(capture.totalCapturedCount, 1)
+    }
+
+    func testHARConfinesMetadataAndRetainsRecentEntries() throws {
+        let row = #"{"request":{"url":"https://example.org/data"},"response":{"content":{"mimeType":"application/json; boundary=private-boundary"}}}"#
+        let rows = Array(repeating: row, count: NetworkCaptureStore.maxEntries).joined(separator: ",")
+        let data = Data(#"{"log":{"entries":[{"request":{"url":"https://example.org/old"}},\#(rows)]}}"#.utf8)
+        let entries = NetworkCaptureStore.decodeHAR(data)
+        XCTAssertEqual(entries.count, NetworkCaptureStore.maxEntries)
+        let first = try XCTUnwrap(entries.first)
+        XCTAssertEqual(first.path, "/data")
+        let exported = try XCTUnwrap(NetworkCaptureStore.exportRedactedHAR(entries: [first]))
+        XCTAssertFalse(String(decoding: exported, as: UTF8.self).contains("private-boundary"))
+    }
+
+    @MainActor
+    func testRequestOnlyEvictionKeepsEmptyResponseComplete() throws {
+        let capture = NetworkCaptureStore(inMemoryOnly: true)
+        let bytes = Data(repeating: 0, count: NetworkProxyServer.maxCaptureBodyBytes)
+        for _ in 0...(NetworkCaptureStore.maxTotalPayloadBytes / bytes.count) {
+            capture.appendEntryImmediately(NetworkCaptureEntry(method: "POST", scheme: "https", host: "example.org", port: 443, path: "/", requestBodyData: bytes))
+        }
+        let first = try XCTUnwrap(capture.entries.first)
+        XCTAssertTrue(first.requestBodyTruncated)
+        XCTAssertFalse(first.responseBodyTruncated)
+    }
+
+    func testModelArrayCombinesPagesAfterEmptyFirstResult() throws {
+        let sample = #"[{"items":[]},{"items":[{"title":"One","amount":1}]},{"items":[{"amount":1.5}]}]"#
+        let options = JSONModelGenerator.Options(language: .swift, framework: .swiftCodableStruct, rootName: "Page", allOptional: false)
+        let result = try XCTUnwrap(JSONModelGenerator.generate(fromJSONText: sample, options: options))
+        XCTAssertTrue(result.primaryCode.contains("let title: String?"))
+        XCTAssertTrue(result.primaryCode.contains("let amount: Double"))
+    }
+}
+
+extension IPABuilderTests {
+    @MainActor
+    func testProxyTransitionRejectsStopAndPortChangeDuringSetup() async {
+        let capture = NetworkCaptureStore(inMemoryOnly: true)
+        capture.isRunning = true
+        capture.isTogglingSystemProxy = true
+        await capture.stopProxy()
+        let switched = await capture.switchPort(to: 9123, mockRules: [], bypassDomains: [])
+        XCTAssertFalse(switched)
+        XCTAssertTrue(capture.isRunning)
+        XCTAssertEqual(capture.preferredPort, 8888)
+        capture.isTogglingSystemProxy = false
+        let enabled = await capture.setSystemProxy(enabled: true)
+        XCTAssertTrue(enabled.succeeded)
+        await capture.stopProxy()
+        XCTAssertFalse(capture.isRunning)
+        XCTAssertFalse(capture.systemProxyEnabled)
+        XCTAssertFalse(capture.proxyBusy)
+    }
+
+    func testUnreadableProxyBackupIsPreserved() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("invalid".utf8).write(to: url)
+        let manager = SystemProxyManager(backupURL: url)
+        let restored = await manager.restoreSystemProxy()
+        let pending = await manager.needsRestoration
+        XCTAssertFalse(restored)
+        XCTAssertTrue(pending)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    }
+}
+
+extension IPABuilderTests {
+    @MainActor
+    func testHARRejectsOversizedFileWithoutClearingVisibleSession() async throws {
+        let capture = NetworkCaptureStore(inMemoryOnly: true)
+        capture.addTimelineMarker(label: "保留")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data().write(to: url)
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        try file.truncate(atOffset: UInt64(NetworkCaptureStore.maxTotalPayloadBytes + 1))
+        do {
+            _ = try await capture.importHARFile(url)
+            XCTFail("超出内存预算的文件不应进入解析")
+        } catch {
+            XCTAssertEqual((error as? CocoaError)?.code, .fileReadTooLarge)
+        }
+        XCTAssertTrue(capture.entries.first?.markerLabel?.hasPrefix("保留") == true)
+    }
+}
+
+extension IPABuilderTests {
+    @MainActor
+    func testFlowKeepsActionGroupTrailingAndCentersDifferentControlHeights() {
+        let layout = AppFlowLayout(spacing: 6, trailingLast: true)
+        let controls = [CGSize(width: 76, height: 24), CGSize(width: 80, height: 14), CGSize(width: 108, height: 22)]
+        let wide = layout.arrangement(controls, width: 400)
+        XCTAssertEqual(wide.frames.map(\.midY), [12, 12, 12])
+        XCTAssertEqual(wide.frames.last?.maxX, 400)
+        let exact = layout.arrangement(controls, width: 276)
+        XCTAssertEqual(exact.size.height, 24)
+        let narrow = layout.arrangement(controls, width: 275.5)
+        XCTAssertEqual(narrow.frames.last?.minY, 30)
+        XCTAssertEqual(narrow.frames.last?.maxX, 275.5)
+        XCTAssertEqual(narrow.size.height, 52)
+    }
+
+    @MainActor
+    func testResponseModesMatchDecodedContent() {
+        typealias Mode = NetworkDebuggerView.ResponseViewMode
+        XCTAssertEqual(Mode.available(for: .empty, isJSON: false), [])
+        XCTAssertEqual(Mode.available(for: .image, isJSON: false), [.image, .hex])
+        XCTAssertEqual(Mode.available(for: .binary, isJSON: false), [.hex])
+        XCTAssertEqual(Mode.available(for: .json, isJSON: true), [.pretty, .tree, .raw, .hex])
+        XCTAssertEqual(Mode.available(for: .xml, isJSON: false), [.pretty, .raw, .hex])
+    }
+
+    @MainActor
+    func testHexPreviewBoundary() {
+        let bytes = Data([0, 1, 2])
+        XCTAssertFalse(NetworkCaptureStore.formatHexDump(bytes, maxBytes: 3).contains("未展开"))
+        XCTAssertTrue(NetworkCaptureStore.formatHexDump(bytes, maxBytes: 2).contains("未展开"))
+        XCTAssertTrue(NetworkCaptureStore.formatHexDump(bytes, maxBytes: -1).contains("未展开"))
+    }
+
+    @MainActor
+    func testFlowNaturalWidthAndEmptyContent() {
+        let layout = AppFlowLayout(spacing: 8)
+        XCTAssertEqual(layout.arrangement([], width: nil).size, .zero)
+        let sizes = [CGSize(width: 300, height: 20), CGSize(width: 320, height: 24)]
+        XCTAssertEqual(layout.arrangement(sizes, width: .infinity).size, CGSize(width: 628, height: 24))
+        let wrapped = layout.arrangement(sizes, width: 320)
+        XCTAssertEqual(wrapped.frames.map(\.minX), [0, 0])
+        XCTAssertEqual(wrapped.size.height, 52)
     }
 }

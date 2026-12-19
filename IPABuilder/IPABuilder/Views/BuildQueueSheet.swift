@@ -67,7 +67,9 @@ struct BuildQueueSheet: View {
                                 }
                             }
                             .labelsHidden()
-                            .fixedSize()
+                            .pickerStyle(.menu)
+                            .frame(maxWidth: 250, alignment: .leading)
+                            .help(targetProject?.displayTitle ?? "选择工程")
 
                             let avails = targetProject.map { store.packagingAvailabilities(for: $0) } ?? []
                             let selectedCanPackage = avails.first(where: { $0.type == selectedPackType })?.canPackage ?? true
@@ -81,6 +83,8 @@ struct BuildQueueSheet: View {
                             .labelsHidden()
                             .fixedSize()
 
+                            Spacer(minLength: 0)
+
                             Button {
                                 if let proj = targetProject {
                                     store.enqueueBuild(projectID: proj.id, packagingType: selectedPackType, autoStart: false)
@@ -93,8 +97,6 @@ struct BuildQueueSheet: View {
                             .controlSize(.regular)
                             .disabled(!selectedCanPackage)
                             .fixedSize()
-
-                            Spacer(minLength: 0)
                         }
 
                         if let proj = targetProject, !proj.presets.isEmpty {
@@ -230,11 +232,12 @@ struct BuildQueueSheet: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
                     Text(item.projectName)
+                        .help(item.projectName)
                         .font(AppFont.bodySemibold)
                         .lineLimit(1)
                     StatusPill(text: item.packagingType.shortTitle, tint: store.accentPalette.color)
                     if let preset = item.presetName, !preset.isEmpty {
-                        StatusPill(text: preset, icon: "bookmark.fill", tint: .purple)
+                        StatusPill(text: preset, icon: "bookmark.fill", tint: .purple).help(preset)
                     }
                 }
                 Text("\(item.scheme) / \(item.configuration)")
@@ -271,8 +274,11 @@ struct BuildQueueSheet: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 14))
                         .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("从队列移除")
                 .help("从队列移除")
             }
         }

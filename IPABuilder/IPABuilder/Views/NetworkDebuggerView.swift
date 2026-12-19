@@ -9,7 +9,19 @@ import UniformTypeIdentifiers
 /// 3. 零门槛配置体验：顶部清晰分离「服务器」与「端口」两个独立胶囊（支持改端口），内置图文对照向导、扫码/隔空投送证书与一键本机自测；
 /// 4. 严格合规：纯内存环形保留最近 2,000 条记录，默认直连放行苹果/银行/微信/支付宝域名，导出的 HAR 与缺陷单自动脱敏。
 struct NetworkDebuggerView: View {
+    @Environment(\.openWindow) private var openWindow
     @Bindable var store: AppStore
+    var standalone = false
+    @State private var conversion = ModelSampleConversion()
+    @State private var modelPanel: CaptureModelPanel
+
+    init(store: AppStore, standalone: Bool = false, modelPanel: CaptureModelPanel? = nil,
+         initialTab: InspectorTab = .response) {
+        self.store = store
+        self.standalone = standalone
+        _modelPanel = State(initialValue: modelPanel ?? CaptureModelPanel())
+        _inspectorTab = State(initialValue: initialTab)
+    }
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var showDomainSidebar = true
@@ -25,7 +37,7 @@ struct NetworkDebuggerView: View {
     @State private var showMarkerPrompt = false
     @State private var markerLabelInput = ""
 
-    @State private var inspectorTab: InspectorTab = .response
+    @State private var inspectorTab: InspectorTab
     @State private var responseSearchQuery = ""
     @State private var headerSearchQuery = ""
     @State private var responseMatchCount = 0
@@ -38,20 +50,13 @@ struct NetworkDebuggerView: View {
     @State private var showMutedDomainsSection = false
     @State private var isInstallingSimCert = false
     @State private var showCertSecurityExplain = false
-    @State private var isDropTargetHAR = false
-
-    private struct ModelGeneratorPayload: Identifiable {
-        let id = UUID()
-        let jsonText: String
-        let suggestedRootName: String
-    }
+    @State private var isDropTargetNetworkFile = false
 
     private struct JWTInspectorPayload: Identifiable {
         let id = UUID()
         let tokens: [DecodedJWTToken]
     }
 
-    @State private var modelGeneratorPayload: ModelGeneratorPayload? = nil
     @State private var jwtInspectorPayload: JWTInspectorPayload? = nil
     @State private var diffTargetEntry: NetworkCaptureEntry? = nil
 
@@ -92,11 +97,22 @@ struct NetworkDebuggerView: View {
         return String(format: "%.1f", rounded)
     }
 
-    private enum ResponseViewMode: String, CaseIterable, Identifiable {
+    enum ResponseViewMode: String, Identifiable {
+        case image = "图片"
         case pretty = "美化"
         case tree = "树状"
         case raw = "原始"
         case hex = "Hex"
+
+        static func available(for kind: NetworkCaptureStore.DecodedBodyKind, isJSON: Bool) -> [Self] {
+            switch kind {
+            case .empty: return []
+            case .binary: return [.hex]
+            case .image: return [.image, .hex]
+            default: return isJSON ? [.pretty, .tree, .raw, .hex] : [.pretty, .raw, .hex]
+            }
+        }
+
         var id: String { rawValue }
     }
 
@@ -111,7 +127,7 @@ struct NetworkDebuggerView: View {
         case mapRemote(NetworkMapRemoteRule)
     }
 
-    private enum InspectorTab: String, CaseIterable, Identifiable {
+    enum InspectorTab: String, CaseIterable, Identifiable {
         case overview = "概览"
         case request = "请求"
         case response = "响应"
@@ -132,7 +148,7 @@ struct NetworkDebuggerView: View {
     }
 
     private var domainSummaries: [(host: String, count: Int, errorCount: Int)] {
-        capture.domainSummaries()
+        modelPanel.domains ?? capture.domainSummaries()
     }
 
     private var enabledMockRules: [NetworkMockRule] {
@@ -152,9 +168,10 @@ struct NetworkDebuggerView: View {
     }
 
     var body: some View {
+        @Bindable var panel = modelPanel
         GeometryReader { viewport in
             VStack(spacing: 10) {
-                topControlBar(compact: viewport.size.width < 970)
+                topControlBar(compact: viewport.size.width < 1100)
 
                 if hasAnySmartStatusNotice {
                     smartStatusStrip
@@ -176,12 +193,17 @@ struct NetworkDebuggerView: View {
                             inspectorColumn.frame(maxWidth: .infinity)
                         } else {
                             HSplitView {
-                                waterfallColumn(compact: false)
-                                    .padding(.trailing, 5)
-                                    .frame(minWidth: 340, idealWidth: 400, maxWidth: .infinity)
-                                inspectorColumn
-                                    .padding(.leading, 5)
-                                    .frame(minWidth: 380, idealWidth: 450, maxWidth: .infinity)
+                                GeometryReader { pane in
+                                    waterfallColumn(compact: false)
+                                        .frame(width: max(0, pane.size.width - 5), height: pane.size.height)
+                                }
+                                .frame(minWidth: 340, idealWidth: 400)
+                                GeometryReader { pane in
+                                    inspectorColumn
+                                        .frame(width: max(0, pane.size.width - 5), height: pane.size.height)
+                                        .padding(.leading, 5)
+                                }
+                                .frame(minWidth: 380, idealWidth: 450)
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
@@ -210,6 +232,7 @@ struct NetworkDebuggerView: View {
                     Task { await capture.replaySelectedEntry() }
                 }
                 .keyboardShortcut("r", modifiers: [.command, .option])
+                .disabled(capture.selectedEntry?.canReplay != true || capture.isReplaying)
                 Button("") {
                     codeFontSize = min(Self.maxCodeFontSize, clampedCodeFontSize + 1.0)
                 }
@@ -226,12 +249,21 @@ struct NetworkDebuggerView: View {
             .opacity(0.001)
             .allowsHitTesting(false)
         }
+        .onDisappear { conversion.cancel() }
+        .sheet(item: $panel.active, onDismiss: modelPanel.resumeList) { draft in
+            JSONModelGeneratorSheet(jsonText: draft.text, suggestedRootName: draft.root,
+                onCopyToast: { _ in }, onClose: { modelPanel.active = nil }, workspaceStore: store,
+                captureDraft: draft, hostSize: modelPanel.bounds, saveCapture: { modelPanel.saved = $0 })
+                .preferredColorScheme(store.resolvedColorScheme)
+                .interactiveDismissDisabled()
+        }
         .onChange(of: capture.selectedEntryID) { _, _ in
             responseSearchQuery = ""
             headerSearchQuery = ""
             responseMatchCount = 0
             responseActiveMatchIndex = 0
-            responseViewMode = .pretty
+            // 十六进制展开成本随响应大小增长，仅对主动选择的请求生效。
+            if responseViewMode == .hex { responseViewMode = .pretty }
         }
         .onChange(of: responseSearchQuery) { _, _ in
             responseActiveMatchIndex = 0
@@ -313,16 +345,7 @@ struct NetworkDebuggerView: View {
             .environment(\.colorScheme, store.resolvedColorScheme)
             .preferredColorScheme(store.resolvedColorScheme)
         }
-        .sheet(item: $modelGeneratorPayload) { payload in
-            JSONModelGeneratorSheet(
-                jsonText: payload.jsonText,
-                suggestedRootName: payload.suggestedRootName,
-                onCopyToast: { msg in store.showToast(msg) },
-                onClose: { modelGeneratorPayload = nil }
-            )
-            .environment(\.colorScheme, store.resolvedColorScheme)
-            .preferredColorScheme(store.resolvedColorScheme)
-        }
+
         .sheet(item: $jwtInspectorPayload) { payload in
             JWTInspectorSheet(
                 tokens: payload.tokens,
@@ -380,7 +403,19 @@ struct NetworkDebuggerView: View {
         }
     }
 
-    // MARK: - 顶部三区语义控制条（引擎态 · 工作模式 · 工具与视图，精简至 9 个核心控件，1280px 优雅零拥挤）
+    // MARK: - 顶部控制条
+
+    private func changePort(to port: UInt16) async {
+        let changed = await capture.switchPort(to: port, mockRules: store.networkMockRules,
+                                               mapRemoteRules: store.networkMapRemoteRules,
+                                               bypassDomains: store.networkBypassDomains,
+                                               pinnedDomains: store.networkPinnedDomains)
+        if changed {
+            store.showToast("当前代理端口为 \(String(capture.listenPort))")
+        } else {
+            store.showToast(capture.lastError ?? "端口未切换，请等待当前操作完成", isError: true)
+        }
+    }
 
     private func topControlBar(compact: Bool) -> some View {
         let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 7)) : AnyLayout(HStackLayout(spacing: 6))
@@ -410,10 +445,10 @@ struct NetworkDebuggerView: View {
                             }
                         }
                     } label: {
-                        if capture.isStarting {
+                        if capture.isStarting || capture.isStopping {
                             HStack(spacing: 5) {
                                 ProgressView().controlSize(.mini)
-                                Text("启动中…")
+                                Text(capture.isStopping ? "停止中…" : "启动中…")
                             }
                         } else {
                             Label(
@@ -423,6 +458,7 @@ struct NetworkDebuggerView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(capture.proxyBusy)
                     .tint(capture.isRunning ? .red : store.accentPalette.color)
                     .controlSize(.small)
                     .fixedSize()
@@ -516,14 +552,7 @@ struct NetworkDebuggerView: View {
                             ForEach([UInt16(8888), 8889, 9090, 9999], id: \.self) { port in
                                 Button("\(capture.listenPort == port ? "✓ " : "")使用端口 \(String(port))") {
                                     Task {
-                                        await capture.switchPort(
-                                            to: port,
-                                            mockRules: store.networkMockRules,
-                                            mapRemoteRules: store.networkMapRemoteRules,
-                                            bypassDomains: store.networkBypassDomains,
-                                            pinnedDomains: store.networkPinnedDomains
-                                        )
-                                        store.showToast("代理端口已切换为 \(String(capture.listenPort))")
+                                        await changePort(to: port)
                                     }
                                 }
                             }
@@ -542,6 +571,7 @@ struct NetworkDebuggerView: View {
                         .menuStyle(.borderlessButton)
                         .menuIndicator(.hidden)
                         .fixedSize()
+                        .disabled(capture.proxyBusy)
                         .help("更换代理监听端口")
                     }
                     .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
@@ -552,24 +582,11 @@ struct NetworkDebuggerView: View {
                     .fixedSize()
 
                     // 【中区 · 工作模式】HTTPS 明文 + 本机/模拟器一键代理托管 + 弱网限速
-                    Toggle(isOn: Binding(
-                        get: { capture.decryptHTTPS },
-                        set: { val in
-                            capture.decryptHTTPS = val
-                            store.syncAllNetworkProxyRules()
-                        }
-                    )) {
-                        Text("HTTPS")
-                            .font(AppFont.caption)
-                    }
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .fixedSize()
-                    .help("开启后解密并展示 HTTPS 明文响应；关闭则纯透明直连透传")
+                    httpsMenu
 
                     Button {
                         Task {
-                            if !capture.isRunning && !capture.systemProxyEnabled {
+                            if !capture.isRunning && capture.shouldEnableSystemProxy {
                                 await capture.startProxy(
                                     mockRules: store.networkMockRules,
                                     mapRemoteRules: store.networkMapRemoteRules,
@@ -577,7 +594,7 @@ struct NetworkDebuggerView: View {
                                     pinnedDomains: store.networkPinnedDomains
                                 )
                             }
-                            let res = await capture.setSystemProxy(enabled: !capture.systemProxyEnabled)
+                            let res = await capture.setSystemProxy(enabled: capture.shouldEnableSystemProxy)
                             store.showToast(res.message, isError: !res.succeeded)
                         }
                     } label: {
@@ -589,7 +606,7 @@ struct NetworkDebuggerView: View {
                             }
                         } else {
                             Label(
-                                capture.systemProxyEnabled ? "本机代理中" : "本机代理",
+                                capture.needsProxyRestore ? "重试还原" : (capture.systemProxyEnabled ? "本机代理中" : "本机代理"),
                                 systemImage: capture.systemProxyEnabled ? "laptopcomputer.and.iphone" : "macbook.and.iphone"
                             )
                             .font(AppFont.caption)
@@ -599,7 +616,7 @@ struct NetworkDebuggerView: View {
                     .tint(capture.systemProxyEnabled ? store.accentPalette.color : nil)
                     .controlSize(.small)
                     .fixedSize()
-                    .disabled(capture.isTogglingSystemProxy)
+                    .disabled(capture.proxyBusy)
                     .help("一键托管 macOS 系统与 Xcode iOS 模拟器代理（停止抓包或退出软件时自动无损还原）")
 
                     Menu {
@@ -719,6 +736,7 @@ struct NetworkDebuggerView: View {
                         }
                     }
 
+                    if compact { Spacer(minLength: 6) }
                     HStack(spacing: 4) {
                         Button {
                             withAnimation(.easeInOut(duration: 0.16)) {
@@ -747,11 +765,19 @@ struct NetworkDebuggerView: View {
                         .help(showInspectorSidebar ? "收起右侧详情检查器" : "展开右侧详情检查器")
                     }
 
+                    Button { showGenerator(modelPanel.saved ?? CaptureModelDraft()) } label: {
+                        Label(modelPanel.saved == nil ? "模型生成器" : "继续模型草稿", systemImage: "curlybraces.square")
+                    }
+                    .controlSize(.small).fixedSize()
+                    .help("在当前窗口编辑模型。也可在请求或响应中点击「生成模型」。")
+
                     Menu {
+                        if !standalone { Button("独立抓包窗口") { openWindow(id: "network-workbench") } }
+                        Divider()
                         Button("导入标准 .har 抓包文件…") {
                             importHARFile()
                         }
-                        Button("导出脱敏 .har 记录…") {
+                        Button("导出脱敏 HAR（不含正文）…") {
                             exportRedactedHARFile()
                         }
                         .disabled(capture.entries.isEmpty)
@@ -948,14 +974,7 @@ struct NetworkDebuggerView: View {
                                         .textFieldStyle(.plain)
                                         .font(AppFont.micro)
                                     if !domainSearchQuery.isEmpty {
-                                        Button {
-                                            domainSearchQuery = ""
-                                        } label: {
-                                            Image(systemName: "xmark.circle.fill")
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .buttonStyle(.plain)
+                                        SearchClearButton(text: $domainSearchQuery)
                                     }
                                 }
                                 .padding(.horizontal, 7)
@@ -1090,9 +1109,11 @@ struct NetworkDebuggerView: View {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 12, height: 14)
+                            .frame(width: 18, height: 20)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(isExpanded ? "收起路径" : "展开路径")
                 }
 
                 Button {
@@ -1152,7 +1173,16 @@ struct NetworkDebuggerView: View {
                         targetPort: 8080
                     )
                 }
-                Button("设为「直连放行」（绕过 HTTPS 解密）") {
+                Button("按需解密此域名") {
+                    capture.decryptionHosts.insert(host.lowercased())
+                    capture.sessionBypass.remove(host.lowercased())
+                    capture.selectiveHTTPS = true
+                    capture.decryptHTTPS = true
+                    store.syncAllNetworkProxyRules()
+                }
+                .disabled(NetworkProxyServer.shouldBypassDecryption(host: host, decryptHTTPS: true, userBypassDomains: store.networkBypassDomains))
+                Button("本次抓包直连") { bypassForSession(host) }
+                Button("始终直连此域名") {
                     store.addNetworkBypassDomain(host)
                 }
                 if let pid = store.selectedProjectID {
@@ -1207,24 +1237,73 @@ struct NetworkDebuggerView: View {
 
     // MARK: - 统一单行智能状态胶囊条（Smart Status Strip · 最多占 1 行 32pt，绝不层叠挤压工作区）
 
+    private var httpsMenu: some View {
+        Menu {
+            Button("仅转发") {
+                capture.decryptHTTPS = false
+                store.syncAllNetworkProxyRules()
+            }
+            Button("按需解密（仅选中域名）") {
+                capture.decryptHTTPS = true
+                capture.selectiveHTTPS = true
+                store.syncAllNetworkProxyRules()
+                if capture.decryptionHosts.isEmpty { store.showToast("右键域名即可选择需要解密的 HTTPS 请求") }
+            }
+            Button("全局解密（保留直连规则）") {
+                capture.decryptHTTPS = true
+                capture.selectiveHTTPS = false
+                store.syncAllNetworkProxyRules()
+            }
+            if !capture.decryptionHosts.isEmpty {
+                Menu("移出按需解密列表") {
+                    ForEach(capture.decryptionHosts.sorted(), id: \.self) { host in
+                        Button(host) {
+                            capture.decryptionHosts.remove(host)
+                            store.syncAllNetworkProxyRules()
+                        }
+                    }
+                }
+            }
+            if !capture.sessionBypass.isEmpty {
+                Menu("撤销本次直连") {
+                    ForEach(capture.sessionBypass.sorted(), id: \.self) { host in
+                        Button(host) {
+                            capture.sessionBypass.remove(host)
+                            store.syncAllNetworkProxyRules()
+                        }
+                    }
+                }
+            }
+        } label: {
+            Text("HTTPS · \(capture.httpsModeTitle)").font(AppFont.caption)
+        }
+        .fixedSize()
+        .controlSize(.small)
+        .help("仅影响新连接，已设置的直连规则优先")
+    }
+
+    private func bypassForSession(_ host: String) {
+        capture.sessionBypass.insert(host.lowercased())
+        store.syncAllNetworkProxyRules()
+        store.showToast("本次抓包期间该域名的新连接只转发，不解密。可在 HTTPS 菜单撤销。")
+    }
+
     private var frequentTLSFailure: (host: String, count: Int)? {
         guard capture.decryptHTTPS, capture.isRunning else { return nil }
-        return capture.frequentTLSFailure(excluding: store.networkBypassDomains)
+        return capture.frequentTLSFailure(excluding: store.networkBypassDomains + capture.sessionBypass.sorted())
     }
 
     private var hasAnySmartStatusNotice: Bool {
         let hasErr = !(capture.lastError?.isEmpty ?? true)
-        let hasTLSWarn = capture.tlsHandshakeFailureCount > 0 && !capture.hasDecryptedAnyHTTPS
         let hasRulesOrThrottle = !enabledMockRules.isEmpty || !enabledMapRemoteRules.isEmpty || capture.throttlingProfile != .disabled
         let hasDiffBase = capture.diffBaselineEntry != nil
-        return hasErr || frequentTLSFailure != nil || hasTLSWarn || capture.showStopWiFiReminder || hasRulesOrThrottle || hasDiffBase
+        return hasErr || frequentTLSFailure != nil || capture.showStopWiFiReminder || hasRulesOrThrottle || hasDiffBase
     }
 
     private var smartStatusStrip: some View {
         let hasErr = !(capture.lastError?.isEmpty ?? true)
-        let hasTLSWarn = capture.tlsHandshakeFailureCount > 0 && !capture.hasDecryptedAnyHTTPS
         let tint: Color = {
-            if hasErr || hasTLSWarn || capture.showStopWiFiReminder { return .orange }
+            if hasErr || capture.showStopWiFiReminder { return .orange }
             if !enabledMockRules.isEmpty || !enabledMapRemoteRules.isEmpty { return .purple }
             if capture.throttlingProfile != .disabled { return .orange }
             return .blue
@@ -1244,33 +1323,12 @@ struct NetworkDebuggerView: View {
                     .controlSize(.small)
             } else if let failure = frequentTLSFailure {
                 Image(systemName: "lock.trianglebadge.exclamationmark.fill").foregroundStyle(.orange)
-                Text("\(failure.host) 握手失败 \(failure.count) 次，可能未信任证书或启用了证书锁定")
+                Text("\(failure.host) 近一分钟内握手失败 \(failure.count) 次")
                     .font(AppFont.captionRegular).lineLimit(1)
                 Spacer(minLength: 4)
-                Button("直连此域名") { store.addNetworkBypassDomain(failure.host) }
+                Button("本次直连") { bypassForSession(failure.host) }
                     .controlSize(.small).help("后续连接仅转发，不解密此域名的流量")
                 Button("证书指引") { setupGuideDraft = SheetDraft(.iPhone) }.controlSize(.small)
-            } else if hasTLSWarn {
-                Image(systemName: "lock.trianglebadge.exclamationmark.fill")
-                    .foregroundStyle(.orange)
-                Text("HTTPS 握手失败，请检查设备是否信任联调证书。")
-                    .font(AppFont.captionRegular)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Button("暂切直连") {
-                    capture.decryptHTTPS = false
-                    store.syncAllNetworkProxyRules()
-                    store.showToast("已切为直连透传模式（无需装证书即可查看域名与放行 HTTPS）")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                Button("证书指引") {
-                    setupGuideDraft = SheetDraft(.iPhone)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-                .controlSize(.small)
             } else if capture.showStopWiFiReminder {
                 Image(systemName: "wifi.exclamationmark")
                     .foregroundStyle(.orange)
@@ -1362,17 +1420,17 @@ struct NetworkDebuggerView: View {
                     HStack(alignment: .top, spacing: 10) {
                         stepTile(
                             number: "1",
-                            title: "在手机 Wi-Fi 配置手动代理",
+                            title: "配置 Wi-Fi 代理",
                             body: "与 Mac 连接同一 Wi-Fi，进入「设置 › 无线局域网 › 当前网络 ⓘ › 配置代理 › 手动」，依次填写：\n服务器：\(capture.activeIPAddress)  ·  端口：\(String(capture.listenPort))，保存生效。"
                         )
                         stepTile(
                             number: "2",
-                            title: "安装联调根证书（HTTPS 必需）",
+                            title: "安装 HTTPS 根证书",
                             body: "使用手机相机扫描右侧二维码，或在 Safari 访问 http://ipa.local 下载描述文件，随后前往「设置」完成安装。"
                         )
                         stepTile(
                             number: "3",
-                            title: "开启根证书完全信任",
+                            title: "信任根证书",
                             body: "前往「设置 › 通用 › 关于本机 › 证书信任设置」，开启 IPA Builder Dev CA 开关，刷新应用即可查看 HTTPS 明文。"
                         )
                     }
@@ -1438,7 +1496,7 @@ struct NetworkDebuggerView: View {
                     .background(store.accentPalette.color, in: Circle())
                 Text(title)
                     .font(AppFont.bodySemibold)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Text(verbatim: body)
                 .font(AppFont.captionRegular)
@@ -1458,7 +1516,11 @@ struct NetworkDebuggerView: View {
     // MARK: - 中栏：60fps 多列请求瀑布流
 
     private func waterfallColumn(compact: Bool) -> some View {
-        SurfaceCard(padding: 0) {
+        let suspended = modelPanel.visibleCount != nil
+        let visible = suspended ? [] : filteredEntries
+        let visibleCount = modelPanel.visibleCount ?? visible.lazy.filter { !$0.isMarker }.count
+        let chronological = capture.sortColumn == .time && capture.sortDirection == .ascending
+        return SurfaceCard(padding: 0) {
             VStack(spacing: 0) {
                 // 搜索框 + 方法筛选 + 状态/慢请求筛选 + 内容类型筛选
                 VStack(spacing: 7) {
@@ -1472,15 +1534,17 @@ struct NetworkDebuggerView: View {
                                 .font(AppFont.secondary)
                                 .focused($focusedSearchField, equals: .waterfall)
                                 .help("支持高级组合筛选，例如：status:500 method:post host:api -cdn（快捷键 ⌘F）")
-                            if !capture.searchQuery.isEmpty {
-                                Button {
-                                    capture.searchQuery = ""
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.secondary)
+                            if capture.hasActiveFilters {
+                                Button { capture.resetFilters() } label: {
+                                    Image(systemName: "line.3.horizontal.decrease.circle.fill")
                                 }
                                 .buttonStyle(.plain)
+                                .foregroundStyle(Color.accentColor)
+                                .accessibilityLabel("清除全部筛选")
+                                .help("清除搜索和全部筛选条件，保留静音规则")
+                            }
+                            if !capture.searchQuery.isEmpty {
+                                SearchClearButton(text: Bindable(capture).searchQuery)
                             }
                         }
                         .padding(.horizontal, 9)
@@ -1596,18 +1660,18 @@ struct NetworkDebuggerView: View {
 
                 AppDivider()
 
-                if filteredEntries.isEmpty {
+                if suspended ? !modelPanel.hadRows : visible.isEmpty {
                     waterfallEmptyState
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     NetworkWaterfallTableView(
                         compact: compact,
-                        entries: filteredEntries,
+                        suspended: suspended,
+                        entries: visible,
                         selectedID: capture.selectedEntryID,
                         starredIDs: capture.starredIDs,
                         diffBaselineID: capture.diffBaselineEntryID,
-                        hasDecryptedAnyHTTPS: capture.hasDecryptedAnyHTTPS,
-                        autoScrollToLatest: capture.autoScrollToLatest,
+                        autoScrollToLatest: capture.autoScrollToLatest && chronological,
                         onSelect: { id in capture.selectedEntryID = id },
                         onDoubleClick: { id in
                             capture.selectedEntryID = id
@@ -1634,13 +1698,13 @@ struct NetworkDebuggerView: View {
                         },
                         onCreateMock: { entry in openMockEditor(from: entry) },
                         onCreateMapRemote: { entry in openMapRemoteEditor(from: entry) },
-                        onEditReplay: { entry in editingReplayEntry = entry },
+                        onEditReplay: { entry in if entry.canReplay && !capture.isReplaying { editingReplayEntry = entry } },
                         onPinHost: { host in store.togglePinnedCaptureDomain(host) },
                         onMuteHost: { host in store.toggleMutedCaptureDomain(host) },
                         onBypassHost: { host in store.addNetworkBypassDomain(host) },
                         onCopyCurl: { entry in
-                            ClipboardHelper.copy(NetworkCaptureStore.generateCurl(for: entry, maskSensitive: capture.maskSensitiveHeaders))
-                            store.showToast("已复制 cURL 命令")
+                            ClipboardHelper.copy(NetworkCaptureStore.generateCurl(for: entry, maskSensitive: true))
+                            store.showToast("已复制脱敏 cURL 模板，已省略正文")
                         },
                         onCopyQABug: { entry in
                             let appName = store.selectedProject?.displayTitle ?? "iOS App"
@@ -1654,7 +1718,7 @@ struct NetworkDebuggerView: View {
                 AppDivider()
 
                 // 底部实时状态遥测栏
-                AppFlowLayout(spacing: 7) {
+                AppFlowLayout(spacing: 7, trailingLast: true) {
                     HStack(spacing: 5) {
                         Circle()
                             .fill(!capture.isRunning ? Color.secondary.opacity(0.4) : (capture.isCapturePaused ? Color.orange : Color.green))
@@ -1663,7 +1727,7 @@ struct NetworkDebuggerView: View {
                             .font(AppFont.micro)
                             .foregroundStyle(capture.isCapturePaused ? .orange : .secondary)
                     }
-                    Text("显示 \(filteredEntries.filter { !$0.isMarker }.count) / 总计 \(capture.totalCapturedCount)")
+                    Text("显示 \(visibleCount) / 总计 \(capture.totalCapturedCount)")
                         .font(AppFont.code(10.5))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -1679,19 +1743,6 @@ struct NetworkDebuggerView: View {
                             .monospacedDigit()
                             .foregroundStyle(.purple)
                     }
-                    Spacer(minLength: 4)
-                    Button {
-                        capture.autoScrollToLatest.toggle()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "arrow.down.to.line")
-                                .font(.system(size: 9.5))
-                            if !compact { Text("跟随最新").font(AppFont.micro) }
-                        }
-                        .foregroundStyle(capture.autoScrollToLatest ? store.accentPalette.readableForeground(for: colorScheme) : .secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("开启后每次收到新请求自动滚动到底部最新条目")
                     if let lastClient = capture.connectedClientIPs.last {
                         Text("客户端 \(lastClient)")
                             .font(AppFont.code(10.5))
@@ -1703,6 +1754,22 @@ struct NetworkDebuggerView: View {
                             .monospacedDigit()
                             .foregroundStyle(.tertiary)
                     }
+                    Button {
+                        capture.autoScrollToLatest.toggle()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.down.to.line")
+                                .font(.system(size: 11))
+                            if !compact { Text("跟随最新").font(AppFont.micro) }
+                        }
+                        .frame(minWidth: 22, minHeight: 22)
+                        .contentShape(Rectangle())
+                        .foregroundStyle(chronological && capture.autoScrollToLatest ? store.accentPalette.readableForeground(for: colorScheme) : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!chronological)
+                    .accessibilityLabel("跟随最新请求")
+                    .help(chronological ? "在列表底部且未选中请求时自动跟随新请求" : "按时间升序排列后可跟随最新请求")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -1711,10 +1778,10 @@ struct NetworkDebuggerView: View {
         }
         .overlay(
             RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous)
-                .strokeBorder(isDropTargetHAR ? store.accentPalette.color : Color.clear, lineWidth: 2)
+                .strokeBorder(isDropTargetNetworkFile ? store.accentPalette.color : Color.clear, lineWidth: 2)
         )
-        .onDrop(of: [.fileURL], isTargeted: $isDropTargetHAR) { providers in
-            handleDroppedHARProviders(providers)
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargetNetworkFile) { providers in
+            handleDroppedNetworkFiles(providers)
         }
     }
 
@@ -1751,22 +1818,18 @@ struct NetworkDebuggerView: View {
                 Image(systemName: "line.3.horizontal.decrease.circle")
                     .font(.system(size: 28))
                     .foregroundStyle(.orange)
-                Text("已捕获 \(capture.totalCapturedCount) 条请求，但被当前筛选隐藏")
-                    .font(AppFont.bodySemibold)
-                Text("点击下方按钮即可一键还原查看全部已捕获请求。")
-                    .font(AppFont.captionRegular)
-                    .foregroundStyle(.secondary)
-                Button("显示全部请求") {
-                    capture.focusFilter = .all
-                    capture.contentTypeFilter = .all
-                    capture.statusFilter = .all
-                    capture.selectedHostFilter = nil
-                    capture.selectedPathPrefixFilter = nil
-                    capture.methodFilter = "ALL"
-                    capture.searchQuery = ""
+                if capture.hasActiveFilters {
+                    Text("没有符合筛选条件的请求").font(AppFont.bodySemibold)
+                    Button("清除筛选") { capture.resetFilters() }
+                        .buttonStyle(.borderedProminent).controlSize(.small)
+                } else {
+                    Text(store.networkMutedDomains.isEmpty ? "当前排序隐藏了时间标记" : "请在左栏查看已静音域名")
+                        .font(AppFont.secondary)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+            } else if capture.isRunning && capture.isCapturePaused {
+                Image(systemName: "pause.circle").font(.title)
+                Text("已暂停记录，代理仍在运行").font(AppFont.bodySemibold)
+                Button("继续记录") { capture.isCapturePaused = false }
             } else if capture.isRunning {
                 Image(systemName: "waveform.path.ecg")
                     .font(.system(size: 28))
@@ -1817,77 +1880,146 @@ struct NetworkDebuggerView: View {
 
     // MARK: - 右栏：请求与响应专业检查器
 
+    private func openModelSample(_ payload: NetworkCaptureStore.DecodedBodyPayload, entry: NetworkCaptureEntry, request: Bool) {
+        let root = CaptureModelDraft.name(for: entry.path, request: request)
+        conversion.convert(payload, in: store) { text in
+            showGenerator(CaptureModelDraft(text: text, root: root,
+                                            origin: request ? .request : .response, entry: entry))
+        }
+    }
+
+    private func showGenerator(_ draft: CaptureModelDraft) {
+        conversion.cancel()
+        modelPanel.open(draft, host: NSApp?.keyWindow?.contentLayoutRect.size ?? modelPanel.bounds,
+                        rows: filteredEntries, capture: capture)
+    }
+
+    private func inspectorActions(for entry: NetworkCaptureEntry) -> some View {
+        HStack(spacing: 6) {
+            Menu("规则") {
+                Button("创建 Mock 规则…") { openMockEditor(from: entry) }
+                Button("创建远程映射…") { openMapRemoteEditor(from: entry) }
+            }
+            .fixedSize()
+            Group {
+                Button(capture.isReplaying ? "重发中…" : "重发") {
+                    Task { await capture.replaySelectedEntry() }
+                }
+                .help(entry.canReplay ? "原样重发（⌥⌘R）" : "仅支持重发完整的 HTTP 请求")
+                Button("编辑重发…") { editingReplayEntry = entry }
+            }
+            .disabled(capture.isReplaying || !entry.canReplay)
+            Spacer(minLength: 0)
+            Menu {
+                Button("复制脱敏 cURL（不含正文）") {
+                    ClipboardHelper.copy(NetworkCaptureStore.generateCurl(for: entry, maskSensitive: true))
+                    store.showToast("已复制脱敏 cURL 模板，已省略正文")
+                }
+                Button("复制脱敏缺陷单") {
+                    ClipboardHelper.copy(NetworkCaptureStore.generateQABugMarkdown(
+                        for: entry, appName: store.selectedProject?.displayTitle ?? "iOS App",
+                        deviceName: entry.clientIP.isEmpty ? "真机" : entry.clientIP))
+                    store.showToast("已复制脱敏 QA 缺陷单")
+                }
+                let tokens = JWTDecoder.extractTokens(from: entry)
+                if !tokens.isEmpty {
+                    Divider()
+                    Button(tokens.contains(where: \.isExpired) ? "解码 JWT（含已过期令牌）…" : "解码 JWT…") {
+                        jwtInspectorPayload = JWTInspectorPayload(tokens: tokens)
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .fixedSize()
+            .accessibilityLabel("更多请求操作")
+            .help("复制脱敏 cURL、缺陷单或查看 JWT")
+        }
+        .controlSize(.small)
+    }
+
     private var inspectorColumn: some View {
         SurfaceCard(padding: 0) {
             if let entry = capture.selectedEntry, !entry.isMarker {
                 VStack(alignment: .leading, spacing: 0) {
                     VStack(alignment: .leading, spacing: 8) {
-                        AppFlowLayout(spacing: 6) {
-                            StatusPill(text: entry.method, tint: methodColor(entry.method))
-                            if let code = entry.statusCode {
-                                StatusPill(text: "\(code) \(entry.statusReason)", tint: statusColor(code))
-                            } else {
-                                let label = (entry.kind == .tlsPinnedError && !capture.hasDecryptedAnyHTTPS)
-                                    ? "未信任证书"
-                                    : entry.kind.badgeText
-                                StatusPill(text: label, tint: entry.kind == .tlsPinnedError ? .red : .secondary)
-                            }
-                            if let mockName = entry.matchedMockRuleName {
-                                StatusPill(text: "MOCK · \(mockName)", tint: .purple)
-                            }
-                            if let mapName = entry.mappedRemoteRuleName {
-                                StatusPill(text: "映射 · \(mapName)", tint: .indigo)
-                            }
-                            Spacer(minLength: 4)
-                            Text("\(entry.durationMs) ms · \(entry.formattedSize)")
-                                .font(AppFont.code(10.5))
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .fixedSize()
-
-                            Button {
-                                capture.toggleStar(id: entry.id)
-                            } label: {
-                                Image(systemName: capture.isStarred(entry.id) ? "star.fill" : "star")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(capture.isStarred(entry.id) ? Color.orange : Color.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help(capture.isStarred(entry.id) ? "取消标星收藏" : "标星收藏此条请求（清空列表时可保留）")
-
-                            Button {
-                                if let base = capture.diffBaselineEntry, base.id != entry.id {
-                                    diffTargetEntry = entry
+                        HStack(alignment: .top, spacing: 8) {
+                            AppFlowLayout(spacing: 6) {
+                                StatusPill(text: entry.method, tint: methodColor(entry.method)).help(entry.method)
+                                if let code = entry.statusCode {
+                                    StatusPill(text: "\(code) \(entry.statusReason)", tint: statusColor(code)).help(entry.statusReason)
                                 } else {
-                                    capture.diffBaselineEntryID = entry.id
-                                    store.showToast("已设为 Diff 对比基准，再选中另一条点击对比即可查看差异")
+                                    let label = entry.kind.badgeText
+                                    StatusPill(text: label, tint: entry.kind.isTLSFailure ? .red : .secondary)
                                 }
-                            } label: {
-                                Image(systemName: "arrow.left.arrow.right")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(capture.diffBaselineEntryID == entry.id ? Color.blue : Color.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help(capture.diffBaselineEntry != nil && capture.diffBaselineEntryID != entry.id
-                                  ? "与当前基准记录执行结构化 Diff 对比"
-                                  : "将此条设为 Diff 对比基准")
-
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.16)) {
-                                    showInspectorSidebar = false
+                                if let mockName = entry.matchedMockRuleName {
+                                    StatusPill(text: "MOCK · \(mockName)", tint: .purple).help(mockName)
                                 }
-                            } label: {
-                                Image(systemName: "sidebar.right")
-                                    .font(.system(size: 11))
+                                if let mapName = entry.mappedRemoteRuleName {
+                                    StatusPill(text: "映射 · \(mapName)", tint: .indigo).help(mapName)
+                                }
+                                Text("\(entry.durationMs) ms · \(entry.formattedSize)")
+                                    .font(AppFont.code(10.5))
+                                    .monospacedDigit()
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
                             }
-                            .buttonStyle(.plain)
-                            .help("收起右侧详情栏")
+                            HStack(spacing: 3) {
+                                Button {
+                                    capture.toggleStar(id: entry.id)
+                                } label: {
+                                    Image(systemName: capture.isStarred(entry.id) ? "star.fill" : "star")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(capture.isStarred(entry.id) ? Color.orange : Color.secondary)
+                                        .frame(width: 24, height: 24)
+                                        .contentShape(Rectangle())
+                                }
+                                .accessibilityLabel(capture.isStarred(entry.id) ? "取消标星" : "标星")
+                                .buttonStyle(.plain)
+                                .help(capture.isStarred(entry.id) ? "取消标星收藏" : "标星收藏此条请求（清空列表时可保留）")
+
+                                Button {
+                                    if let base = capture.diffBaselineEntry, base.id != entry.id {
+                                        diffTargetEntry = entry
+                                    } else {
+                                        capture.diffBaselineEntryID = entry.id
+                                        store.showToast("已设为 Diff 对比基准，再选中另一条点击对比即可查看差异")
+                                    }
+                                } label: {
+                                    Image(systemName: "arrow.left.arrow.right")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(capture.diffBaselineEntryID == entry.id ? Color.blue : Color.secondary)
+                                        .frame(width: 24, height: 24)
+                                        .contentShape(Rectangle())
+                                }
+                                .accessibilityLabel(capture.diffBaselineEntry != nil && capture.diffBaselineEntryID != entry.id ? "对比请求" : "设为对比基准")
+                                .buttonStyle(.plain)
+                                .help(capture.diffBaselineEntry != nil && capture.diffBaselineEntryID != entry.id
+                                      ? "与当前基准记录执行结构化 Diff 对比"
+                                      : "将此条设为 Diff 对比基准")
+
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        showInspectorSidebar = false
+                                    }
+                                } label: {
+                                    Image(systemName: "sidebar.right")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 24, height: 24)
+                                        .contentShape(Rectangle())
+                                }
+                                .accessibilityLabel("收起详情栏")
+                                .buttonStyle(.plain)
+                                .help("收起右侧详情栏")
+                            }
+                            .fixedSize()
                         }
 
                         HStack(alignment: .top, spacing: 6) {
-                            Text(entry.fullURL)
+                            Text(verbatim: entry.fullURL)
+                                .help(entry.fullURL)
                                 .font(AppFont.code(11.5))
                                 .foregroundStyle(.primary)
                                 .textSelection(.enabled)
@@ -1901,109 +2033,32 @@ struct NetworkDebuggerView: View {
                                 Image(systemName: "doc.on.doc")
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 20)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .help("一键复制完整请求 URL")
+                            .accessibilityLabel("复制完整请求 URL")
+                            .help("复制完整请求 URL")
                         }
 
-                        let detectedJWTs = JWTDecoder.extractTokens(from: entry)
-                        AppFlowLayout(spacing: 6) {
-                            Button {
-                                openMockEditor(from: entry)
-                            } label: {
-                                Label("Mock", systemImage: "wand.and.stars")
-                                    .font(AppFont.caption)
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(.purple)
-                            .controlSize(.small)
-                            .help("基于当前接口快速创建或编辑本地 Mock 规则")
-
-                            Button {
-                                openMapRemoteEditor(from: entry)
-                            } label: {
-                                Label("映射", systemImage: "arrow.triangle.swap")
-                                    .font(AppFont.caption)
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(.indigo)
-                            .controlSize(.small)
-                            .help("创建 Map Remote 规则，将该接口透明转发至本地或测试后端")
-
-                            Button {
-                                Task { await capture.replaySelectedEntry() }
-                            } label: {
-                                if capture.isReplaying {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Label("重发", systemImage: "arrow.trianglehead.clockwise")
-                                        .font(AppFont.caption)
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(capture.isReplaying || entry.kind == .httpsTunnel || entry.kind == .websocket)
-                            .help("原样重新发起一次该请求 (⌥⌘R)")
-
-                            Button {
-                                editingReplayEntry = entry
-                            } label: {
-                                Label("编辑重发", systemImage: "slider.horizontal.3")
-                                    .font(AppFont.caption)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(capture.isReplaying || entry.kind == .httpsTunnel || entry.kind == .websocket)
-                            .help("修改请求方法、URL、请求头或请求体后重新发送")
-
-                            Button {
-                                ClipboardHelper.copy(NetworkCaptureStore.generateCurl(for: entry, maskSensitive: capture.maskSensitiveHeaders))
-                                store.showToast("已复制 cURL 命令")
-                            } label: {
-                                Label("cURL", systemImage: "terminal")
-                                    .font(AppFont.caption)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .help("复制脱敏后的 cURL 调试命令")
-
-                            Button {
-                                let appName = store.selectedProject?.displayTitle ?? "iOS App"
-                                ClipboardHelper.copy(NetworkCaptureStore.generateQABugMarkdown(for: entry, appName: appName, deviceName: entry.clientIP.isEmpty ? "真机" : entry.clientIP))
-                                store.showToast("已复制脱敏 QA 缺陷单")
-                            } label: {
-                                Label("缺陷单", systemImage: "ladybug")
-                                    .font(AppFont.caption)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .help("一键生成并复制脱敏后的 Markdown QA 缺陷单")
-
-                            if !detectedJWTs.isEmpty {
-                                Button {
-                                    jwtInspectorPayload = JWTInspectorPayload(tokens: detectedJWTs)
-                                } label: {
-                                    Label("JWT 解码", systemImage: "key.viewfinder")
-                                        .font(AppFont.caption)
-                                }
-                                .buttonStyle(.bordered)
-                                .tint(detectedJWTs.contains(where: \.isExpired) ? .red : .teal)
-                                .controlSize(.small)
-                                .help("纯本地解码检测到 \(detectedJWTs.count) 个 JWT 令牌，查看 Payload 与过期时间")
-                            }
-                        }
+                        inspectorActions(for: entry)
 
                         if let err = entry.errorMessage, !err.isEmpty {
                             HStack(alignment: .top, spacing: 7) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(.orange)
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(err)
+                                    Text(verbatim: err)
+                                        .lineLimit(3)
+                                        .help(err)
+                                        .contextMenu {
+                                            Button("复制错误信息") { ClipboardHelper.copy(err) }
+                                        }
                                         .font(AppFont.captionRegular)
                                         .foregroundStyle(.primary)
                                         .fixedSize(horizontal: false, vertical: true)
-                                    if entry.kind == .tlsPinnedError {
-                                        HStack(spacing: 8) {
+                                    if entry.kind == .tlsCertificateRejected || entry.kind == .tlsHandshakeFailure {
+                                        AppFlowLayout(spacing: 8) {
                                             Button("查看证书信任指引") {
                                                 setupGuideDraft = SheetDraft(.iPhone)
                                             }
@@ -2186,49 +2241,43 @@ struct NetworkDebuggerView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text("请求体 Body")
+                        AppFlowLayout(spacing: 6, trailingLast: reqDecoded.kind != .empty) {
+                            Text("请求体")
                                 .font(AppFont.caption)
                                 .foregroundStyle(.secondary)
                             if reqDecoded.kind != .empty {
+                                if entry.requestBodyTruncated { Text("请求体不完整，无法重发").font(AppFont.captionRegular) }
                                 StatusPill(text: reqDecoded.kind.rawValue, tint: reqDecoded.isSyntaxJSON ? .blue : .secondary)
                             }
-                            Spacer()
-                            if reqDecoded.kind == .binary {
-                                Button("复制 Hex") {
-                                    ClipboardHelper.copy(NetworkCaptureStore.formatHexDump(reqDecoded.effectiveData))
-                                    store.showToast("已复制请求体 Hex")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            } else if !reqDecoded.prettyText.isEmpty {
-                                if reqDecoded.isSyntaxJSON {
+                            HStack(spacing: 6) {
+                                if !entry.requestBodyTruncated, reqDecoded.canGenerateModel {
                                     Button {
-                                        let base = JSONModelGenerator.suggestRootName(fromPath: entry.path)
-                                        let rootName = base.hasSuffix("Response")
-                                            ? String(base.dropLast("Response".count)) + "Request"
-                                            : "\(base)Request"
-                                        modelGeneratorPayload = ModelGeneratorPayload(
-                                            jsonText: reqDecoded.prettyText,
-                                            suggestedRootName: rootName
-                                        )
+                                        openModelSample(reqDecoded, entry: entry, request: true)
                                     } label: {
-                                        Image(systemName: "curlybraces.square").accessibilityLabel("生成模型")
-                                            .font(AppFont.caption)
+                                        Text("生成模型").font(AppFont.caption).fixedSize()
                                     }
                                     .buttonStyle(.bordered)
                                     .tint(.orange)
                                     .controlSize(.small)
-                                    .fixedSize()
-                                    .help("基于请求体 JSON 一键生成多语言数据模型（Swift / OC / Kotlin / Java / TS / JS / Flutter / Go / Python / Rust）")
+                                    .help("在模型生成器中打开请求体副本")
                                 }
-                                Button("复制请求体") {
-                                    ClipboardHelper.copy(reqDecoded.prettyText)
-                                    store.showToast("已复制请求体")
+                                if reqDecoded.kind == .binary {
+                                    Button("复制 Hex") {
+                                        ClipboardHelper.copy(NetworkCaptureStore.formatHexDump(reqDecoded.effectiveData))
+                                        store.showToast("已复制请求体 Hex 预览")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                } else if !reqDecoded.prettyText.isEmpty {
+                                    Button("复制请求体") {
+                                        ClipboardHelper.copy(reqDecoded.prettyText)
+                                        store.showToast("已复制请求体")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
                             }
+                            .fixedSize()
                         }
                         if reqDecoded.kind == .empty {
                             Text("无请求体数据")
@@ -2236,7 +2285,7 @@ struct NetworkDebuggerView: View {
                                 .foregroundStyle(.tertiary)
                                 .padding(10)
                         } else if reqDecoded.kind == .binary {
-                            let hexText = NetworkCaptureStore.formatHexDump(reqDecoded.effectiveData)
+                            let hexText = NetworkJSONPreviewCache.shared.hex(for: entry.id, request: true, data: reqDecoded.effectiveData)
                             SelectableCodeTextView(
                                 contentID: "\(entry.id.uuidString)-req-hex",
                                 text: hexText,
@@ -2297,12 +2346,7 @@ struct NetworkDebuggerView: View {
                         .textFieldStyle(.plain)
                         .font(AppFont.secondary)
                     if !headerSearchQuery.isEmpty {
-                        Button { headerSearchQuery = "" } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
+                        SearchClearButton(text: $headerSearchQuery)
                     }
                 }
                 .padding(.horizontal, 9)
@@ -2346,99 +2390,103 @@ struct NetworkDebuggerView: View {
                 data: entry.responseBodyData,
                 contentType: entry.responseContentType
             )
-            let isEffectiveImage = respDecoded.kind == .image && responseViewMode != .hex
-            let isEffectiveHex = (respDecoded.kind == .binary || responseViewMode == .hex) && !respDecoded.effectiveData.isEmpty
+            let availableModes = ResponseViewMode.available(for: respDecoded.kind, isJSON: respDecoded.isSyntaxJSON)
+            let mode = availableModes.contains(responseViewMode) ? responseViewMode : (availableModes.first ?? .pretty)
+            let isEffectiveImage = mode == .image
+            let previewImage = isEffectiveImage ? NSImage(data: respDecoded.effectiveData) : nil
+            let isEffectiveHex = mode == .hex && !respDecoded.effectiveData.isEmpty
             let fullBodyText: String = {
                 if isEffectiveHex {
-                    return NetworkCaptureStore.formatHexDump(respDecoded.effectiveData)
+                    return NetworkJSONPreviewCache.shared.hex(for: entry.id, request: false, data: respDecoded.effectiveData)
                 }
-                return responseViewMode == .raw ? respDecoded.rawText : respDecoded.prettyText
+                return mode == .raw ? respDecoded.rawText : respDecoded.prettyText
             }()
 
+            let modePicker = Picker("", selection: Binding(get: { mode }, set: { responseViewMode = $0 })) {
+                ForEach(availableModes) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .fixedSize()
+
             VStack(alignment: .leading, spacing: 10) {
-                // 响应控制条 1：左对齐视图模式切换 + 右对齐「Swift 模型 / 复制 / 导出」
-                AppFlowLayout(spacing: 6) {
-                    if !respDecoded.effectiveData.isEmpty {
-                        let availableModes: [ResponseViewMode] = respDecoded.isSyntaxJSON
-                            ? [.pretty, .tree, .raw, .hex]
-                            : [.pretty, .raw, .hex]
-                        Picker("", selection: $responseViewMode) {
-                            ForEach(availableModes) { mode in
-                                Text(mode.rawValue).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .controlSize(.small)
-                        .fixedSize()
-                    } else if respDecoded.kind != .empty {
-                        StatusPill(text: respDecoded.kind.rawValue, tint: .secondary)
-                    }
-
-                    if respDecoded.isSyntaxJSON && !respDecoded.prettyText.isEmpty {
-                        Button {
-                            modelGeneratorPayload = ModelGeneratorPayload(
-                                jsonText: respDecoded.prettyText,
-                                suggestedRootName: JSONModelGenerator.suggestRootName(fromPath: entry.path)
-                            )
-                        } label: {
-                            Label("模型", systemImage: "curlybraces.square")
-                                .font(AppFont.caption)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.orange)
-                        .controlSize(.small)
-                        .fixedSize()
-                        .help("基于当前 JSON 一键生成多语言数据模型（支持 Swift / OC / Kotlin / Flutter / ArkTS / TS / JS / Java / Go / Python / Rust / C# / C++ / PHP / Ruby / Protobuf / JSON Schema 共 17 种语言）")
-                    }
-
-                    if !respDecoded.effectiveData.isEmpty {
-                        if respDecoded.kind == .binary && responseViewMode != .raw {
-                            Menu {
-                                Button("复制 Hex 十六进制") {
-                                    ClipboardHelper.copy(NetworkCaptureStore.formatHexDump(respDecoded.effectiveData))
-                                    store.showToast("已复制 Hex 内容")
-                                }
-                                Button("复制 Base64 编码") {
-                                    ClipboardHelper.copy(respDecoded.effectiveData.base64EncodedString())
-                                    store.showToast("已复制 Base64")
-                                }
-                                Divider()
-                                Button("导出原始文件…") {
-                                    exportBodyData(respDecoded.effectiveData, entry: entry, kind: respDecoded.kind)
-                                }
-                            } label: {
-                                Label("导出", systemImage: "square.and.arrow.up")
-                                    .font(AppFont.caption)
-                            }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
+                if !availableModes.isEmpty, previewImage == nil {
+                    AppFlowLayout(spacing: 6, trailingLast: true) {
+                        if availableModes.count > 1 {
+                            modePicker
                         } else {
-                            if !fullBodyText.isEmpty {
-                                Button("复制") {
-                                    ClipboardHelper.copy(fullBodyText)
-                                    store.showToast("已复制完整响应正文")
+                            StatusPill(text: respDecoded.kind.rawValue, tint: .secondary)
+                        }
+
+                        HStack(spacing: 6) {
+                            if !entry.responseBodyTruncated, respDecoded.canGenerateModel {
+                                Button {
+                                    openModelSample(respDecoded, entry: entry, request: false)
+                                } label: {
+                                    Text("生成模型")
+                                        .font(AppFont.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(.orange)
+                                .controlSize(.small)
+                                .fixedSize()
+                                .help("在模型生成器中打开响应体副本")
+                            }
+
+                            if respDecoded.kind == .binary {
+                                Menu {
+                                    Button("复制 Hex 十六进制") {
+                                        ClipboardHelper.copy(NetworkCaptureStore.formatHexDump(respDecoded.effectiveData))
+                                        store.showToast("已复制 Hex 预览")
+                                    }
+                                    Button("复制 Base64 编码") {
+                                        ClipboardHelper.copy(respDecoded.effectiveData.base64EncodedString())
+                                        store.showToast("已复制 Base64")
+                                    }
+                                    Divider()
+                                    Button("导出原始文件…") {
+                                        exportBodyData(respDecoded.effectiveData, entry: entry, kind: respDecoded.kind)
+                                    }
+                                } label: {
+                                    Label("导出", systemImage: "square.and.arrow.up")
+                                        .font(AppFont.caption)
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                            } else {
+                                if !fullBodyText.isEmpty {
+                                    Button("复制") {
+                                        ClipboardHelper.copy(fullBodyText)
+                                        store.showToast("已复制当前视图内容")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .fixedSize()
+                                }
+                                Button {
+                                    exportBodyData(respDecoded.effectiveData, entry: entry, kind: respDecoded.kind)
+                                } label: {
+                                    Image(systemName: "square.and.arrow.down")
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .fixedSize()
+                                .help("导出已捕获的响应数据")
                             }
-                            Button {
-                                exportBodyData(respDecoded.effectiveData, entry: entry, kind: respDecoded.kind)
-                            } label: {
-                                Image(systemName: "square.and.arrow.down")
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .fixedSize()
-                            .help("导出完整响应文件到本地")
                         }
+                        .fixedSize()
                     }
                 }
 
                 // 响应控制条 2：正文原地查找 + 字号调节器 (A- / 13.5 / A+) + 行号开关 + 自动换行
                 if !isEffectiveImage && !fullBodyText.isEmpty {
-                    HStack(spacing: 6) {
+                    let controls = responseSearchQuery.isEmpty
+                        ? AnyLayout(HStackLayout(spacing: 6))
+                        : AnyLayout(VStackLayout(alignment: .trailing, spacing: 6))
+                    controls {
                         HStack(spacing: 6) {
                             Image(systemName: "magnifyingglass")
                                 .font(.system(size: 11.5))
@@ -2450,7 +2498,7 @@ struct NetworkDebuggerView: View {
                                 .frame(minWidth: 40)
                                 .help("在当前响应正文中高亮定位关键字（快捷键 ⇧⌘F）")
                             if !responseSearchQuery.isEmpty {
-                                if responseViewMode != .tree {
+                                if mode != .tree {
                                     let displayIdx = responseMatchCount > 0 ? (((responseActiveMatchIndex % responseMatchCount) + responseMatchCount) % responseMatchCount) + 1 : 0
                                     Text(responseMatchCount > 0 ? "\(displayIdx)/\(responseMatchCount)" : "无匹配")
                                         .font(AppFont.micro)
@@ -2463,6 +2511,8 @@ struct NetworkDebuggerView: View {
                                         } label: {
                                             Image(systemName: "chevron.up")
                                                 .font(.system(size: 10, weight: .semibold))
+                                                .frame(width: 20, height: 18)
+                                                .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
                                         .help("上一个匹配")
@@ -2471,19 +2521,14 @@ struct NetworkDebuggerView: View {
                                         } label: {
                                             Image(systemName: "chevron.down")
                                                 .font(.system(size: 10, weight: .semibold))
+                                                .frame(width: 20, height: 18)
+                                                .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
                                         .help("下一个匹配")
                                     }
                                 }
-                                Button {
-                                    responseSearchQuery = ""
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
+                                SearchClearButton(text: $responseSearchQuery)
                             }
                         }
                         .padding(.horizontal, 9)
@@ -2495,88 +2540,90 @@ struct NetworkDebuggerView: View {
                                 .strokeBorder(AppBorder.innerWell(for: colorScheme), lineWidth: AppStroke.hairline)
                         )
 
-                        // 字号步进控制胶囊（默认 13.5pt，支持 ⌘+ / ⌘- / ⌘0 快捷键）
-                        HStack(spacing: 0) {
-                            Button {
-                                codeFontSize = max(Self.minCodeFontSize, clampedCodeFontSize - 1.0)
-                            } label: {
-                                Text("A-")
-                                    .font(AppFont.code(11, weight: .semibold))
-                                    .padding(.horizontal, 6.5)
-                                    .padding(.vertical, 4.5)
-                                    .contentShape(Rectangle())
+                        HStack(spacing: 6) {
+                            // 字号步进控制胶囊（默认 13.5pt，支持 ⌘+ / ⌘- / ⌘0 快捷键）
+                            HStack(spacing: 0) {
+                                Button {
+                                    codeFontSize = max(Self.minCodeFontSize, clampedCodeFontSize - 1.0)
+                                } label: {
+                                    Text("A-")
+                                        .font(AppFont.code(11, weight: .semibold))
+                                        .padding(.horizontal, 6.5)
+                                        .padding(.vertical, 4.5)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(clampedCodeFontSize <= Self.minCodeFontSize)
+                                .foregroundStyle(clampedCodeFontSize <= Self.minCodeFontSize ? .tertiary : .primary)
+                                .help("缩小正文字号 (⌘-)")
+
+                                Rectangle()
+                                    .fill(AppBorder.innerWell(for: colorScheme))
+                                    .frame(width: AppStroke.hairline, height: 14)
+
+                                Button {
+                                    codeFontSize = Self.defaultCodeFontSize
+                                } label: {
+                                    Text(formattedFontSizeLabel)
+                                        .font(AppFont.code(11, weight: .medium))
+                                        .monospacedDigit()
+                                        .frame(minWidth: 28)
+                                        .padding(.horizontal, 3)
+                                        .padding(.vertical, 4.5)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.secondary)
+                                .help("当前字号 \(formattedFontSizeLabel) pt，点击或按 ⌘0 恢复默认 13.5 pt")
+
+                                Rectangle()
+                                    .fill(AppBorder.innerWell(for: colorScheme))
+                                    .frame(width: AppStroke.hairline, height: 14)
+
+                                Button {
+                                    codeFontSize = min(Self.maxCodeFontSize, clampedCodeFontSize + 1.0)
+                                } label: {
+                                    Text("A+")
+                                        .font(AppFont.code(11, weight: .semibold))
+                                        .padding(.horizontal, 6.5)
+                                        .padding(.vertical, 4.5)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(clampedCodeFontSize >= Self.maxCodeFontSize)
+                                .foregroundStyle(clampedCodeFontSize >= Self.maxCodeFontSize ? .tertiary : .primary)
+                                .help("放大正文字号 (⌘=)")
                             }
-                            .buttonStyle(.plain)
-                            .disabled(clampedCodeFontSize <= Self.minCodeFontSize)
-                            .foregroundStyle(clampedCodeFontSize <= Self.minCodeFontSize ? .tertiary : .primary)
-                            .help("缩小正文字号 (⌘-)")
-
-                            Rectangle()
-                                .fill(AppBorder.innerWell(for: colorScheme))
-                                .frame(width: AppStroke.hairline, height: 14)
-
-                            Button {
-                                codeFontSize = Self.defaultCodeFontSize
-                            } label: {
-                                Text(formattedFontSizeLabel)
-                                    .font(AppFont.code(11, weight: .medium))
-                                    .monospacedDigit()
-                                    .frame(minWidth: 28)
-                                    .padding(.horizontal, 3)
-                                    .padding(.vertical, 4.5)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(.secondary)
-                            .help("当前字号 \(formattedFontSizeLabel) pt，点击或按 ⌘0 恢复默认 13.5 pt")
-
-                            Rectangle()
-                                .fill(AppBorder.innerWell(for: colorScheme))
-                                .frame(width: AppStroke.hairline, height: 14)
-
-                            Button {
-                                codeFontSize = min(Self.maxCodeFontSize, clampedCodeFontSize + 1.0)
-                            } label: {
-                                Text("A+")
-                                    .font(AppFont.code(11, weight: .semibold))
-                                    .padding(.horizontal, 6.5)
-                                    .padding(.vertical, 4.5)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(clampedCodeFontSize >= Self.maxCodeFontSize)
-                            .foregroundStyle(clampedCodeFontSize >= Self.maxCodeFontSize ? .tertiary : .primary)
-                            .help("放大正文字号 (⌘=)")
-                        }
-                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
-                                .strokeBorder(AppBorder.controlIdle(for: colorScheme), lineWidth: AppStroke.hairline)
-                        )
-                        .fixedSize()
-
-                        if !isEffectiveHex && responseViewMode != .tree {
-                            Button {
-                                showLineNumbers.toggle()
-                            } label: {
-                                Image(systemName: "list.number")
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(showLineNumbers ? store.accentPalette.color : nil)
-                            .controlSize(.small)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                                    .strokeBorder(AppBorder.controlIdle(for: colorScheme), lineWidth: AppStroke.hairline)
+                            )
                             .fixedSize()
-                            .help(showLineNumbers ? "隐藏代码行号栏" : "显示代码行号栏")
 
-                            Button {
-                                wrapBodyLines.toggle()
-                            } label: {
-                                Image(systemName: wrapBodyLines ? "text.word.spacing" : "arrow.right.to.line.compact")
+                            if !isEffectiveHex && mode != .tree {
+                                Button {
+                                    showLineNumbers.toggle()
+                                } label: {
+                                    Image(systemName: "list.number")
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(showLineNumbers ? store.accentPalette.color : nil)
+                                .controlSize(.small)
+                                .fixedSize()
+                                .help(showLineNumbers ? "隐藏代码行号栏" : "显示代码行号栏")
+
+                                Button {
+                                    wrapBodyLines.toggle()
+                                } label: {
+                                    Image(systemName: wrapBodyLines ? "text.word.spacing" : "arrow.right.to.line.compact")
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(wrapBodyLines ? store.accentPalette.color : nil)
+                                .controlSize(.small)
+                                .fixedSize()
+                                .help(wrapBodyLines ? "当前已开启自动换行（点击切换为横向滚动）" : "当前为单行横向滚动（点击开启自动换行）")
                             }
-                            .buttonStyle(.bordered)
-                            .tint(wrapBodyLines ? store.accentPalette.color : nil)
-                            .controlSize(.small)
-                            .fixedSize()
-                            .help(wrapBodyLines ? "当前已开启自动换行（点击切换为横向滚动）" : "当前为单行横向滚动（点击开启自动换行）")
                         }
                     }
                 }
@@ -2584,13 +2631,14 @@ struct NetworkDebuggerView: View {
                 if entry.responseBodyTruncated {
                     Text(entry.responseBodyData.isEmpty
                          ? "该历史记录正文已为节省内存自动释放，状态码与请求头均完整保留"
-                         : "响应体积超过 4 MB 内存预览上限，已展示前 4 MB 内容（手机端完整接收不受影响）")
+                         : "仅捕获了部分响应，预览与导出均限于已捕获的数据。")
                         .font(AppFont.captionRegular)
                         .foregroundStyle(.orange)
                 }
 
-                if isEffectiveImage, let img = NSImage(data: respDecoded.effectiveData) {
+                if let img = previewImage {
                     CapturedImageInspectorView(
+                        modePicker: modePicker,
                         imageData: respDecoded.effectiveData,
                         image: img,
                         entry: entry,
@@ -2601,6 +2649,13 @@ struct NetworkDebuggerView: View {
                             store.showToast(msg)
                         }
                     )
+                } else if isEffectiveImage {
+                    VStack(spacing: 10) {
+                        Text("无法解码图片，请检查文件格式或数据是否完整。")
+                            .foregroundStyle(.secondary)
+                        Button("查看 Hex") { responseViewMode = .hex }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if respDecoded.kind == .empty {
                     Text(entry.kind == .httpsTunnel
                          ? "当前为直连透传连接，未解密响应体。"
@@ -2610,22 +2665,27 @@ struct NetworkDebuggerView: View {
                         .font(AppFont.secondary)
                         .foregroundStyle(.tertiary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                } else if responseViewMode == .tree, respDecoded.isSyntaxJSON,
+                } else if mode == .tree, respDecoded.isSyntaxJSON,
                           let treeNodes = NetworkJSONPreviewCache.shared.jsonTree(for: entry.id, text: respDecoded.prettyText) {
                     JSONTreeInspectorView(
                         nodes: treeNodes,
                         searchQuery: responseSearchQuery,
                         fontSize: CGFloat(clampedCodeFontSize),
-                        onCopyToast: { msg in store.showToast(msg) }
+                        onCopyToast: { msg in store.showToast(msg) },
+                        onGenerate: entry.responseBodyTruncated ? nil : { node in
+                            showGenerator(.init(text: node.copyValue,
+                                root: JSONModelGenerator.suggestRootName(fromPath: node.key), origin: .node, entry: entry))
+                        }
                     )
                 } else {
-                    let lineCount = fullBodyText.isEmpty ? 0 : fullBodyText.utf8.reduce(1) { $1 == 0x0A ? $0 + 1 : $0 }
+                    let lineCount = NetworkJSONPreviewCache.shared.lineCount(for: fullBodyText)
                     VStack(spacing: 0) {
                         SelectableCodeTextView(
-                            contentID: "\(entry.id.uuidString)-resp-\(responseViewMode.rawValue)",
+                            contentID: "\(entry.id.uuidString)-resp-\(mode.rawValue)",
                             text: fullBodyText,
-                            isJSON: respDecoded.isSyntaxJSON && responseViewMode == .pretty,
+                            isJSON: respDecoded.isSyntaxJSON && mode == .pretty,
                             isHex: isEffectiveHex,
+                            knownLineCount: lineCount,
                             wrapLines: wrapBodyLines && !isEffectiveHex,
                             fontSize: CGFloat(clampedCodeFontSize),
                             showLineNumbers: showLineNumbers && !isEffectiveHex,
@@ -2642,7 +2702,7 @@ struct NetworkDebuggerView: View {
 
                         AppDivider()
 
-                        HStack(spacing: 8) {
+                        AppFlowLayout(spacing: 6, trailingLast: true) {
                             StatusPill(
                                 text: isEffectiveHex ? "Hex" : respDecoded.kind.rawValue,
                                 tint: respDecoded.isSyntaxJSON ? .blue : (isEffectiveHex ? .orange : .secondary)
@@ -2657,10 +2717,10 @@ struct NetworkDebuggerView: View {
                                     .font(AppFont.micro)
                                     .foregroundStyle(.green)
                             }
-                            Spacer(minLength: 4)
-                            Text(entry.responseBodyTruncated
-                                 ? "已展示前 \(ByteCountFormatter.string(fromByteCount: Int64(respDecoded.effectiveData.count), countStyle: .file)) · 共 \(lineCount) 行"
-                                 : "完整展示 · 共 \(lineCount) 行 · \(ByteCountFormatter.string(fromByteCount: Int64(respDecoded.effectiveData.count), countStyle: .file))")
+                            let limited = isEffectiveHex && respDecoded.effectiveData.count > NetworkCaptureStore.hexPreviewLimit
+                            let size = ByteCountFormatter.string(fromByteCount: Int64(respDecoded.effectiveData.count), countStyle: .file)
+                            let summary = limited ? "仅预览前 \(NetworkCaptureStore.hexPreviewLimit / 1024) KiB" : "共 \(lineCount) 行"
+                            Text("\(summary) · \(size)")
                                 .font(AppFont.code(10.5))
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
@@ -2741,8 +2801,11 @@ struct NetworkDebuggerView: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 16))
                         .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
             }
 
             AppDivider()
@@ -2775,7 +2838,7 @@ struct NetworkDebuggerView: View {
                             HStack(spacing: 10) {
                                 Button {
                                     Task {
-                                        if !capture.isRunning {
+                                        if !capture.isRunning && capture.shouldEnableSystemProxy {
                                             await capture.startProxy(
                                                 mockRules: store.networkMockRules,
                                                 mapRemoteRules: store.networkMapRemoteRules,
@@ -2783,17 +2846,18 @@ struct NetworkDebuggerView: View {
                                                 pinnedDomains: store.networkPinnedDomains
                                             )
                                         }
-                                        let res = await capture.setSystemProxy(enabled: !capture.systemProxyEnabled)
+                                        let res = await capture.setSystemProxy(enabled: capture.shouldEnableSystemProxy)
                                         store.showToast(res.message, isError: !res.succeeded)
                                     }
                                 } label: {
                                     Label(
-                                        capture.systemProxyEnabled ? "1. 已托管本机/模拟器代理（点击还原）" : "1. 一键托管 Mac 与模拟器代理",
+                                        capture.shouldEnableSystemProxy ? "1. 一键托管 Mac 与模拟器代理" : "1. 还原本机与模拟器代理",
                                         systemImage: capture.systemProxyEnabled ? "checkmark.circle.fill" : "macbook.and.iphone"
                                     )
                                     .font(AppFont.caption)
                                 }
                                 .buttonStyle(.borderedProminent)
+                                .disabled(capture.proxyBusy)
                                 .tint(capture.systemProxyEnabled ? .green : store.accentPalette.color)
                                 .controlSize(.small)
 
@@ -3087,14 +3151,7 @@ struct NetworkDebuggerView: View {
                     if let val = UInt16(input.value.trimmingCharacters(in: .whitespaces)), val >= 1024 {
                         customPortDraft = nil
                         Task {
-                            await capture.switchPort(
-                                to: val,
-                                mockRules: store.networkMockRules,
-                                mapRemoteRules: store.networkMapRemoteRules,
-                                bypassDomains: store.networkBypassDomains,
-                                pinnedDomains: store.networkPinnedDomains
-                            )
-                            store.showToast("代理端口已切换为 \(String(capture.listenPort))")
+                            await changePort(to: val)
                         }
                     } else {
                         store.showToast("请输入 1024–65535 之间的有效端口号", isError: true)
@@ -3290,17 +3347,26 @@ struct NetworkDebuggerView: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.prompt = "导入 HAR"
-        if panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) {
-            let count = capture.importHARData(data)
-            if count > 0 {
-                store.showToast("已导入 \(count) 条 HAR 网络请求记录")
-            } else {
-                store.showToast("无法解析该 HAR 文件（请确认是标准 HAR 1.2 JSON）", isError: true)
+        if panel.runModal() == .OK, let url = panel.url { importHAR(from: url) }
+    }
+
+    private func importHAR(from url: URL) {
+        Task {
+            do {
+                let count = try await capture.importHARFile(url)
+                let message = count == NetworkCaptureStore.maxEntries ? "已导入最近的 \(count) 条记录" : "已导入 \(count) 条记录"
+                store.showToast(count > 0 ? message : "未找到有效的 HAR 请求记录", isError: count == 0)
+            } catch is CancellationError {
+                return
+            } catch CocoaError.fileReadTooLarge {
+                store.showToast("HAR 文件超过 64 MiB，请分批导出后再导入", isError: true)
+            } catch {
+                store.showToast("导入失败，\(error.localizedDescription)", isError: true)
             }
         }
     }
 
-    private func handleDroppedHARProviders(_ providers: [NSItemProvider]) -> Bool {
+    private func handleDroppedNetworkFiles(_ providers: [NSItemProvider]) -> Bool {
         guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
             return false
         }
@@ -3310,15 +3376,20 @@ struct NetworkDebuggerView: View {
                 if let data = item as? Data { return URL(dataRepresentation: data, relativeTo: nil) }
                 return nil
             }()
-            guard let fileURL = url, fileURL.pathExtension.lowercased() == "har",
-                  let data = try? Data(contentsOf: fileURL) else { return }
-            Task { @MainActor in
-                let count = capture.importHARData(data)
-                if count > 0 {
-                    store.showToast("已从拖入文件导入 \(count) 条 HAR 记录")
-                } else {
-                    store.showToast("拖入的 HAR 文件解析失败", isError: true)
+            guard let fileURL = url, fileURL.isFileURL else { return }
+            let ext = fileURL.pathExtension.lowercased()
+            if ["json", "xml", "plist"].contains(ext) {
+                Task { @MainActor in
+                    do {
+                        let text = try await Task.detached(priority: .userInitiated) { try ModelSample.read(fileURL) }.value
+                        showGenerator(CaptureModelDraft(text: text))
+                    } catch { store.showToast(error.localizedDescription, isError: true) }
                 }
+                return
+            }
+            Task { @MainActor in
+                if ext == "har" { importHAR(from: fileURL) }
+                else { store.showToast("请拖入 HAR、JSON、XML 或 Plist 文件", isError: true) }
             }
         }
         return true
@@ -3349,19 +3420,17 @@ struct NetworkDebuggerView: View {
             let panel = NSSavePanel()
             panel.nameFieldStringValue = "IPABuilder-DevCA.cer"
             if panel.runModal() == .OK, let url = panel.url {
-                try? data.write(to: url, options: .atomic)
-                store.showToast("已导出证书文件：\(url.lastPathComponent)")
+                store.saveNetworkFile(to: url) { data }
             }
         }
     }
 
     private func exportRedactedHARFile() {
-        guard let data = NetworkCaptureStore.exportRedactedHAR(entries: capture.entries) else { return }
+        let snapshot = capture.entries
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "ipa-builder-network-redacted.har"
         if panel.runModal() == .OK, let url = panel.url {
-            try? data.write(to: url, options: .atomic)
-            store.showToast("已导出脱敏 HAR 记录")
+            store.saveNetworkFile(to: url) { NetworkCaptureStore.exportRedactedHAR(entries: snapshot) }
         }
     }
 
@@ -3375,11 +3444,7 @@ struct NetworkDebuggerView: View {
             case .css: return "css"
             case .m3u8: return "m3u8"
             case .image:
-                let ct = entry.responseContentType.lowercased()
-                if ct.contains("png") { return "png" }
-                if ct.contains("webp") { return "webp" }
-                if ct.contains("gif") { return "gif" }
-                return "jpg"
+                return entry.previewImageExtension
             case .binary: return "bin"
             default: return "txt"
             }
@@ -3388,8 +3453,7 @@ struct NetworkDebuggerView: View {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(safeHost)-response.\(ext)"
         if panel.runModal() == .OK, let url = panel.url {
-            try? data.write(to: url, options: .atomic)
-            store.showToast("已导出响应文件：\(url.lastPathComponent)")
+            store.saveNetworkFile(to: url) { data }
         }
     }
 
@@ -3419,6 +3483,26 @@ struct NetworkDebuggerView: View {
 @MainActor
 private final class NetworkJSONPreviewCache {
     static let shared = NetworkJSONPreviewCache()
+
+    // 抓包列表的增量刷新不应反复格式化当前正文。仅保留上一次预览，避免扩大历史缓存。
+    private var lastHex: (id: UUID, request: Bool, bytes: Int, text: String)?
+    private var lastLines: (text: String, count: Int)?
+
+    func hex(for id: UUID, request: Bool, data: Data) -> String {
+        if let lastHex, lastHex.id == id, lastHex.request == request, lastHex.bytes == data.count {
+            return lastHex.text
+        }
+        let text = NetworkCaptureStore.formatHexDump(data)
+        lastHex = (id, request, data.count, text)
+        return text
+    }
+
+    func lineCount(for text: String) -> Int {
+        if let lastLines, lastLines.text == text { return lastLines.count }
+        let count = text.isEmpty ? 0 : text.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
+        lastLines = (text, count)
+        return count
+    }
 
     private var decodedCache: [String: NetworkCaptureStore.DecodedBodyPayload] = [:]
     private var decodedOrder: [String] = []
@@ -3594,11 +3678,11 @@ private final class WaterfallEntryCellView: NSTableCellView {
 
 private struct NetworkWaterfallTableView: NSViewRepresentable {
     let compact: Bool
+    let suspended: Bool
     let entries: [NetworkCaptureEntry]
     let selectedID: UUID?
     let starredIDs: Set<UUID>
     let diffBaselineID: UUID?
-    let hasDecryptedAnyHTTPS: Bool
     let autoScrollToLatest: Bool
     let onSelect: (UUID?) -> Void
     let onDoubleClick: (UUID) -> Void
@@ -3652,49 +3736,73 @@ private struct NetworkWaterfallTableView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
-        context.coordinator.parent = self
-        guard let table = context.coordinator.tableView else { return }
-        let prev = context.coordinator.entries
-        let metadataChanged = context.coordinator.lastStarredIDs != starredIDs
-            || context.coordinator.lastDiffBaselineID != diffBaselineID
-        let needsReload: Bool = {
-            if metadataChanged { return true }
-            guard prev.count == entries.count else { return true }
-            for idx in entries.indices {
-                if prev[idx].id != entries[idx].id { return true }
-            }
-            return false
-        }()
-        context.coordinator.entries = entries
-        context.coordinator.lastStarredIDs = starredIDs
-        context.coordinator.lastDiffBaselineID = diffBaselineID
-        context.coordinator.maxDurationMs = max(500, entries.filter { !$0.isMarker }.map(\.durationMs).max() ?? 500)
-        if needsReload {
+        guard !suspended else { return }
+        let coordinator = context.coordinator
+        let enabledFollowing = !coordinator.parent.autoScrollToLatest && autoScrollToLatest
+        let layoutChanged = coordinator.parent.compact != compact
+        coordinator.parent = self
+        guard let table = coordinator.tableView else { return }
+        let previous = coordinator.entries
+        let atBottom = table.visibleRect.maxY >= table.bounds.maxY - 2
+        let visible = table.rows(in: table.visibleRect)
+        let anchor = previous.indices.contains(visible.location) ? previous[visible.location].id : nil
+        let delta = anchor == nil ? 0 : table.visibleRect.minY - table.rect(ofRow: visible.location).minY
+        let metadataChanged = coordinator.lastStarredIDs != starredIDs || coordinator.lastDiffBaselineID != diffBaselineID
+        let appendOnly = entries.count > previous.count && zip(previous, entries).allSatisfy { $0.id == $1.id }
+        let changed = previous.count != entries.count || !zip(previous, entries).allSatisfy { $0.id == $1.id }
+        let oldMaximum = coordinator.maxDurationMs
+        coordinator.entries = entries
+        coordinator.lastStarredIDs = starredIDs
+        coordinator.lastDiffBaselineID = diffBaselineID
+        coordinator.applyingUpdates = true
+        defer { coordinator.applyingUpdates = false }
+        if appendOnly && !layoutChanged {
+            coordinator.maxDurationMs = entries.dropFirst(previous.count).reduce(oldMaximum) { max($0, $1.durationMs) }
+            table.insertRows(at: IndexSet(integersIn: previous.count..<entries.count), withAnimation: [])
+        } else if changed || layoutChanged {
+            coordinator.maxDurationMs = entries.reduce(500) { max($0, $1.durationMs) }
             table.reloadData()
-            if autoScrollToLatest && !entries.isEmpty && !metadataChanged {
-                table.scrollRowToVisible(entries.count - 1)
+            if !atBottom, let anchor, let index = entries.firstIndex(where: { $0.id == anchor }) {
+                table.scroll(NSPoint(x: 0, y: table.rect(ofRow: index).minY + delta))
             }
+        }
+        if metadataChanged || coordinator.maxDurationMs != oldMaximum {
+            let rows = table.rows(in: table.visibleRect)
+            if rows.length > 0 {
+                table.reloadData(forRowIndexes: IndexSet(integersIn: rows.location..<NSMaxRange(rows)),
+                                 columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
+            }
+        }
+        if !entries.isEmpty && (enabledFollowing || (autoScrollToLatest && changed && atBottom && selectedID == nil)) {
+            table.scrollRowToVisible(entries.count - 1)
         }
         if let selID = selectedID, let idx = entries.firstIndex(where: { $0.id == selID }) {
             if table.selectedRow != idx {
                 table.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
             }
-        } else if selectedID == nil && table.selectedRow != -1 {
+        } else if table.selectedRow != -1 {
             table.deselectAll(nil)
         }
     }
 
-    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuItemValidation {
+        func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+            guard let entry = targetEntry() else { return false }
+            return menuItem.action != #selector(handleEditReplay) || entry.canReplay
+        }
+
         var parent: NetworkWaterfallTableView
         var entries: [NetworkCaptureEntry] = []
         var lastStarredIDs: Set<UUID> = []
         var lastDiffBaselineID: UUID? = nil
+        var applyingUpdates = false
         var maxDurationMs: Int = 500
         weak var tableView: NSTableView?
 
         init(parent: NetworkWaterfallTableView) {
             self.parent = parent
             self.entries = parent.entries
+            self.maxDurationMs = parent.entries.reduce(500) { max($0, $1.durationMs) }
             self.lastStarredIDs = parent.starredIDs
             self.lastDiffBaselineID = parent.diffBaselineID
         }
@@ -3748,9 +3856,7 @@ private struct NetworkWaterfallTableView: NSViewRepresentable {
             let cell = (tableView.makeView(withIdentifier: cellID, owner: self) as? WaterfallEntryCellView)
                 ?? WaterfallEntryCellView(identifier: cellID)
 
-            let kindBadge = (item.kind == .tlsPinnedError && !parent.hasDecryptedAnyHTTPS)
-                ? "未信任"
-                : item.kind.badgeText
+            let kindBadge = item.kind.badgeText
             let statusText: String = {
                 if item.kind == .mocked { return "MOCK" }
                 if item.kind == .mappedRemote { return item.statusCode.map { "\($0)" } ?? "MAP" }
@@ -3818,7 +3924,7 @@ private struct NetworkWaterfallTableView: NSViewRepresentable {
         }
 
         func tableViewSelectionDidChange(_ notification: Notification) {
-            guard let table = tableView else { return }
+            guard !applyingUpdates, let table = tableView else { return }
             let row = table.selectedRow
             if row >= 0 && row < entries.count {
                 parent.onSelect(entries[row].id)

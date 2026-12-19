@@ -227,6 +227,7 @@ struct SelectableCodeTextView: NSViewRepresentable {
     let isJSON: Bool
     let isHex: Bool
     var isSourceCode: Bool = false
+    var knownLineCount: Int? = nil
     let wrapLines: Bool
     let fontSize: CGFloat
     var showLineNumbers: Bool = true
@@ -309,6 +310,9 @@ struct SelectableCodeTextView: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         guard let host = nsView as? CodeEditorContainerView,
               let textView = context.coordinator.textView else { return }
+        if textView.isSelectable != context.environment.isEnabled {
+            textView.isSelectable = context.environment.isEnabled
+        }
         let scroll = host.scrollView
         let gutter = host.gutterView
         let coord = context.coordinator
@@ -333,11 +337,12 @@ struct SelectableCodeTextView: NSViewRepresentable {
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveFontSize = max(10, min(22, fontSize))
         let isDifferentEntry = coord.lastContentID != contentID
-        let signature = "\(contentID)-\(text.hashValue)-\(text.utf8.count)-\(isJSON)-\(isHex)-\(isSourceCode)-\(wrapLines)-\(effectiveFontSize)-\(colorScheme == .dark ? 1 : 0)-\(trimmedQuery)"
-        let contentChanged = coord.lastSignature != signature
+        let signature = "\(contentID)-\(isJSON)-\(isHex)-\(isSourceCode)-\(wrapLines)-\(effectiveFontSize)-\(colorScheme == .dark ? 1 : 0)-\(trimmedQuery)"
+        let contentChanged = coord.lastSignature != signature || coord.lastText != text
 
         if contentChanged {
             coord.lastSignature = signature
+            coord.lastText = text
             coord.lastContentID = contentID
             let (attributed, ranges) = Self.buildAttributedText(
                 text: text,
@@ -355,7 +360,7 @@ struct SelectableCodeTextView: NSViewRepresentable {
 
             let savedScroll = isDifferentEntry ? NSPoint.zero : scroll.contentView.bounds.origin
             textView.textStorage?.setAttributedString(attributed)
-            let lineCount = text.isEmpty ? 1 : text.utf8.reduce(1) { $1 == 0x0A ? $0 + 1 : $0 }
+            let lineCount = knownLineCount ?? text.utf8.reduce(1) { $1 == 0x0A ? $0 + 1 : $0 }
             let digits = max(2, String(lineCount).count)
             host.gutterWidth = CGFloat(digits) * 7.5 + 18
             scroll.syncTextViewGeometry()
@@ -417,6 +422,7 @@ struct SelectableCodeTextView: NSViewRepresentable {
         var boundsObserver: NSObjectProtocol?
         var lastContentID: String = ""
         var lastSignature: String = ""
+        var lastText = ""
         var lastWrapLines: Bool?
         var lastActiveMatchIndex: Int = 0
         var matchRanges: [NSRange] = []
@@ -601,7 +607,9 @@ struct JSONTreeNode: Identifiable {
                 for k in dict.keys.sorted() {
                     if count >= maxNodes { break }
                     if let v = dict[k] {
-                        let childPath = path == "$" ? "$.\(k)" : "\(path).\(k)"
+                        let simple = k.first?.isLetter == true && k.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+                        let quoted = (try? JSONEncoder().encode(k)).map { String(decoding: $0, as: UTF8.self) }
+                        let childPath = simple ? "\(path).\(k)" : "\(path)[\(quoted ?? k)]"
                         kids.append(buildNode(key: k, path: childPath, value: v, count: &count, maxNodes: maxNodes))
                     }
                 }
@@ -650,6 +658,7 @@ struct JSONTreeInspectorView: View {
     let searchQuery: String
     let fontSize: CGFloat
     let onCopyToast: (String) -> Void
+    var onGenerate: ((JSONTreeNode) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var expandedIDs: Set<String> = []
@@ -737,7 +746,7 @@ struct JSONTreeInspectorView: View {
                                 fontSize: fontSize,
                                 searchQuery: trimmedQuery,
                                 expandedIDs: $expandedIDs,
-                                onCopyToast: onCopyToast
+                                onCopyToast: onCopyToast, onGenerate: onGenerate
                             )
                         }
                     }
@@ -773,6 +782,7 @@ private struct JSONTreeRowView: View {
     let searchQuery: String
     @Binding var expandedIDs: Set<String>
     let onCopyToast: (String) -> Void
+    var onGenerate: ((JSONTreeNode) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered = false
@@ -853,6 +863,10 @@ private struct JSONTreeRowView: View {
             )
             .onHover { isHovered = $0 }
             .contextMenu {
+                if node.isContainer, let onGenerate {
+                    Button("从此节点生成模型…") { onGenerate(node) }
+                    Divider()
+                }
                 Button("复制该字段值") {
                     ClipboardHelper.copy(node.copyValue)
                     onCopyToast("已复制字段值")
@@ -875,7 +889,7 @@ private struct JSONTreeRowView: View {
                         fontSize: fontSize,
                         searchQuery: searchQuery,
                         expandedIDs: $expandedIDs,
-                        onCopyToast: onCopyToast
+                        onCopyToast: onCopyToast, onGenerate: onGenerate
                     )
                 }
             }
@@ -916,7 +930,18 @@ private struct JSONTreeRowView: View {
 
 // MARK: - 捕获图片资源专业预览器（支持鼠标拖拽到桌面/Finder、复制图片、保存原图/转 PNG、系统预览与放大）
 
-struct CapturedImageInspectorView: View {
+extension NetworkCaptureEntry {
+    /// 仅采用系统识别的图片扩展名，避免服务器提供的参数进入文件路径。
+    var previewImageExtension: String {
+        let mime = responseContentType.prefix { $0 != ";" }.trimmingCharacters(in: .whitespaces).lowercased()
+        guard let type = UTType(mimeType: mime), type.conforms(to: .image) else { return "bin" }
+        return type.preferredFilenameExtension ?? "bin"
+    }
+}
+
+/// 固定图片操作栏，短窗口只滚动预览内容。
+struct CapturedImageInspectorView<ModePicker: View>: View {
+    let modePicker: ModePicker
     let imageData: Data
     let image: NSImage
     let entry: NetworkCaptureEntry
@@ -934,51 +959,14 @@ struct CapturedImageInspectorView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 12) {
-                ZStack {
-                    CheckerboardBackdrop(colorScheme: colorScheme)
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxHeight: 340)
-                        .padding(10)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
-                        .strokeBorder(AppBorder.innerWell(for: colorScheme), lineWidth: AppStroke.hairline)
-                )
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    showFullPreview = true
-                }
-                .onDrag {
-                    makeDraggableImageProvider()
-                }
-                .contextMenu {
-                    Button("复制图片到剪贴板") { copyImageToPasteboard() }
-                    Button("另存为原图...") { onSaveOriginal() }
-                    Button("转换为 PNG 保存...") { saveAsPNG() }
-                    Button("在系统「预览」中打开") { openInPreviewApp() }
-                    Divider()
-                    Button("复制图片 URL") {
-                        ClipboardHelper.copy(entry.fullURL)
-                        onToast("已复制图片链接")
-                    }
-                }
-                .help("支持直接拖拽此图片到桌面 / Finder / 微信，双击放大，右键更多操作")
-
-                Text("\(pixelDimensionsText) · \(entry.responseContentType.isEmpty ? "image" : entry.responseContentType) · \(entry.formattedSize) · 可直接拖拽图片到桌面保存")
-                    .font(AppFont.code(11))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-
-                AppFlowLayout(spacing: 6) {
+        VStack(spacing: 8) {
+            AppFlowLayout(spacing: 6, trailingLast: true) {
+                modePicker
+                HStack(spacing: 6) {
                     Button {
                         copyImageToPasteboard()
                     } label: {
-                        Label("复制图片", systemImage: "doc.on.doc")
+                        Text("复制图片")
                             .font(AppFont.caption)
                     }
                     .buttonStyle(.borderedProminent)
@@ -987,43 +975,54 @@ struct CapturedImageInspectorView: View {
                     Button {
                         onSaveOriginal()
                     } label: {
-                        Label("保存原图", systemImage: "square.and.arrow.down")
+                        Text("保存原图")
                             .font(AppFont.caption)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button {
-                        saveAsPNG()
-                    } label: {
-                        Label("转 PNG 保存", systemImage: "photo")
-                            .font(AppFont.caption)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button {
-                        openInPreviewApp()
-                    } label: {
-                        Label("系统预览", systemImage: "eye")
-                            .font(AppFont.caption)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button {
-                        ClipboardHelper.copy(entry.fullURL)
-                        onToast("已复制图片链接")
-                    } label: {
-                        Label("复制链接", systemImage: "link")
-                            .font(AppFont.caption)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
+                    Menu("更多") { extraImageActions }
+                        .controlSize(.small)
+                        .fixedSize()
+                }.fixedSize()
             }
-            .frame(maxWidth: .infinity)
-            .padding(6)
+            ScrollView {
+                VStack(spacing: 12) {
+                    ZStack {
+                        CheckerboardBackdrop(colorScheme: colorScheme)
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxHeight: 340)
+                            .padding(10)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                            .strokeBorder(AppBorder.innerWell(for: colorScheme), lineWidth: AppStroke.hairline)
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        showFullPreview = true
+                    }
+                    .onDrag {
+                        makeDraggableImageProvider()
+                    }
+                    .contextMenu {
+                        Button("复制图片到剪贴板") { copyImageToPasteboard() }
+                        Button("另存为原图...") { onSaveOriginal() }
+                        extraImageActions
+                    }
+                    .help("支持直接拖拽此图片到桌面 / Finder / 微信，双击放大，右键更多操作")
+
+                    Text("\(pixelDimensionsText) · \(entry.responseContentType.isEmpty ? "image" : entry.responseContentType) · \(entry.formattedSize) · 可直接拖拽图片到桌面保存")
+                        .font(AppFont.code(11))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(6)
+            }
         }
         .sheet(isPresented: $showFullPreview) {
             VStack(spacing: 12) {
@@ -1066,8 +1065,18 @@ struct CapturedImageInspectorView: View {
         if let png = pngDataFromImage() {
             pb.setData(png, forType: .png)
         }
-        pb.writeObjects([image])
-        onToast("已复制图片到剪贴板，可直接粘贴到微信 / Figma / 文档")
+        onToast(pb.writeObjects([image]) || pb.data(forType: .png) != nil ? "已复制图片" : "复制图片失败")
+    }
+
+    @ViewBuilder
+    private var extraImageActions: some View {
+        Button("转换为 PNG 保存...") { saveAsPNG() }
+        Button("在系统「预览」中打开") { openInPreviewApp() }
+        Divider()
+        Button("复制图片 URL") {
+            ClipboardHelper.copy(entry.fullURL)
+            onToast("已复制图片链接")
+        }
     }
 
     private func saveAsPNG() {
@@ -1079,24 +1088,25 @@ struct CapturedImageInspectorView: View {
         let baseName = URL(fileURLWithPath: entry.path).deletingPathExtension().lastPathComponent
         panel.nameFieldStringValue = "\(baseName.isEmpty ? "captured-image" : baseName).png"
         if panel.runModal() == .OK, let url = panel.url {
-            try? png.write(to: url, options: .atomic)
-            onToast("已保存 PNG 图片：\(url.lastPathComponent)")
+            do {
+                try png.write(to: url, options: .atomic)
+                onToast("已保存 PNG 图片：\(url.lastPathComponent)")
+            } catch {
+                onToast("保存失败：\(error.localizedDescription)")
+            }
         }
     }
 
     private func openInPreviewApp() {
-        let ext: String = {
-            let ct = entry.responseContentType.lowercased()
-            if ct.contains("png") { return "png" }
-            if ct.contains("webp") { return "webp" }
-            if ct.contains("heif") || ct.contains("heic") { return "heic" }
-            if ct.contains("gif") { return "gif" }
-            return "jpg"
-        }()
+        let ext = entry.previewImageExtension
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("ipabuilder-preview-\(entry.id.uuidString.prefix(8)).\(ext)")
-        try? imageData.write(to: tmp, options: .atomic)
-        NSWorkspace.shared.open(tmp)
+        do {
+            try imageData.write(to: tmp, options: .atomic)
+            if !NSWorkspace.shared.open(tmp) { onToast("无法打开图片预览") }
+        } catch {
+            onToast("预览失败：\(error.localizedDescription)")
+        }
     }
 
     private func makeDraggableImageProvider() -> NSItemProvider {
@@ -1106,7 +1116,11 @@ struct CapturedImageInspectorView: View {
         let cleanName = baseName.isEmpty ? "captured-image" : String(baseName.prefix(32))
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(cleanName)-\(entry.id.uuidString.prefix(6)).\(ext)")
-        try? (png ?? imageData).write(to: tmp, options: .atomic)
+        do {
+            try (png ?? imageData).write(to: tmp, options: .atomic)
+        } catch {
+            return NSItemProvider(object: image)
+        }
         return NSItemProvider(contentsOf: tmp) ?? NSItemProvider(object: image)
     }
 }
@@ -1131,41 +1145,245 @@ private struct CheckerboardBackdrop: View {
     }
 }
 
-// MARK: - 多语言 JSON 模型代码生成工作台（对标 JSONConverter：10 种主流语言 · 17 种生态框架 · OC .h/.m 双栏 · 配置记忆 · 一键导出文件）
+// MARK: - 多语言 JSON 模型代码生成工作台
+
+/// 模型草稿只存在于窗口生命周期内，不写入系统窗口恢复数据。
+@MainActor
+final class ModelWorkspace: NSObject, NSWindowDelegate {
+    private static var openDrafts: [UUID: ModelWorkspace] = [:]
+    private let id = UUID()
+    private var window: NSWindow?
+    private var dirty = false
+
+    /// - Parameters:
+    ///   - jsonText: 独立的请求或响应快照。
+    ///   - suggestedRootName: 根据路径提供的初始名称。
+    ///   - store: 主题及应用状态。
+    static func open(jsonText: String = "", suggestedRootName: String = "APIResponse", store: AppStore, snapshot: CaptureModelDraft? = nil) {
+        let draft = ModelWorkspace()
+        let frame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 820)
+        let size = NSSize(width: min(1440, frame.width * 0.9), height: min(900, frame.height * 0.9))
+        let panel = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                             backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.isRestorable = false
+        panel.collectionBehavior = .fullScreenPrimary
+        panel.title = "模型生成器"
+        let page = JSONModelGeneratorSheet(jsonText: jsonText, suggestedRootName: suggestedRootName,
+            onCopyToast: { _ in }, onClose: { [weak panel] in panel?.performClose(nil) }, workspaceStore: store, captureDraft: snapshot,
+            onEdit: { [weak draft] changed in
+                draft?.dirty = changed
+                draft?.window?.isDocumentEdited = changed
+            })
+        panel.contentView = NSHostingView(rootView: page.preferredColorScheme(store.resolvedColorScheme))
+        panel.contentMinSize = NSSize(width: min(960, frame.width), height: min(580, frame.height - 40))
+        panel.setContentSize(size)
+        panel.center()
+        if openDrafts.isEmpty {
+            panel.setFrameAutosaveName("ModelWorkspace")
+        } else if let other = openDrafts.values.first?.window {
+            panel.cascadeTopLeft(from: NSPoint(x: other.frame.minX, y: other.frame.maxY))
+        }
+        panel.delegate = draft
+        draft.window = panel
+        openDrafts[draft.id] = draft
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard dirty else { return true }
+        let alert = NSAlert()
+        alert.messageText = "放弃当前模型草稿的修改？"
+        alert.informativeText = "关闭后不会保留这份草稿，原始数据不受影响。"
+        alert.addButton(withTitle: "继续编辑")
+        alert.addButton(withTitle: "放弃修改")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        Self.openDrafts[id] = nil
+    }
+}
+
+/// 视图仅消费与当前输入一致的快照，旧任务完成后不可覆盖新编辑。
+private struct ModelInput: Equatable, Sendable {
+    let sourceID: UUID
+    let text: String
+    let options: JSONModelGenerator.Options
+    let format: ModelSample.Format
+    let path: [ModelSample.Step]
+}
+
+/// 只展示会话元数据，用户选定后才按需解码一份正文。
+struct ModelCapturePicker: View {
+    let capture: NetworkCaptureStore
+    let hasDraft: Bool
+    let allowMerge: Bool
+    var inPlace = false
+    let select: (NetworkCaptureEntry, Bool, Bool) -> Void
+    @State private var merge = false
+    @State private var request = false
+    @State private var query = ""
+
+    private var matches: [NetworkCaptureEntry] {
+        capture.entries.reversed().filter { entry in
+            guard entry.hasModelCandidate(request: request) else { return false }
+            return query.isEmpty || entry.host.localizedCaseInsensitiveContains(query)
+                || entry.path.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("从抓包选取").font(AppFont.bodySemibold)
+                Spacer()
+                Picker("数据来源", selection: $request) {
+                    Text("响应体").tag(false)
+                    Text("请求体").tag(true)
+                }.labelsHidden().pickerStyle(.segmented).fixedSize()
+            }
+            TextField("搜索域名或路径", text: $query).textFieldStyle(.roundedBorder)
+            if hasDraft {
+                if allowMerge {
+                    Picker("选取后", selection: $merge) {
+                        Text(inPlace ? "在此打开" : "新窗口打开").tag(false)
+                        Text("合并为对象数组").tag(true)
+                    }.pickerStyle(.segmented).fixedSize()
+                } else {
+                    Text(inPlace ? "在当前浮层中打开所选样本" : "选中的样本将在新窗口打开").font(AppFont.secondary)
+                }
+            }
+            let records = matches
+            if records.isEmpty {
+                Text(query.isEmpty ? "暂无可选正文。请在网络抓包中保留完整的 JSON、XML 或 Plist 数据。" : "没有匹配的接口")
+                    .font(AppFont.secondary).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(records) { entry in
+                            Button { select(entry, request, merge && allowMerge) } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(entry.method).font(AppFont.code(12, weight: .semibold))
+                                        Text(verbatim: entry.host).lineLimit(1)
+                                        Spacer()
+                                        if !request, let code = entry.statusCode {
+                                            Text(String(code)).font(AppFont.code(11))
+                                        }
+                                        Text(entry.timestamp, style: .time).foregroundStyle(.secondary)
+                                    }
+                                    Text(verbatim: entry.path).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                                }.padding(8).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                            Divider()
+                        }
+                    }
+                }
+                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: AppRadius.input))
+            }
+            Text("仅复制选中的正文，不导入请求头或查询参数。").font(AppFont.captionRegular).foregroundStyle(.secondary)
+        }.padding().frame(width: 410, height: 360)
+    }
+}
+
+/// 只在生成器所在窗口处理打开命令，避免多个草稿同时弹出文件选择器。
+struct ModelFileCommand: NSViewRepresentable {
+    final class Receiver: NSView {
+        static let receivers = NSMapTable<NSWindow, Receiver>.weakToWeakObjects()
+        var action: (() -> Void)?
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if let window { Self.receivers.removeObject(forKey: window) }
+            super.viewWillMove(toWindow: newWindow)
+            if let newWindow { Self.receivers.setObject(self, forKey: newWindow) }
+        }
+    }
+    let open: () -> Void
+    func makeNSView(context: Context) -> Receiver { Receiver() }
+    func updateNSView(_ view: Receiver, context: Context) { view.action = open }
+    static func dismantleNSView(_ view: Receiver, coordinator: ()) { view.action = nil }
+    static func openIfActive() -> Bool {
+        guard let window = NSApp?.keyWindow, let receiver = Receiver.receivers.object(forKey: window),
+              receiver.window === window, let action = receiver.action else { return false }
+        action()
+        return true
+    }
+}
 
 typealias SwiftCodableGeneratorSheet = JSONModelGeneratorSheet
 
+/// 源数据与生成文件共用可调整的原生分栏。
 struct JSONModelGeneratorSheet: View {
-    let jsonText: String
-    let suggestedRootName: String
+    private let onEdit: (Bool) -> Void
+    private let workspaceStore: AppStore?
+    @State private var format = ModelSample.Format.automatic
+    @State private var path: [ModelSample.Step] = []
+    @State private var sample: ModelSample?
+    @State private var loadedProfile = false
+    @State private var importing = false
+    @State private var inputError: String?
+    @State private var showStructure = false
+    @State private var showNodes = false
+    @State private var showCapture = false
+    @State private var confirmRestore = false
+    @State private var nodeQuery = ""
+    @FocusState private var editingSource: Bool
+    @State private var completedInput: ModelInput?
+    @State private var result: GeneratedModelOutput?
+    @State private var showOptions = true
+    @State private var optionsPopover = false
+    @State private var search = ""
+    @AppStorage("modelWorkspaceRecent") private var recent = ""
+    @AppStorage("modelWorkspaceFavorites") private var favorites = ""
+    @State private var message = ""
+    @State private var diagnostic = ""
+    @State private var showFields = false
+    @State private var fieldSearch = ""
+    @State private var edits: [ModelFieldKey: ModelFieldEdit] = [:]
+    @State private var fileSearch = ""
+    @State private var showFiles = false
+
+
+    @State private var jsonText: String
+    @State private var suggestedRootName: String
+    @State private var sourceID = UUID()
+    @State private var confirmClear = false
     let onCopyToast: (String) -> Void
     let onClose: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
     // 自动记忆开发者的语言、框架、前缀与属性习惯
-    @AppStorage("modelGenLanguage") private var storedLanguageRaw: String = ModelTargetLanguage.swift.rawValue
-    @AppStorage("modelGenFramework") private var storedFrameworkRaw: String = ModelSerializationStyle.swiftCodableStruct.rawValue
-    @AppStorage("modelGenClassPrefix") private var classPrefix: String = ""
-    @AppStorage("modelGenParentClass") private var parentClassName: String = ""
-    @AppStorage("modelGenAllOptional") private var allOptional: Bool = true
-    @AppStorage("modelGenCamelCase") private var camelCaseProperties: Bool = true
-    @AppStorage("modelGenPublicAccess") private var includePublicAccess: Bool = false
-    @AppStorage("modelGenFileHeader") private var includeFileHeader: Bool = true
-    @AppStorage("modelGenSwiftSendable") private var swiftIncludeSendable: Bool = true
-    @AppStorage("modelGenSwiftVar") private var swiftMutableVar: Bool = false
-    @AppStorage("modelGenSwiftUseClass") private var swiftUseClass: Bool = false
-    @AppStorage("modelGenGoOmitEmpty") private var goOmitEmpty: Bool = true
-    @AppStorage("modelGenReuseNestedTypes") private var reuseNestedTypes = false
-    @AppStorage("modelGenSplitFiles") private var splitByType = false
-    @AppStorage("modelGenGoPointers") private var goUsePointers: Bool = false
+    @State private var storedLanguageRaw: String = ModelTargetLanguage.swift.rawValue
+    @State private var storedFrameworkRaw: String = ModelSerializationStyle.swiftCodableStruct.rawValue
+    @State private var classPrefix: String = ""
+    @State private var parentClassName: String = ""
+    @State private var allOptional: Bool = true
+    @State private var camelCaseProperties: Bool = true
+    @State private var includePublicAccess: Bool = false
+    @State private var includeFileHeader: Bool = true
+    @State private var swiftIncludeSendable: Bool = true
+    @State private var swiftMutableVar: Bool = false
+    @State private var swiftUseClass: Bool = false
+    @State private var goOmitEmpty: Bool = true
+    @State private var reuseNestedTypes: Bool = false
+    @State private var splitByType: Bool = false
+    @State private var goUsePointers: Bool = false
     @AppStorage("modelGenCodeFontSize") private var codeFontSize: Double = 13.5
     @AppStorage("modelGenWrapLines") private var wrapLines: Bool = false
 
     @State private var editableJSON: String
     @State private var rootName: String
-    @State private var showJSONEditorPane: Bool = false
-    @State private var ocDualPaneMode: Bool = true
+    @State private var showJSONEditorPane: Bool = true
+    private let preferences: UserDefaults
+    @State private var objcPreview = ObjCPreview.both
+    private enum ObjCPreview: String, CaseIterable {
+        case both = "双文件"
+        case header = ".h"
+        case implementation = ".m"
+    }
     @State private var selectedFileIndex: Int = 0
 
     private var clampedFontSize: CGFloat {
@@ -1176,10 +1394,25 @@ struct JSONModelGeneratorSheet: View {
         jsonText: String,
         suggestedRootName: String,
         onCopyToast: @escaping (String) -> Void,
-        onClose: @escaping () -> Void
+        onClose: @escaping () -> Void,
+        preferences: UserDefaults = .standard,
+        workspaceStore: AppStore? = nil,
+        captureDraft: CaptureModelDraft? = nil,
+        hostSize: CGSize? = nil,
+        saveCapture: ((CaptureModelDraft?) -> Void)? = nil,
+        onEdit: @escaping (Bool) -> Void = { _ in }
     ) {
-        self.jsonText = jsonText
-        self.suggestedRootName = suggestedRootName
+        self.workspaceStore = workspaceStore
+        self.preferences = preferences
+        self.onEdit = onEdit
+        self.hostSize = hostSize
+        self.saveCapture = saveCapture
+        _context = State(initialValue: captureDraft)
+        _format = State(initialValue: captureDraft?.format ?? .automatic)
+        _path = State(initialValue: captureDraft?.path ?? [])
+        _edits = State(initialValue: captureDraft?.edits ?? [:])
+        _jsonText = State(initialValue: jsonText)
+        _suggestedRootName = State(initialValue: suggestedRootName)
         self.onCopyToast = onCopyToast
         self.onClose = onClose
         _editableJSON = State(initialValue: jsonText)
@@ -1204,10 +1437,10 @@ struct JSONModelGeneratorSheet: View {
             framework: selectedFramework,
             rootName: rootName,
             classPrefix: classPrefix,
-            parentClassName: parentClassName,
+            parentClassName: selectedLanguage.supportsParentClass ? parentClassName : "",
             allOptional: allOptional,
             camelCaseProperties: camelCaseProperties,
-            includePublicAccess: includePublicAccess,
+            includePublicAccess: selectedLanguage.supportsPublicAccess && includePublicAccess,
             includeFileHeader: includeFileHeader,
             swiftIncludeSendable: swiftIncludeSendable,
             swiftMutableVar: swiftMutableVar,
@@ -1215,224 +1448,555 @@ struct JSONModelGeneratorSheet: View {
             goOmitEmpty: goOmitEmpty,
             goUsePointersForOptional: goUsePointers,
             reuseNestedTypes: reuseNestedTypes,
-            splitByType: splitByType
+            splitByType: splitByType, edits: edits
         )
     }
 
-    private var generatedOutput: GeneratedModelOutput? {
-        JSONModelGenerator.generate(fromJSONText: editableJSON, options: currentOptions)
+    private var input: ModelInput { ModelInput(sourceID: sourceID, text: editableJSON, options: currentOptions, format: format, path: path) }
+    private var generatedOutput: GeneratedModelOutput? { completedInput == input ? result : nil }
+    @State private var unresolvedEdits = false
+    // 编辑防抖期间保留已排版的只读预览，避免每次按键重建分栏和文本视图。
+    private var previewOutput: GeneratedModelOutput? {
+        guard completedInput?.options.language == selectedLanguage, !editableJSON.isEmpty else { return nil }
+        return result
     }
+    private var isMultipleFileExport: Bool { (previewOutput?.files.count ?? 0) > 1 || splitByType }
 
-    private var isMultipleFileExport: Bool {
-        splitByType || selectedLanguage == .objectiveC
-    }
+    private let hostSize: CGSize?
+    private let saveCapture: ((CaptureModelDraft?) -> Void)?
+    @State private var context: CaptureModelDraft?
+    @State private var expanded = false
+    @State private var confirmFinish = false
+    @State private var replacement: CaptureModelDraft?
+    @State private var switching: Task<Void, Never>?
 
+    @ViewBuilder
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            headerBar
-            languagePickerStrip
-            configurationToolbar
-
-            // 主内容区：可自由拖拽分隔线的源 JSON 编辑区 + 单栏/双栏（OC .h/.m）语法高亮代码预览区
-            Group {
-                if showJSONEditorPane {
-                    HSplitView {
-                        sourceJSONEditorPane
-                            .frame(minWidth: 280, idealWidth: 360, maxWidth: 520, maxHeight: .infinity)
-                        outputPreviewArea
-                            .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                } else {
-                    outputPreviewArea
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+        if let hostSize {
+            let size = CaptureModelDraft.size(in: hostSize, expanded: expanded)
+            VStack(spacing: 0) {
+                captureHeader
+                Divider()
+                editorBody
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            footerBar
-        }
-        .padding(22)
-        .frame(minWidth: 980, idealWidth: 1260, maxWidth: 1560, minHeight: 660, idealHeight: 840, maxHeight: 1080)
-    }
-
-    // MARK: - 顶部标题与主操作栏
-
-    private var headerBar: some View {
-        HStack(spacing: 12) {
-            QuietGlyphBadge(icon: "curlybraces.square.fill", tint: .orange, size: 40)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 9) {
-                    Text("多语言 JSON 模型生成器")
-                        .font(AppFont.display(17, weight: .bold))
-                    if let output = generatedOutput {
-                        StatusPill(text: "\(output.entityCount) 个模型 · \(output.propertyCount) 字段", tint: .green)
-                    } else {
-                        StatusPill(text: "JSON 格式无效", tint: .red)
-                    }
-                }
-                Text("\(ModelTargetLanguage.allCases.count) 种主流开发语言 · \(ModelTargetLanguage.totalFrameworkCount) 种框架与协议 · 协议化构建器，自动合并数组全量字段并记忆偏好")
-                    .font(AppFont.secondary)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 12)
-
-            Button {
-                showJSONEditorPane.toggle()
-            } label: {
-                Label(showJSONEditorPane ? "隐藏源 JSON" : "编辑源 JSON", systemImage: "sidebar.left")
-                    .font(AppFont.bodyMedium)
-            }
-            .buttonStyle(.bordered)
-            .tint(showJSONEditorPane ? .accentColor : nil)
-            .controlSize(.regular)
-            .fixedSize()
-
-            Button {
-                exportGeneratedFiles()
-            } label: {
-                Label(isMultipleFileExport ? "导出到目录…" : "导出文件…", systemImage: "square.and.arrow.down")
-                    .font(AppFont.bodyMedium)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
-            .fixedSize()
-            .disabled(generatedOutput == nil)
-
-            Button {
-                copyAllGeneratedCode()
-            } label: {
-                Label("复制全部代码", systemImage: "doc.on.doc")
-                    .font(AppFont.bodySemibold)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7.5)
-            }
-            .buttonStyle(TactilePrimaryButtonStyle())
-            .fixedSize()
-            .disabled(generatedOutput == nil)
+            .frame(width: size.width, height: size.height)
+            .onDisappear { switching?.cancel() }
+            .confirmationDialog("替换当前编辑内容？", isPresented: Binding(
+                get: { replacement != nil }, set: { if !$0 { replacement = nil } }
+            ), titleVisibility: .visible, presenting: replacement) { next in
+                Button("替换并继续", role: .destructive) { applyCapture(next) }
+                Button("取消", role: .cancel) {}
+            } message: { _ in Text("当前样本和字段调整将被替换，抓包记录不受影响。") }
+        } else {
+            editorBody
         }
     }
 
-    // MARK: - 分组多语言快捷矩阵（17 种语言全部一屏直达，无需横向滚动寻找）
+    private var currentDraft: CaptureModelDraft {
+        var draft = CaptureModelDraft(text: editableJSON, root: rootName,
+                                      origin: context?.origin ?? .manual, entry: context?.entry)
+        draft.edits = edits
+        draft.path = path
+        draft.format = format
+        draft.resumed = true
+        return draft
+    }
 
-    private var languagePickerStrip: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(ModelLanguageGroup.allCases) { group in
-                HStack(alignment: .center, spacing: 10) {
-                    Text(group.title)
-                        .font(AppFont.ui(11.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 72, alignment: .leading)
-
-                    AppFlowLayout(horizontalSpacing: 7, verticalSpacing: 6) {
-                        ForEach(group.languages) { lang in
-                            let active = selectedLanguage == lang
-                            Button {
-                                storedLanguageRaw = lang.rawValue
-                                storedFrameworkRaw = lang.defaultFramework.rawValue
-                                selectedFileIndex = 0
-                            } label: {
-                                Text(lang.displayName)
-                                    .font(active ? AppFont.ui(12.5, weight: .semibold) : AppFont.ui(12.5, weight: .medium))
-                                    .foregroundStyle(active ? .white : .primary)
-                                    .padding(.horizontal, 11.5)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        active ? Color.accentColor : Color.primary.opacity(0.055),
-                                        in: RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
-                                            .strokeBorder(active ? Color.white.opacity(0.24) : AppBorder.innerWell(for: colorScheme), lineWidth: AppStroke.hairline)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .fixedSize()
+    private var captureHeader: some View {
+        HStack(spacing: 10) {
+            Text("模型生成器").font(AppFont.bodySemibold)
+            Divider().frame(height: 16)
+            if let entry = context?.entry {
+                Text(entry.method).font(AppFont.code(12, weight: .semibold)).fixedSize()
+                Text(verbatim: entry.path).font(AppFont.code(12)).lineLimit(1).truncationMode(.middle)
+                    .help(entry.host + entry.path)
+                if let code = entry.statusCode {
+                    Text(String(code)).font(AppFont.code(12)).foregroundStyle(.secondary).fixedSize()
+                }
+                Spacer(minLength: 0)
+                if context?.origin == .node { Text("JSON 节点").font(AppFont.caption) }
+                ForEach([CaptureModelDraft.Origin.request, .response], id: \.self) { kind in
+                    let request = kind == .request
+                    Button {
+                        if context?.origin != kind { switchSource(entry, request: request) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if context?.origin == kind { Image(systemName: "checkmark") }
+                            Text(kind.rawValue)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                        .disabled(!entry.hasModelCandidate(request: request) || importing)
+                        .tint(context?.origin == kind ? Color.accentColor : nil)
+                        .help(entry.hasModelCandidate(request: request) ? "使用这份正文" : "没有可用的完整正文")
+                }
+            } else {
+                Text("手动输入").font(AppFont.secondary).foregroundStyle(.secondary)
+                Spacer()
+            }
+            Menu("更换来源") {
+                Button("从抓包选取…") { showCapture = true }
+                Button("打开文件…", action: chooseFile)
+                Button("粘贴数据") { pasteSource(merge: false) }
+                Button("手动输入") {
+                    if hasEdits || context?.resumed == true { replacement = CaptureModelDraft() }
+                    else { applyCapture(CaptureModelDraft()) }
+                }
+            }.fixedSize().disabled(importing)
+            if let workspaceStore {
+                Button {
+                    var copy = CaptureModelDraft(text: editableJSON, root: rootName)
+                    copy.edits = edits
+                    copy.path = path
+                    copy.format = format
+                    ModelWorkspace.open(jsonText: editableJSON, suggestedRootName: rootName, store: workspaceStore, snapshot: copy)
+                } label: {
+                    Image(systemName: "macwindow.badge.plus")
+                }.help("在独立窗口继续编辑副本").accessibilityLabel("在独立窗口打开副本").disabled(editableJSON.isEmpty || importing)
+            }
+            Button { expanded.toggle() } label: {
+                Image(systemName: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+            }.help(expanded ? "恢复尺寸" : "展开至窗口大小")
+            Button("完成") {
+                if hasEdits || importing || context?.resumed == true { confirmFinish = true }
+                else { onClose() }
+            }
+            .keyboardShortcut(.cancelAction)
+            .buttonStyle(.borderedProminent)
+            .confirmationDialog("如何处理当前模型草稿？", isPresented: $confirmFinish, titleVisibility: .visible) {
+                Button("保留草稿并关闭") {
+                    saveCapture?(currentDraft)
+                    onClose()
+                }
+                Button("放弃修改并关闭", role: .destructive) {
+                    if context?.resumed == true { saveCapture?(nil) }
+                    onClose()
+                }
+                Button("继续编辑", role: .cancel) {}
+            } message: {
+                Text("每个抓包窗口仅保留一份临时草稿，再次保存将替换上一份。")
+            }
+        }
+        .controlSize(.small).padding(.horizontal, 16).frame(height: 46)
+    }
+
+    private func applyCapture(_ draft: CaptureModelDraft) {
+        resetSample(draft)
+        editingSource = draft.text.isEmpty
+    }
+
+    /// 先转换成功再询问是否替换。转换期间的编辑也受保护。
+    private func switchSource(_ entry: NetworkCaptureEntry, request: Bool) {
+        guard !importing else { return }
+        importing = true
+        let token = sourceID
+        switching = Task {
+            defer { if token == sourceID { importing = false } }
+            do {
+                let job = Task.detached(priority: .userInitiated) { try entry.modelSnapshot(request: request) }
+                let text = try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }
+                guard !Task.isCancelled, token == sourceID else { return }
+                let next = CaptureModelDraft(text: text, root: CaptureModelDraft.name(for: entry.path, request: request),
+                                             origin: request ? .request : .response, entry: entry)
+                if hasEdits || context?.resumed == true { replacement = next }
+                else { applyCapture(next) }
+            } catch {
+                if !Task.isCancelled && token == sourceID { inputError = error.localizedDescription }
+            }
+        }
+    }
+
+    private var editorBody: some View {
+        GeometryReader { area in
+            let compact = area.size.width < 1160
+            let hasSidebar = !compact && showOptions
+            let paired = selectedLanguage == .objectiveC && objcPreview == .both
+            let remaining = area.size.width - (hasSidebar ? 298 : 28)
+            let sourceLimit = max(310, remaining * (paired ? 0.36 : 0.48))
+            VStack(spacing: 10) {
+                header(compact: compact, narrow: area.size.width < 940)
+                Divider()
+                HSplitView {
+                    if hasSidebar {
+                        optionsPanel.frame(minWidth: 250, idealWidth: 266, maxWidth: 288)
+                    }
+                    if showJSONEditorPane {
+                        sourceJSONEditorPane
+                            .padding(.horizontal, 10)
+                            .frame(minWidth: 310, idealWidth: min(420, sourceLimit), maxWidth: sourceLimit)
+                            .frame(width: paired ? min(470, sourceLimit) : nil)
+                    }
+                    GeometryReader { space in
+                        outputPreviewArea(wide: space.size.width >= 700)
+                    }
+                    .padding(.leading, 10)
+                    .frame(minWidth: 360, maxWidth: .infinity)
+                }
+                Divider()
+                footerBar
+            }
+            .padding(14)
+            .popover(isPresented: $showCapture) {
+                if let workspaceStore {
+                    ModelCapturePicker(capture: workspaceStore.networkCapture,
+                                       hasDraft: hasDraftContent, allowMerge: canMerge, inPlace: hostSize != nil) { entry, request, merge in
+                        showCapture = false
+                        if hostSize != nil && !merge {
+                            switchSource(entry, request: request)
+                            return
+                        }
+                        let current = sample
+                        transformSource(replace: merge) {
+                            let source = try entry.modelSnapshot(request: request)
+                            if merge, let current { return try current.merging(ModelSample.parse(source)) }
+                            return source
+                        }
+                    }
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
-                .strokeBorder(AppBorder.innerWell(for: colorScheme), lineWidth: AppStroke.hairline)
-        )
+        .background(ModelFileCommand(open: chooseFile).frame(width: 0, height: 0))
+        .dropDestination(for: URL.self) { urls, _ in
+            guard urls.count == 1, let url = urls.first, url.isFileURL else {
+                inputError = "请一次拖入一个本地文件"
+                return false
+            }
+            importFile(url)
+            return true
+        }
+        .confirmationDialog("恢复原始样本将替换已编辑的源数据", isPresented: $confirmRestore, titleVisibility: .visible) {
+            Button("恢复原始样本", role: .destructive) {
+                editableJSON = jsonText
+                path.removeAll()
+                format = .automatic
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .alert("无法使用这份样本", isPresented: Binding(get: { inputError != nil }, set: { if !$0 { inputError = nil } })) {
+            Button("知道了") { inputError = nil }
+        } message: { Text(verbatim: inputError ?? "") }
+        .onAppear {
+            guard !loadedProfile else { return }
+            loadedProfile = true
+            editingSource = editableJSON.isEmpty
+            let defaults = preferences
+            let saved = defaults.string(forKey: "models.lastLanguage") ?? defaults.string(forKey: "modelGenLanguage")
+            loadProfile(saved.flatMap(ModelTargetLanguage.init(rawValue:)) ?? .swift)
+        }
+        .onChange(of: currentOptions) { previous, current in
+            var relevant = previous
+            relevant.rootName = current.rootName
+            relevant.edits = current.edits
+            if relevant != current { rememberProfile() }
+        }
+        .onChange(of: editableJSON) { _, new in
+            if new.isEmpty { path.removeAll(); showJSONEditorPane = true }
+            updateDirtyState()
+        }
+        .onChange(of: edits) { _, _ in updateDirtyState() }
+        .onChange(of: rootName) { _, _ in updateDirtyState() }
+        .onChange(of: path) { _, _ in updateDirtyState() }
+        .task(id: input) {
+            let request = input
+            guard request != completedInput else { return }
+            message = ""
+            if completedInput != nil {
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            }
+            let cached = completedInput.flatMap { old in
+                old.text == request.text && old.format == request.format && old.path == request.path ? sample : nil
+            }
+            let job = Task.detached(priority: .userInitiated) { () -> (GeneratedModelOutput?, String, ModelSample?, Bool) in
+                guard !request.text.isEmpty else { return (nil, "", nil, false) }
+                do {
+                    let parsed = try cached ?? ModelSample.parse(request.text, format: request.format, path: request.path)
+                    try Task.checkCancellation()
+                    let output = JSONModelGenerator.generate(fromJSONText: parsed.json, options: request.options)
+                    var missing = false
+                    if let output, !request.options.edits.isEmpty {
+                        let keys = Set(output.fields.map(\.id))
+                        missing = request.options.edits.keys.contains { !keys.contains($0) }
+                    }
+                    return (output, output == nil ? "请选择包含字段的对象或数组" : "", parsed, missing)
+                } catch {
+                    return (nil, (error as NSError).userInfo[NSDebugDescriptionErrorKey] as? String ?? error.localizedDescription, nil, false)
+                }
+            }
+            let outcome = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
+            guard !Task.isCancelled, request == input else { return }
+            let previousName = result?.files.indices.contains(selectedFileIndex) == true ? result?.files[selectedFileIndex].fileName : nil
+            unresolvedEdits = outcome.3
+            sample = outcome.2
+            diagnostic = outcome.1
+            result = outcome.0
+            completedInput = request
+            selectedFileIndex = outcome.0?.files.firstIndex { $0.fileName == previousName } ?? 0
+        }
     }
 
-    // MARK: - 规则与类结构配置栏
+    private func header(compact: Bool, narrow: Bool) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                if compact { optionsPopover.toggle() } else { showOptions.toggle() }
+            } label: { Label("配置", systemImage: "sidebar.left") }
+            .popover(isPresented: $optionsPopover) { optionsPanel.frame(width: 270, height: 520).padding() }
+            Button { showJSONEditorPane.toggle() } label: {
+                Label(showJSONEditorPane ? "隐藏源数据" : "显示源数据", systemImage: "rectangle.split.2x1")
+            }
+            .disabled(editableJSON.isEmpty)
+            Button { showFields.toggle() } label: {
+                Label(edits.isEmpty ? "字段" : "字段 · \(edits.count)", systemImage: "list.bullet.indent")
+            }
+            .disabled(generatedOutput == nil)
+            .popover(isPresented: $showFields) { fieldEditor }
+            if !narrow {
+                Text(selectedLanguage.displayName + " · " + selectedFramework.rawValue)
+                    .font(AppFont.bodyMedium).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Button { confirmClear = true } label: {
+                Label("清空", systemImage: "trash")
+            }
+            .disabled(!hasDraftContent && !importing && rootName == "APIResponse")
+            .help("清空本次样本和生成结果，保留生成配置")
+            .confirmationDialog("清空当前样本和生成结果？", isPresented: $confirmClear, titleVisibility: .visible) {
+                Button("清空", role: .destructive) { resetSample(nil) }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将同时清除字段调整。语言和框架设置、原始文件及抓包记录不受影响。")
+            }
+            if hostSize == nil, let workspaceStore {
+                Button { ModelWorkspace.open(store: workspaceStore) } label: {
+                    Image(systemName: "plus.rectangle.on.rectangle")
+                }.help("在新窗口新建模型草稿").accessibilityLabel("新建模型窗口")
+            }
+            Spacer()
+            if let output = previewOutput, output.files.count > 1 {
+                Button("复制全部文本") { copyAllGeneratedCode() }.disabled(generatedOutput == nil)
+            }
+            Button { exportGeneratedFiles() } label: {
+                Label(isMultipleFileExport ? "导出到目录…" : "导出文件…", systemImage: "square.and.arrow.up")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(generatedOutput == nil || unresolvedEdits)
+        }
+        .controlSize(.regular)
+    }
+
+    private var fieldEditor: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("字段调整").font(AppFont.sectionTitle)
+                Spacer()
+                Button("恢复全部") { edits.removeAll() }.disabled(edits.isEmpty)
+                Button("完成") { showFields = false }
+            }
+            TextField("查找模型、原始键或属性名", text: $fieldSearch).textFieldStyle(.roundedBorder)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach((result?.fields ?? []).filter {
+                        fieldSearch.isEmpty || "\($0.id.entity) \($0.id.rawKey) \($0.property)".localizedCaseInsensitiveContains(fieldSearch)
+                    }) { field in
+                        fieldRow(field)
+                        Divider()
+                    }
+                }
+            }
+        }.padding().frame(width: 620, height: 480)
+    }
+
+    private func fieldRow(_ field: ModelFieldSummary) -> some View {
+        let edit = Binding<ModelFieldEdit>(
+            get: { edits[field.id] ?? ModelFieldEdit() },
+            set: { edits[field.id] = $0 == ModelFieldEdit() ? nil : $0 }
+        )
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(field.id.entity).foregroundStyle(.secondary)
+                Text(verbatim: field.id.rawKey).font(AppFont.code(12)).lineLimit(1)
+                Spacer()
+                Text(field.inferred).foregroundStyle(.secondary)
+                Button("恢复") { edits[field.id] = nil }.disabled(edits[field.id] == nil)
+            }
+            HStack {
+                TextField(field.property, text: edit.name).textFieldStyle(.roundedBorder)
+                    .disabled([.openAPI, .jsonSchema].contains(selectedLanguage))
+                Picker("类型", selection: edit.scalar) {
+                    ForEach(ModelFieldEdit.Scalar.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.labelsHidden().frame(width: 110).disabled(field.container)
+                Picker("可选性", selection: edit.nullable) {
+                    Text(field.nullable ? "默认可选" : "默认必填").tag(Bool?.none)
+                    Text("可选").tag(Bool?.some(true))
+                    Text("必填").tag(Bool?.some(false))
+                }.labelsHidden().frame(width: 110)
+                Toggle("忽略", isOn: edit.ignored)
+            }
+        }
+    }
+
+    private func rememberProfile() {
+        let defaults = preferences
+        let prefix = "models." + selectedLanguage.rawValue + "."
+        defaults.set(storedLanguageRaw, forKey: "models.lastLanguage")
+        defaults.set(storedFrameworkRaw, forKey: prefix + "modelGenFramework")
+        defaults.set(classPrefix, forKey: prefix + "modelGenClassPrefix")
+        defaults.set(parentClassName, forKey: prefix + "modelGenParentClass")
+        defaults.set(allOptional, forKey: prefix + "modelGenAllOptional")
+        defaults.set(camelCaseProperties, forKey: prefix + "modelGenCamelCase")
+        defaults.set(includePublicAccess, forKey: prefix + "modelGenPublicAccess")
+        defaults.set(includeFileHeader, forKey: prefix + "modelGenFileHeader")
+        defaults.set(swiftIncludeSendable, forKey: prefix + "modelGenSwiftSendable")
+        defaults.set(swiftMutableVar, forKey: prefix + "modelGenSwiftVar")
+        defaults.set(swiftUseClass, forKey: prefix + "modelGenSwiftUseClass")
+        defaults.set(goOmitEmpty, forKey: prefix + "modelGenGoOmitEmpty")
+        defaults.set(reuseNestedTypes, forKey: prefix + "modelGenReuseNestedTypes")
+        defaults.set(splitByType, forKey: prefix + "modelGenSplitFiles")
+        defaults.set(goUsePointers, forKey: prefix + "modelGenGoPointers")
+    }
+
+    private func loadProfile(_ language: ModelTargetLanguage) {
+        let defaults = preferences
+        let prefix = "models." + language.rawValue + "."
+        let legacy = (defaults.string(forKey: "modelGenLanguage") ?? "swift") == language.rawValue
+        storedLanguageRaw = language.rawValue
+        storedFrameworkRaw = defaults.object(forKey: prefix + "modelGenFramework") as? String
+            ?? (legacy ? defaults.object(forKey: "modelGenFramework") as? String : nil) ?? ModelSerializationStyle.swiftCodableStruct.rawValue
+        classPrefix = defaults.object(forKey: prefix + "modelGenClassPrefix") as? String
+            ?? (legacy ? defaults.object(forKey: "modelGenClassPrefix") as? String : nil) ?? ""
+        parentClassName = defaults.object(forKey: prefix + "modelGenParentClass") as? String
+            ?? (legacy ? defaults.object(forKey: "modelGenParentClass") as? String : nil) ?? ""
+        allOptional = defaults.object(forKey: prefix + "modelGenAllOptional") as? Bool
+            ?? (legacy ? defaults.object(forKey: "modelGenAllOptional") as? Bool : nil) ?? true
+        camelCaseProperties = defaults.object(forKey: prefix + "modelGenCamelCase") as? Bool
+            ?? (legacy ? defaults.object(forKey: "modelGenCamelCase") as? Bool : nil) ?? true
+        includePublicAccess = defaults.object(forKey: prefix + "modelGenPublicAccess") as? Bool
+            ?? (legacy ? defaults.object(forKey: "modelGenPublicAccess") as? Bool : nil) ?? false
+        includeFileHeader = defaults.object(forKey: prefix + "modelGenFileHeader") as? Bool
+            ?? (legacy ? defaults.object(forKey: "modelGenFileHeader") as? Bool : nil) ?? true
+        swiftIncludeSendable = defaults.object(forKey: prefix + "modelGenSwiftSendable") as? Bool
+            ?? (legacy ? defaults.object(forKey: "modelGenSwiftSendable") as? Bool : nil) ?? true
+        swiftMutableVar = defaults.object(forKey: prefix + "modelGenSwiftVar") as? Bool
+            ?? (legacy ? defaults.object(forKey: "modelGenSwiftVar") as? Bool : nil) ?? false
+        swiftUseClass = defaults.object(forKey: prefix + "modelGenSwiftUseClass") as? Bool
+            ?? (legacy ? defaults.object(forKey: "modelGenSwiftUseClass") as? Bool : nil) ?? false
+        goOmitEmpty = defaults.object(forKey: prefix + "modelGenGoOmitEmpty") as? Bool
+            ?? (legacy ? defaults.object(forKey: "modelGenGoOmitEmpty") as? Bool : nil) ?? true
+        reuseNestedTypes = defaults.object(forKey: prefix + "modelGenReuseNestedTypes") as? Bool
+            ?? (legacy ? defaults.object(forKey: "modelGenReuseNestedTypes") as? Bool : nil) ?? false
+        splitByType = defaults.object(forKey: prefix + "modelGenSplitFiles") as? Bool
+            ?? (legacy ? defaults.object(forKey: "modelGenSplitFiles") as? Bool : nil) ?? false
+        goUsePointers = defaults.object(forKey: prefix + "modelGenGoPointers") as? Bool
+            ?? (legacy ? defaults.object(forKey: "modelGenGoPointers") as? Bool : nil) ?? false
+    }
+
+    private func choose(_ language: ModelTargetLanguage, style: ModelSerializationStyle? = nil) {
+        rememberProfile()
+        loadProfile(language)
+        if let style { storedFrameworkRaw = style.rawValue }
+        let previous = recent.split(separator: ",").map(String.init).filter { $0 != language.rawValue }
+        recent = ([language.rawValue] + previous.prefix(3)).joined(separator: ",")
+        search = ""
+    }
+
+    private var optionsPanel: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("生成配置").font(AppFont.sectionTitle)
+                    Spacer()
+                    let items = favorites.split(separator: ",").map(String.init)
+                    let isFavorite = items.contains(selectedLanguage.rawValue)
+                    Button {
+                        favorites = (isFavorite ? items.filter { $0 != selectedLanguage.rawValue } : items + [selectedLanguage.rawValue]).joined(separator: ",")
+                    } label: { Image(systemName: isFavorite ? "star.fill" : "star") }
+                    .buttonStyle(.plain).help(isFavorite ? "取消收藏当前语言" : "收藏当前语言")
+                }
+                TextField("搜索语言、框架或扩展名", text: $search)
+                    .textFieldStyle(.roundedBorder)
+                if !search.isEmpty {
+                    ForEach(ModelTargetLanguage.allCases) { lang in
+                        ForEach(lang.availableFrameworks.filter {
+                            "\(lang.displayName) .\(lang.fileExtension) \($0.rawValue)".localizedCaseInsensitiveContains(search)
+                        }) { style in
+                            Button("\(lang.displayName) · \(style.rawValue)") { choose(lang, style: style) }
+                                .buttonStyle(.link)
+                        }
+                    }
+                    Divider()
+                }
+                optionRow("语言") {
+                    Menu {
+                        ForEach(["收藏", "最近使用"], id: \.self) { label in
+                            let list = (label == "收藏" ? favorites : recent).split(separator: ",").compactMap { ModelTargetLanguage(rawValue: String($0)) }
+                            if !list.isEmpty {
+                                Section(label) {
+                                    ForEach(list) { lang in Button(lang.displayName) { choose(lang) } }
+                                }
+                            }
+                        }
+                        ForEach(ModelLanguageGroup.allCases) { group in
+                            Section(group.title) {
+                                ForEach(group.languages) { lang in Button(lang.displayName) { choose(lang) } }
+                            }
+                        }
+                    } label: {
+                        Text(selectedLanguage.displayName).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 7)
+                    .frame(height: 26)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                    .accessibilityLabel("开发语言")
+                }
+                configurationToolbar
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+        }
+    }
+
+    private func optionRow<Content: View>(_ title: String, @ViewBuilder control: () -> Content) -> some View {
+        HStack(spacing: 8) {
+            Text(title).font(AppFont.secondary).foregroundStyle(.secondary)
+                .frame(width: 48, alignment: .leading)
+            control().frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .controlSize(.regular)
+    }
 
     private var configurationToolbar: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            AppFlowLayout(horizontalSpacing: 14, verticalSpacing: 8) {
-                HStack(spacing: 7) {
-                    Text("框架")
-                        .font(AppFont.bodyMedium)
-                        .foregroundStyle(.secondary)
-                    Picker("", selection: Binding(
-                        get: { selectedFramework },
-                        set: { storedFrameworkRaw = $0.rawValue }
-                    )) {
-                        ForEach(selectedLanguage.availableFrameworks) { fw in
-                            Text(fw.rawValue).tag(fw)
-                        }
+        VStack(alignment: .leading, spacing: 12) {
+            optionRow("框架") {
+                Menu {
+                    ForEach(selectedLanguage.availableFrameworks) { style in
+                        Button(style.rawValue) { storedFrameworkRaw = style.rawValue }
                     }
-                    .labelsHidden()
-                    .controlSize(.regular)
-                    .frame(width: 210)
+                } label: {
+                    Text(selectedFramework.rawValue).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-
-                HStack(spacing: 7) {
-                    Text("根类名")
-                        .font(AppFont.bodyMedium)
-                        .foregroundStyle(.secondary)
-                    TextField("APIResponse", text: $rootName)
-                        .textFieldStyle(.roundedBorder)
-                        .font(AppFont.code(13))
-                        .controlSize(.regular)
-                        .frame(width: 176)
-                }
-
-                HStack(spacing: 7) {
-                    Text("类前缀")
-                        .font(AppFont.bodyMedium)
-                        .foregroundStyle(.secondary)
-                    TextField("如 CF / App", text: $classPrefix)
-                        .textFieldStyle(.roundedBorder)
-                        .font(AppFont.code(13))
-                        .controlSize(.regular)
-                        .frame(width: 118)
-                }
-
-                if selectedLanguage.supportsParentClass {
-                    HStack(spacing: 7) {
-                        Text("父类")
-                            .font(AppFont.bodyMedium)
-                            .foregroundStyle(.secondary)
-                        TextField(
-                            selectedLanguage == .objectiveC
-                                ? (selectedFramework == .objcJSONModel ? "默认 JSONModel" : "默认 NSObject")
-                                : "可选基类",
-                            text: $parentClassName
-                        )
-                        .textFieldStyle(.roundedBorder)
-                        .font(AppFont.code(13))
-                        .controlSize(.regular)
-                        .frame(width: 152)
-                    }
-                }
-
-                Spacer(minLength: 0)
+                .help(selectedFramework.rawValue)
+                .menuStyle(.borderlessButton)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 7)
+                .frame(height: 26)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                .accessibilityLabel("序列化框架")
             }
-
-            AppFlowLayout(horizontalSpacing: 14, verticalSpacing: 8) {
+            optionRow("根类名") { TextField("APIResponse", text: $rootName) }
+            optionRow("前缀") { TextField("可选", text: $classPrefix) }
+            if selectedLanguage.supportsParentClass {
+                optionRow("父类") {
+                    TextField(selectedLanguage == .objectiveC
+                              ? (selectedFramework == .objcJSONModel ? "默认 JSONModel" : "默认 NSObject")
+                              : "可选", text: $parentClassName)
+                }
+            }
+            Divider()
+            Text("模型结构").font(AppFont.bodyMedium)
+            VStack(alignment: .leading, spacing: 9) {
                 Toggle("复用相同结构", isOn: $reuseNestedTypes)
-                Toggle("按类型拆分文件", isOn: $splitByType)
                 Toggle("全部属性可选", isOn: $allOptional)
-                if selectedLanguage != .jsonSchema {
+                if ![.jsonSchema, .openAPI, .graphQL, .scala].contains(selectedLanguage) {
                     Toggle("蛇形转驼峰", isOn: $camelCaseProperties)
                     Toggle("文件头注释", isOn: $includeFileHeader)
                 }
@@ -1452,109 +2016,346 @@ struct JSONModelGeneratorSheet: View {
                 } else if selectedLanguage == .go {
                     Toggle("omitempty", isOn: $goOmitEmpty)
                     Toggle("指针可选 (*T)", isOn: $goUsePointers)
-                } else if selectedLanguage == .objectiveC {
-                    Toggle("并排预览 .h / .m", isOn: $ocDualPaneMode)
                 }
-
-                Toggle("自动换行", isOn: $wrapLines)
+                Divider().padding(.vertical, 3)
+                Text("文件与预览").font(AppFont.bodyMedium)
+                Toggle("按类型拆分文件", isOn: $splitByType)
+                Toggle("代码自动换行", isOn: $wrapLines)
             }
             .toggleStyle(.checkbox)
             .controlSize(.regular)
             .font(AppFont.secondary)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
-                .strokeBorder(AppBorder.innerWell(for: colorScheme), lineWidth: AppStroke.hairline)
-        )
+        .textFieldStyle(.roundedBorder)
     }
 
     // MARK: - 左侧可编辑源 JSON 面板（可选展开）
 
-    private var sourceJSONEditorPane: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text("源 JSON（实时编辑同步）")
-                    .font(AppFont.bodyMedium)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("格式化") {
-                    if let data = editableJSON.data(using: .utf8),
-                       let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
-                       let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
-                       let str = String(data: pretty, encoding: .utf8) {
-                        editableJSON = str
-                    } else {
-                        onCopyToast("当前 JSON 语法存在错误，无法格式化")
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-                Button("粘贴") {
-                    if let str = NSPasteboard.general.string(forType: .string), !str.isEmpty {
-                        editableJSON = str
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-            }
+    private var hasDraftContent: Bool { !editableJSON.isEmpty || !jsonText.isEmpty || !edits.isEmpty }
 
+    private var hasEdits: Bool {
+        editableJSON != jsonText || !edits.isEmpty || rootName != suggestedRootName || !path.isEmpty
+    }
+
+    private func updateDirtyState() { onEdit(hasEdits) }
+
+    /// 重建源编辑器以隔离撤销栈。保留语言配置，原始样本与衍生状态一起失效。
+    private func resetSample(_ next: CaptureModelDraft?) {
+        switching?.cancel()
+        if context?.resumed == true { saveCapture?(nil) }
+        context = next
+        sourceID = UUID()
+        importing = false
+        jsonText = next?.text ?? ""
+        suggestedRootName = next?.root ?? "APIResponse"
+        editableJSON = jsonText
+        rootName = suggestedRootName
+        format = .automatic
+        path.removeAll()
+        edits.removeAll()
+        selectedFileIndex = 0
+        unresolvedEdits = false
+        nodeQuery = ""
+        fieldSearch = ""
+        fileSearch = ""
+        sample = nil
+        completedInput = nil
+        diagnostic = ""
+        message = ""
+        result = nil
+        showJSONEditorPane = true
+        editingSource = next == nil
+        onEdit(false)
+    }
+
+    private func chooseFile() {
+        guard !importing else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json, .xml, .propertyList, .plainText]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.prompt = "打开"
+        if panel.runModal() == .OK, let url = panel.url { importFile(url) }
+    }
+
+    private func importFile(_ url: URL) {
+        transformSource {
+            let authorized = url.startAccessingSecurityScopedResource()
+            defer { if authorized { url.stopAccessingSecurityScopedResource() } }
+            return try ModelSample.read(url)
+        }
+    }
+
+    /// 文件读取或转换期间仍可编辑。晚到的结果不得覆盖已修改的内容。
+    private func transformSource(replace: Bool = false, operation: @escaping @Sendable () throws -> String) {
+        guard !importing else { return }
+        importing = true
+        let original = input
+        let token = sourceID
+        Task {
+            defer { if token == sourceID { importing = false } }
+            do {
+                let text = try await Task.detached(priority: .userInitiated, operation: operation).value
+                guard sourceID == token else { return }
+                guard input == original else { throw ModelSample.Failure("草稿已变化，请重试") }
+                guard !text.isEmpty, text.utf8.count <= ModelSample.limit else {
+                    throw ModelSample.Failure("请提供非空且不超过 8 MiB 的样本")
+                }
+                if !replace, hostSize != nil {
+                    let next = CaptureModelDraft(text: text)
+                    if hasDraftContent { replacement = next }
+                    else { editableJSON = text; showJSONEditorPane = true }
+                    return
+                }
+                if !replace, hasDraftContent, let workspaceStore {
+                    ModelWorkspace.open(jsonText: text, store: workspaceStore)
+                    return
+                }
+                if !replace { path.removeAll() }
+                editableJSON = text
+                showJSONEditorPane = true
+            } catch { if sourceID == token { inputError = error.localizedDescription } }
+        }
+    }
+
+    private var canMerge: Bool {
+        completedInput == input && sample?.format == .json && path.isEmpty
+    }
+
+    private func pasteSource(merge: Bool) {
+        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
+            inputError = "剪贴板中没有文本"
+            return
+        }
+        if merge, let sample, canMerge {
+            transformSource(replace: true) { try sample.merging(ModelSample.parse(text)) }
+        } else {
+            transformSource { text }
+        }
+    }
+
+    private func formatJSON(pretty: Bool) {
+        let original = editableJSON
+        transformSource(replace: true) {
+            let object = try JSONSerialization.jsonObject(with: Data(JSONModelGenerator.preprocessJSONText(original).utf8))
+            let options: JSONSerialization.WritingOptions = pretty ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes] : [.withoutEscapingSlashes]
+            let data = try JSONSerialization.data(withJSONObject: object, options: options)
+            return String(decoding: data, as: UTF8.self)
+        }
+    }
+
+    private var welcome: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "curlybraces.square").font(.system(size: 38)).foregroundStyle(.secondary)
+            Text("从数据生成模型").font(AppFont.sectionTitle)
+            Text("在左侧输入数据，或拖入 JSON、XML、Plist 文件。")
+                .font(AppFont.secondary).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            HStack(spacing: 10) {
+                Button("粘贴数据") { pasteSource(merge: false) }.buttonStyle(.borderedProminent)
+                Button("打开文件…", action: chooseFile)
+            }
+            if workspaceStore != nil && hostSize == nil {
+                Button { showCapture = true } label: {
+                    Label("从抓包选取…", systemImage: "antenna.radiowaves.left.and.right")
+                }.buttonStyle(.link)
+            }
+            HStack(spacing: 12) {
+                Text("试用示例").foregroundStyle(.secondary)
+                Button("JSON") { format = .automatic; editableJSON = #"{ "items": [{ "id": 1, "name": "Sample" }] }"# }
+                Button("XML") { format = .automatic; editableJSON = #"<feed><item id="1">A</item><item id="2">B</item></feed>"# }
+                Button("Plist") { format = .automatic; editableJSON = #"<plist version="1.0"><dict><key>count</key><integer>2</integer></dict></plist>"# }
+            }.font(AppFont.secondary).buttonStyle(.link)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: AppRadius.input))
+    }
+
+    private var nodePicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("选择模型根节点").font(AppFont.bodyMedium)
+            TextField("搜索当前层级", text: $nodeQuery).textFieldStyle(.roundedBorder)
+            List {
+                ForEach(sample?.children.filter { nodeQuery.isEmpty || $0.title.localizedCaseInsensitiveContains(nodeQuery) } ?? [], id: \.self) { step in
+                    Button {
+                        path.append(step)
+                        showNodes = false
+                        nodeQuery = ""
+                    } label: {
+                        HStack {
+                            Text(verbatim: step.title).lineLimit(1)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+            }
+        }.padding().frame(width: 310, height: 330)
+    }
+
+    private var sourceActions: some View {
+        Menu {
+            if workspaceStore != nil && hostSize == nil {
+                Button("从抓包选取…") { showCapture = true }
+            }
+            if !editableJSON.isEmpty {
+                Button("合并剪贴板样本为对象数组") { pasteSource(merge: true) }
+                    .disabled(!canMerge)
+                Divider()
+                if sample?.format == .json {
+                    Button("格式化 JSON") { formatJSON(pretty: true) }
+                    Button("压缩 JSON") { formatJSON(pretty: false) }
+                }
+                if !jsonText.isEmpty {
+                    Button("恢复原始样本…") { confirmRestore = true }
+                        .disabled(editableJSON == jsonText && path.isEmpty)
+                }
+            }
+        } label: { Image(systemName: "ellipsis.circle") }
+        .fixedSize().accessibilityLabel("样本操作").help("打开文件、粘贴、合并样本或格式化")
+    }
+
+    private var sourceJSONEditorPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Picker("源数据格式", selection: $format) {
+                    ForEach(ModelSample.Format.allCases, id: \.self) { type in
+                        Text(type.rawValue).tag(type)
+                    }
+                }.labelsHidden().fixedSize().onChange(of: format) { _, _ in path.removeAll() }
+                Spacer(minLength: 0)
+                if editableJSON.isEmpty {
+                    Text("源数据").font(AppFont.caption).foregroundStyle(.secondary)
+                } else {
+                    Button(action: chooseFile) { Image(systemName: "folder") }
+                        .accessibilityLabel("打开文件").help(hostSize == nil ? "在新窗口打开文件（⌘O）" : "打开文件（⌘O）")
+                    Button { pasteSource(merge: false) } label: { Image(systemName: "doc.on.clipboard") }
+                        .accessibilityLabel("粘贴数据").help(hostSize == nil ? "粘贴到新窗口" : "粘贴数据")
+                    sourceActions
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 38)
+            .controlSize(.small)
+            .background(Color.primary.opacity(0.035))
+            AppDivider()
+            if !path.isEmpty || sample != nil {
+                HStack(spacing: 6) {
+                    if !path.isEmpty {
+                        Button { path.removeAll() } label: { Image(systemName: "house") }.help("返回根节点")
+                        Button { _ = path.popLast() } label: { Image(systemName: "chevron.left") }.help("返回上一级")
+                    }
+                    Text(verbatim: path.last?.title ?? "根节点").lineLimit(1)
+                        .help(path.map(\.title).joined(separator: " › "))
+                    Spacer(minLength: 0)
+                    if sample?.children.isEmpty == false {
+                        Button("选择节点") { showNodes = true }
+                            .disabled(completedInput != input)
+                            .popover(isPresented: $showNodes) { nodePicker }
+                    }
+                }.padding(.horizontal, 10).frame(height: 32).controlSize(.small).font(AppFont.caption)
+                if let sample, sample.format != .json {
+                    Button("预览转换结果 · 模型按 JSON 结构生成") { showStructure = true }
+                        .disabled(completedInput != input)
+                        .buttonStyle(.link).font(AppFont.caption).padding(.horizontal, 10).padding(.bottom, 8)
+                        .popover(isPresented: $showStructure) {
+                            VStack(alignment: .leading) {
+                                Text("模型对应以下 JSON 结构，不包含原格式解码器。")
+                                TextEditor(text: .constant(sample.json)).font(AppFont.code(13))
+                                Button("复制 JSON") { ClipboardHelper.copy(sample.json) }
+                            }.padding().frame(width: 460, height: 340)
+                        }
+                }
+                AppDivider()
+            }
             TextEditor(text: $editableJSON)
-                .font(AppFont.code(clampedFontSize - 0.5))
+                .id(sourceID)
+                .focused($editingSource)
+                .overlay(alignment: .topLeading) {
+                    if editableJSON.isEmpty {
+                        Text("粘贴或拖入 JSON、XML、Plist")
+                            .font(AppFont.secondary).foregroundStyle(.secondary)
+                            .padding(.horizontal, 6).padding(.top, 3).allowsHitTesting(false)
+                    }
+                }
+                .font(AppFont.code(clampedFontSize))
                 .scrollContentBackground(.hidden)
                 .padding(8)
-                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
-                        .strokeBorder(
-                            generatedOutput == nil ? Color.red.opacity(0.55) : AppBorder.innerWell(for: colorScheme),
-                            lineWidth: AppStroke.hairline
-                        )
-                )
         }
-        .padding(.trailing, 6)
+        .background(Color.primary.opacity(0.025))
+        .clipShape(RoundedRectangle(cornerRadius: AppRadius.input))
+        .overlay {
+            RoundedRectangle(cornerRadius: AppRadius.input)
+                .strokeBorder(completedInput == input && result == nil && !editableJSON.isEmpty
+                    ? Color.red.opacity(0.55) : AppBorder.innerWell(for: colorScheme), lineWidth: AppStroke.hairline)
+        }
     }
 
     // MARK: - 右侧代码输出区（单文件全宽 / Objective-C .h + .m 可调双栏）
 
     @ViewBuilder
-    private var outputPreviewArea: some View {
-        if let output = generatedOutput, !output.files.isEmpty {
-            if selectedLanguage == .objectiveC && output.files.count == 2 && ocDualPaneMode {
-                HSplitView {
-                    codeFilePane(file: output.files[0], idSuffix: "dual-0")
-                        .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(.trailing, 5)
-                    codeFilePane(file: output.files[1], idSuffix: "dual-1")
-                        .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(.leading, 5)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    if output.files.count > 1 {
-                        Picker("", selection: $selectedFileIndex) {
-                            ForEach(Array(output.files.enumerated()), id: \.offset) { idx, file in
-                                Text(file.label).tag(idx)
+    private func outputPreviewArea(wide: Bool) -> some View {
+        if editableJSON.isEmpty {
+            welcome
+        } else if let output = previewOutput, !output.files.isEmpty {
+            let index = min(selectedFileIndex, output.files.count - 1)
+            let pair = selectedLanguage == .objectiveC ? output.objectiveCPair(at: index) : nil
+            VStack(alignment: .leading, spacing: 8) {
+                if let pair {
+                    HStack(spacing: 8) {
+                        if output.files.count > 2 { fileBrowser(output, paired: true) }
+                        Spacer(minLength: 0)
+                        Picker("预览", selection: $objcPreview) {
+                            ForEach(ObjCPreview.allCases, id: \.self) { mode in
+                                Text(mode.rawValue).tag(mode)
                             }
                         }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                        .frame(maxWidth: 400, alignment: .leading)
+                        .pickerStyle(.segmented).labelsHidden().fixedSize()
+                        .help("双文件模式会根据输出区宽度自动左右或上下排列")
                     }
-                    let safeIndex = min(selectedFileIndex, output.files.count - 1)
-                    codeFilePane(file: output.files[safeIndex], idSuffix: "single-\(safeIndex)")
+                    switch objcPreview {
+                    case .both:
+                        if wide {
+                            HSplitView {
+                                codeFilePane(file: pair.header, idSuffix: "header")
+                                    .frame(minWidth: 320).padding(.trailing, 6)
+                                codeFilePane(file: pair.implementation, idSuffix: "implementation")
+                                    .frame(minWidth: 320).padding(.leading, 6)
+                            }
+                        } else {
+                            VSplitView {
+                                codeFilePane(file: pair.header, idSuffix: "header")
+                                    .frame(minHeight: 168).padding(.bottom, 6)
+                                codeFilePane(file: pair.implementation, idSuffix: "implementation")
+                                    .frame(minHeight: 168).padding(.top, 6)
+                            }
+                        }
+                    case .header: codeFilePane(file: pair.header, idSuffix: "header")
+                    case .implementation: codeFilePane(file: pair.implementation, idSuffix: "implementation")
+                    }
+                } else {
+                    if output.files.count > 1 { fileBrowser(output, paired: false) }
+                    codeFilePane(file: output.files[index], idSuffix: "single-\(index)")
+                }
+            }
+            .disabled(generatedOutput == nil)
+            .allowsHitTesting(generatedOutput != nil)
+            .overlay(alignment: .top) {
+                if generatedOutput == nil {
+                    Text("正在更新预览…").font(AppFont.caption)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(.regularMaterial, in: Capsule()).padding(.top, 6)
                 }
             }
         } else {
             VStack(spacing: 12) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 32))
-                    .foregroundStyle(.orange)
-                Text("无法解析当前 JSON 内容")
-                    .font(AppFont.sectionTitle)
-                Text("请确保源 JSON 为合法的对象 `{ ... }` 或数组 `[ ... ]`，可点击右上角「编辑源 JSON」排查或粘贴新数据。")
+                if completedInput != input {
+                    ProgressView("正在生成…")
+                } else {
+                    Image(systemName: editableJSON.isEmpty ? "curlybraces" : "exclamationmark.triangle")
+                        .font(.largeTitle).foregroundStyle(.secondary)
+                }
+                Text(completedInput == input ? diagnostic : "")
                     .font(AppFont.secondary)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -1569,29 +2370,59 @@ struct JSONModelGeneratorSheet: View {
         }
     }
 
+    private func fileBrowser(_ output: GeneratedModelOutput, paired: Bool) -> some View {
+        Button { showFiles.toggle() } label: {
+            Label(paired ? "切换模型" : "浏览文件", systemImage: "folder")
+        }
+        .popover(isPresented: $showFiles) {
+            VStack {
+                TextField("搜索生成文件", text: $fileSearch).textFieldStyle(.roundedBorder)
+                List {
+                    ForEach(Array(output.files.enumerated()), id: \.offset) { idx, file in
+                        if (!paired || file.fileName.hasSuffix(".h")) &&
+                            (fileSearch.isEmpty || file.fileName.localizedCaseInsensitiveContains(fileSearch)) {
+                            Button {
+                                selectedFileIndex = idx
+                                showFiles = false
+                                fileSearch = ""
+                            } label: {
+                                HStack {
+                                    Text(verbatim: paired ? String(file.fileName.dropLast(2)) : file.fileName)
+                                    Spacer()
+                                    if idx == selectedFileIndex { Image(systemName: "checkmark") }
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+            }.padding().frame(width: 340, height: 340)
+        }
+    }
+
     private func codeFilePane(file: GeneratedModelFile, idSuffix: String) -> some View {
-        let lineCount = file.content.utf8.reduce(1) { $1 == 0x0A ? $0 + 1 : $0 }
+        let lineCount = file.lineCount
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "doc.text")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
-                Text(file.label)
+                Text(verbatim: file.fileName)
+                    .help(file.fileName)
+                    .truncationMode(.middle)
                     .font(AppFont.code(12.5, weight: .semibold))
                     .lineLimit(1)
-                Text("· \(lineCount) 行")
-                    .font(AppFont.captionRegular)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("复制此文件") {
+                Spacer(minLength: 0)
+                Text("\(lineCount) 行").font(AppFont.captionRegular).foregroundStyle(.secondary).fixedSize()
+                Button {
                     ClipboardHelper.copy(file.content)
-                    onCopyToast("已复制 \(file.fileName)")
+                    notify("已复制 \(file.fileName)")
+                } label: {
+                    Label("复制", systemImage: "doc.on.doc")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
+                .controlSize(.small).fixedSize().help("复制 \(file.fileName)")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+            .frame(height: 38)
             .background(Color.primary.opacity(0.035))
 
             AppDivider()
@@ -1599,9 +2430,10 @@ struct JSONModelGeneratorSheet: View {
             SelectableCodeTextView(
                 contentID: "model-\(selectedLanguage.rawValue)-\(selectedFramework.rawValue)-\(idSuffix)-\(file.fileName)",
                 text: file.content,
-                isJSON: selectedLanguage == .jsonSchema,
+                isJSON: selectedLanguage == .jsonSchema || selectedLanguage == .openAPI,
                 isHex: false,
-                isSourceCode: selectedLanguage != .jsonSchema,
+                isSourceCode: selectedLanguage != .jsonSchema && selectedLanguage != .openAPI,
+                knownLineCount: file.lineCount,
                 wrapLines: wrapLines,
                 fontSize: clampedFontSize,
                 showLineNumbers: true,
@@ -1622,7 +2454,13 @@ struct JSONModelGeneratorSheet: View {
 
     private var footerBar: some View {
         HStack(spacing: 12) {
-            Text("选中任意代码支持 ⌘C 自由复制 · 可拖动窗口边缘或双栏分隔线自由缩放")
+            if importing { ProgressView().controlSize(.small) }
+            if let sample, completedInput == input {
+                Text(sample.format.rawValue).font(AppFont.caption).foregroundStyle(.secondary)
+            }
+            Text(unresolvedEdits ? "字段已变化，请在字段面板恢复调整后再导出" : !message.isEmpty ? message : generatedOutput.map {
+                "\($0.entityCount) 个模型   ·   \($0.propertyCount) 个字段   ·   \($0.files.count) 个文件"
+            } ?? "模型生成器").lineLimit(1)
                 .font(AppFont.captionRegular)
                 .foregroundStyle(.secondary)
 
@@ -1663,24 +2501,26 @@ struct JSONModelGeneratorSheet: View {
                     .strokeBorder(AppBorder.innerWell(for: colorScheme), lineWidth: AppStroke.hairline)
             )
 
-            Button("完成") { onClose() }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-                .keyboardShortcut(.cancelAction)
+
         }
     }
 
     // MARK: - 复制与文件导出动作
 
+    private func notify(_ text: String) {
+        message = text
+        onCopyToast(text)
+    }
+
     private func copyAllGeneratedCode() {
         guard let output = generatedOutput, !output.files.isEmpty else { return }
         if output.files.count == 1 {
             ClipboardHelper.copy(output.files[0].content)
-            onCopyToast("已复制 \(selectedLanguage.displayName) 模型代码（\(output.files[0].fileName)）")
+            notify("已复制 \(selectedLanguage.displayName) 模型代码（\(output.files[0].fileName)）")
         } else {
             let merged = output.files.map { "// MARK: - \($0.fileName)\n\n\($0.content)" }.joined(separator: "\n\n")
             ClipboardHelper.copy(merged)
-            onCopyToast("已复制全部 \(output.files.count) 个文件代码（\(output.files.map(\.fileName).joined(separator: " + "))）")
+            notify("已复制全部 \(output.files.count) 个文件代码（\(output.files.map(\.fileName).joined(separator: " + "))）")
         }
     }
 
@@ -1693,9 +2533,9 @@ struct JSONModelGeneratorSheet: View {
             if panel.runModal() == .OK, let url = panel.url {
                 do {
                     try file.content.write(to: url, atomically: true, encoding: .utf8)
-                    onCopyToast("已导出模型文件：\(url.lastPathComponent)")
+                    notify("已导出模型文件：\(url.lastPathComponent)")
                 } catch {
-                    onCopyToast("导出失败：\(error.localizedDescription)")
+                    notify("导出失败：\(error.localizedDescription)")
                 }
             }
         } else {
@@ -1708,11 +2548,11 @@ struct JSONModelGeneratorSheet: View {
             if panel.runModal() == .OK, let dirURL = panel.url {
                 do {
                     let directory = try JSONModelGenerator.export(output, to: dirURL)
-                    onCopyToast("已导出 \(output.files.count) 个文件至 \(directory.lastPathComponent)")
+                    notify("已导出 \(output.files.count) 个文件至 \(directory.lastPathComponent)")
                 } catch let nsError as NSError where nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteFileExistsError {
-                    onCopyToast("导出失败：目标目录已存在 Models 文件夹，请更换目录或先清理旧文件")
+                    notify("导出失败：目标目录已存在 Models 文件夹，请更换目录或先清理旧文件")
                 } catch {
-                    onCopyToast("导出失败：\(error.localizedDescription)")
+                    notify("导出失败：\(error.localizedDescription)")
                 }
             }
         }

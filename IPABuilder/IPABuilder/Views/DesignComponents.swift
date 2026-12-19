@@ -1227,6 +1227,25 @@ struct ListRowSurface<Content: View>: View {
     }
 }
 
+/// 扩大清除操作的命中区，同时保持搜索框在输入前后的高度一致。
+struct SearchClearButton: View {
+    @Binding var text: String
+
+    var body: some View {
+        Button { text = "" } label: {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("清除搜索内容")
+        .help("清除搜索内容")
+        .frame(height: 14)
+    }
+}
+
 /// 统一毛玻璃搜索框组件（轻量化半透明底色，杜绝在玻璃卡片内双层嵌套 `.ultraThinMaterial` 引发额外 GPU 模糊开销）
 struct AppGlassSearchField: View {
     var placeholder: String
@@ -1243,14 +1262,7 @@ struct AppGlassSearchField: View {
                 .textFieldStyle(.plain)
                 .font(AppFont.captionRegular)
             if !text.isEmpty {
-                Button {
-                    text = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
+                SearchClearButton(text: $text)
             }
         }
         .padding(.horizontal, 9)
@@ -1335,58 +1347,85 @@ struct AppDivider: View {
     }
 }
 
-/// 统一自适应流式换行布局：用于徽章、操作按钮、域名标签，在 1060pt 窄窗下自动折行绝不溢出或竖排折字
+/// 工程徽章和工具栏使用同一套换行规则，避免同一宽度下测量与摆放的行数不同。
+typealias FlowLayout = AppFlowLayout
+
+/// 按行居中不同高度的控件。末尾操作组可以独占下一行，保持右边缘稳定。
 struct AppFlowLayout: Layout {
-    var horizontalSpacing: CGFloat = AppSpacing.controlGap
-    var verticalSpacing: CGFloat = AppSpacing.iconTextGap
+    var horizontalSpacing: CGFloat
+    var verticalSpacing: CGFloat
+    var trailingLast: Bool
 
-    init(horizontalSpacing: CGFloat = AppSpacing.controlGap, verticalSpacing: CGFloat = AppSpacing.iconTextGap) {
-        self.horizontalSpacing = horizontalSpacing
-        self.verticalSpacing = verticalSpacing
+    init(spacing: CGFloat = AppSpacing.controlGap, trailingLast: Bool = false) {
+        horizontalSpacing = spacing
+        verticalSpacing = spacing
+        self.trailingLast = trailingLast
     }
 
-    init(spacing: CGFloat) {
-        self.horizontalSpacing = spacing
-        self.verticalSpacing = spacing
+    func makeCache(subviews: Subviews) -> [CGSize] {
+        subviews.map { $0.sizeThatFits(.unspecified) }
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var currentX: CGFloat = 0
-        var currentY: CGFloat = 0
-        var lineHeight: CGFloat = 0
-        var maxLineWidth: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > 0 && currentX + size.width > maxWidth {
-                maxLineWidth = max(maxLineWidth, currentX - horizontalSpacing)
-                currentX = 0
-                currentY += lineHeight + verticalSpacing
-                lineHeight = 0
+    /// - Parameters:
+    ///   - sizes: 控件的固有尺寸，超宽控件按可用宽度重新测量。
+    ///   - width: 父视图提出的行宽，未指定时使用单行自然宽度。
+    ///   - includeFrames: 仅测量时跳过逐项坐标分配。
+    /// - Returns: 与摆放阶段共用的尺寸和相对坐标。
+    func arrangement(_ sizes: [CGSize], width: CGFloat?, includeFrames: Bool = true) -> (size: CGSize, frames: [CGRect]) {
+        let limit = max(0, width ?? .infinity)
+        var frames: [CGRect] = []
+        if includeFrames { frames.reserveCapacity(sizes.count) }
+        var y: CGFloat = 0
+        var widest: CGFloat = 0
+        var start = 0
+        while start < sizes.count {
+            var end = start
+            var rowWidth: CGFloat = 0
+            var height: CGFloat = 0
+            while end < sizes.count {
+                let next = rowWidth + (end == start ? 0 : horizontalSpacing) + sizes[end].width
+                if end > start && next > limit { break }
+                rowWidth = next
+                height = max(height, sizes[end].height)
+                end += 1
             }
-            currentX += size.width + horizontalSpacing
-            lineHeight = max(lineHeight, size.height)
+            if start > 0 { y += verticalSpacing }
+            if includeFrames {
+                var x: CGFloat = 0
+                for index in start..<end {
+                    let size = sizes[index]
+                    if trailingLast && index == sizes.count - 1 && limit.isFinite {
+                        x = max(x, limit - size.width)
+                    }
+                    frames.append(CGRect(x: x, y: y + (height - size.height) / 2, width: size.width, height: size.height))
+                    x += size.width + horizontalSpacing
+                }
+            }
+            widest = max(widest, rowWidth)
+            y += height
+            start = end
         }
-        maxLineWidth = max(maxLineWidth, max(0, currentX - horizontalSpacing))
-        return CGSize(width: proposal.width ?? maxLineWidth, height: currentY + lineHeight)
+        return (CGSize(width: limit.isFinite ? limit : widest, height: y), frames)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var currentX = bounds.minX
-        var currentY = bounds.minY
-        var lineHeight: CGFloat = 0
+    private func measured(_ subviews: Subviews, ideal: [CGSize], width: CGFloat?) -> [CGSize] {
+        guard let width, ideal.contains(where: { $0.width > width }) else { return ideal }
+        return subviews.indices.map { index in
+            ideal[index].width > width
+                ? subviews[index].sizeThatFits(.init(width: max(0, width), height: nil))
+                : ideal[index]
+        }
+    }
 
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > bounds.minX && currentX + size.width > bounds.maxX + 0.5 {
-                currentX = bounds.minX
-                currentY += lineHeight + verticalSpacing
-                lineHeight = 0
-            }
-            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
-            currentX += size.width + horizontalSpacing
-            lineHeight = max(lineHeight, size.height)
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) -> CGSize {
+        arrangement(measured(subviews, ideal: cache, width: proposal.width), width: proposal.width, includeFrames: false).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) {
+        let sizes = measured(subviews, ideal: cache, width: bounds.width)
+        for (view, frame) in zip(subviews, arrangement(sizes, width: bounds.width).frames) {
+            view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                       proposal: ProposedViewSize(frame.size))
         }
     }
 }

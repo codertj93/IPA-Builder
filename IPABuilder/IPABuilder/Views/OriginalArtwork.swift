@@ -191,7 +191,7 @@ struct StudioModuleIcon: View {
                     .foregroundStyle(.white)
                     .padding(1)
             case .networkDebugger:
-                Image(systemName: "antenna.radiowaves.left.and.right")
+                Image(systemName: tab.iconName)
                     .resizable()
                     .scaledToFit()
                     .fontWeight(.semibold)

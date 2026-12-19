@@ -68,6 +68,7 @@ actor NetworkProxyServer {
     private var boundPort: UInt16 = 8888
 
     private var decryptHTTPS: Bool = true
+    private var decryptionHosts: Set<String>?
     private var mockRules: [NetworkMockRule] = []
     private var mapRemoteRules: [NetworkMapRemoteRule] = []
     private var userBypassDomains: [String] = []
@@ -135,8 +136,10 @@ actor NetworkProxyServer {
         mapRemoteRules: [NetworkMapRemoteRule] = [],
         userBypassDomains: [String],
         throttlingProfile: NetworkThrottlingProfile = .disabled,
-        throttlingScopedHosts: [String] = []
+        throttlingScopedHosts: [String] = [],
+        decryptionHosts: Set<String>? = nil
     ) {
+        self.decryptionHosts = decryptionHosts
         self.decryptHTTPS = decryptHTTPS
         self.mockRules = mockRules
         self.mapRemoteRules = mapRemoteRules
@@ -309,10 +312,12 @@ actor NetworkProxyServer {
     static func shouldBypassDecryption(
         host: String,
         decryptHTTPS: Bool,
-        userBypassDomains: [String]
+        userBypassDomains: [String],
+        decryptionHosts: Set<String>? = nil
     ) -> Bool {
         guard decryptHTTPS else { return true }
         let lowerHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let decryptionHosts, !decryptionHosts.contains(lowerHost) { return true }
         let combined = defaultBypassDomains + userBypassDomains
         for pattern in combined {
             let clean = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -361,6 +366,7 @@ actor NetworkProxyServer {
         guard let requestLine = lines.first else { return nil }
         let parts = requestLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
         guard parts.count >= 2 else { return nil }
+        guard parts[0].utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || $0 == 45 }) else { return nil }
         let method = String(parts[0]).uppercased()
         let target = String(parts[1])
         let version = parts.count >= 3 ? String(parts[2]) : "HTTP/1.1"
@@ -450,6 +456,7 @@ actor NetworkProxyServer {
                 handledCount += 1
                 let head = initial.head
 
+                if initial.upload != nil && (head.method == "CONNECT" || Self.isWebSocketUpgrade(head: head)) { break }
                 if head.method == "CONNECT" {
                     await handleConnectTunnel(
                         connection: connection,
@@ -489,7 +496,7 @@ actor NetworkProxyServer {
                     let canContinue = await handlePlainHTTPProxy(
                         connection: connection,
                         head: head,
-                        body: initial.body,
+                        body: initial.body, upload: initial.upload, tail: &readBuffer,
                         scheme: "http",
                         defaultHost: head.headerValue("Host") ?? "",
                         defaultPort: 80,
@@ -665,7 +672,7 @@ actor NetworkProxyServer {
     private func handlePlainHTTPProxy(
         connection: NWConnection,
         head: ParsedHTTPRequestHead,
-        body: Data,
+        body: Data, upload: UploadFraming?, tail: inout Data,
         scheme: String,
         defaultHost: String,
         defaultPort: Int,
@@ -684,8 +691,16 @@ actor NetworkProxyServer {
         let path = resolved.path
         let query = resolved.query
 
+        var preview = body
+        var truncated = false
         // 1. 优先命中本地 Mock 规则
         if let matchedRule = mockRules.first(where: { $0.matches(method: head.method, host: host, path: path) }) {
+            if let upload {
+                guard let received = await Self.transferUpload(connection, body, upload, sink: nil) else { return false }
+                preview = received.preview
+                truncated = received.truncated
+                tail = received.tail
+            }
             if matchedRule.delayMs > 0 {
                 try? await Task.sleep(for: .milliseconds(min(matchedRule.delayMs, 30_000)))
             }
@@ -713,7 +728,7 @@ actor NetworkProxyServer {
                 statusReason: reason,
                 durationMs: elapsed,
                 requestHeaders: head.headers,
-                requestBodyData: Data(body.prefix(Self.maxCaptureBodyBytes)),
+                requestBodyData: Data(preview.prefix(Self.maxCaptureBodyBytes)), requestBodyTruncated: truncated,
                 responseHeaders: [
                     ("Content-Type", matchedRule.contentType),
                     ("X-IPA-Builder-Mock", matchedRule.name)
@@ -790,8 +805,23 @@ actor NetworkProxyServer {
         if let overrideHostHeader, urlRequest.value(forHTTPHeaderField: "Host") == nil {
             urlRequest.setValue(overrideHostHeader, forHTTPHeaderField: "Host")
         }
-        if !body.isEmpty && head.method != "GET" && head.method != "HEAD" {
-            urlRequest.httpBody = body
+        let pipe: UploadPipe?
+        var producer: Task<UploadResult?, Never>?
+        defer { producer?.cancel() }
+        if let upload {
+            guard head.method != "GET", head.method != "HEAD", let stream = UploadPipe() else { return false }
+            pipe = stream
+            urlRequest.httpBodyStream = stream.input
+            if case .fixed(let size) = upload {
+                urlRequest.setValue(String(size), forHTTPHeaderField: "Content-Length")
+            }
+            preview = Data()
+            truncated = true
+        } else {
+            pipe = nil
+            if !body.isEmpty && head.method != "GET" && head.method != "HEAD" {
+                urlRequest.httpBody = body
+            }
         }
 
         do {
@@ -810,9 +840,21 @@ actor NetworkProxyServer {
                 urlRequest.timeoutInterval = 300
                 let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
                 relays[id] = session
-                session.dataTask(with: urlRequest).resume()
+                let requestTask = session.dataTask(with: urlRequest)
+                if let upload, let pipe {
+                    producer = Task {
+                        await Self.transferUpload(connection, body, upload, sink: pipe, upstream: requestTask)
+                    }
+                }
+                requestTask.resume()
             }
             let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+            if let producer {
+                guard let received = await producer.value else { return false }
+                preview = received.preview
+                truncated = received.truncated
+                tail = received.tail
+            }
             let statusCode = relay.status
             let reason = Self.standardHTTPReasonPhrase(for: statusCode)
             let sentOK = relay.succeeded
@@ -831,7 +873,7 @@ actor NetworkProxyServer {
                 statusReason: reason,
                 durationMs: elapsed,
                 requestHeaders: head.headers,
-                requestBodyData: Data(body.prefix(Self.maxCaptureBodyBytes)),
+                requestBodyData: Data(preview.prefix(Self.maxCaptureBodyBytes)), requestBodyTruncated: truncated,
                 responseHeaders: relay.headers,
                 responseBodyData: relay.preview,
                 responseBodyTruncated: !sentOK || relay.total > Int64(relay.preview.count),
@@ -866,7 +908,7 @@ actor NetworkProxyServer {
                 statusReason: "Bad Gateway",
                 durationMs: elapsed,
                 requestHeaders: head.headers,
-                requestBodyData: Data(body.prefix(Self.maxCaptureBodyBytes)),
+                requestBodyData: Data(preview.prefix(Self.maxCaptureBodyBytes)), requestBodyTruncated: truncated,
                 kind: matchedMapRemoteRule != nil ? .mappedRemote : (scheme == "https" ? .httpsDecrypted : .http),
                 clientIP: clientIP,
                 mappedRemoteRuleName: matchedMapRemoteRule?.name,
@@ -999,7 +1041,8 @@ actor NetworkProxyServer {
         let bypass = Self.shouldBypassDecryption(
             host: host,
             decryptHTTPS: decryptHTTPS,
-            userBypassDomains: userBypassDomains
+            userBypassDomains: userBypassDomains,
+            decryptionHosts: decryptionHosts
         )
 
         if bypass {
@@ -1040,7 +1083,7 @@ actor NetworkProxyServer {
                 port: port,
                 path: "/",
                 durationMs: Int(Date().timeIntervalSince(start) * 1000),
-                kind: .tlsPinnedError,
+                kind: .localCertificateFailure,
                 clientIP: clientIP,
                 errorMessage: "无法签发本地联调证书：\(error.localizedDescription)"
             )
@@ -1190,9 +1233,12 @@ actor NetworkProxyServer {
             bridgeToClientTask.cancel()
         }
 
+        // TLS 1.3 的证书拒绝告警也可能在首次读取时才到达。
+        let firstRead = TLSReadStatus()
         let tlsResult = await tlsWaitTask.value
         guard tlsResult.ready else {
             decryptedConn.cancel()
+            guard !Task.isCancelled, tlsResult.failureReason != nil else { return }
             let reasonSuffix = tlsResult.failureReason.map { "（底层原因：\($0)）" } ?? ""
             let entry = NetworkCaptureEntry(
                 timestamp: startedAt,
@@ -1202,9 +1248,9 @@ actor NetworkProxyServer {
                 port: port,
                 path: "/",
                 durationMs: Int(Date().timeIntervalSince(startedAt) * 1000),
-                kind: .tlsPinnedError,
+                kind: tlsResult.kind,
                 clientIP: clientIP,
-                errorMessage: "HTTPS 握手未通过：该域名启用了证书锁定（SSL Pinning）或客户端拒绝了本机联调证书\(reasonSuffix)。右键此条可设为「直连放行」恢复正常联网。"
+                errorMessage: "\(tlsResult.kind.badgeText)\(reasonSuffix)"
             )
             onCapture?(entry)
             return
@@ -1215,12 +1261,13 @@ actor NetworkProxyServer {
         var tlsReadBuffer = Data()
         while handledCount < 100 && !Task.isCancelled {
             let timeout: Double = handledCount == 0 ? 12 : 25
-            guard let decryptedRequest = await Self.readHTTPRequest(from: decryptedConn, buffer: &tlsReadBuffer, headTimeoutSeconds: timeout) else {
+            guard let decryptedRequest = await Self.readHTTPRequest(from: decryptedConn, buffer: &tlsReadBuffer, headTimeoutSeconds: timeout, status: firstRead) else {
                 break
             }
             handledCount += 1
 
             if Self.isWebSocketUpgrade(head: decryptedRequest.head) {
+                guard decryptedRequest.upload == nil else { break }
                 let resolved = Self.resolveTargetURL(
                     target: decryptedRequest.head.target,
                     scheme: "https",
@@ -1245,7 +1292,7 @@ actor NetworkProxyServer {
             let canContinue = await handlePlainHTTPProxy(
                 connection: decryptedConn,
                 head: decryptedRequest.head,
-                body: decryptedRequest.body,
+                body: decryptedRequest.body, upload: decryptedRequest.upload, tail: &tlsReadBuffer,
                 scheme: "https",
                 defaultHost: host,
                 defaultPort: port,
@@ -1267,17 +1314,15 @@ actor NetworkProxyServer {
             decryptedConn.cancel()
         } else {
             decryptedConn.cancel()
+            guard !Task.isCancelled,
+                  let kind = Self.firstRequestFailure(error: firstRead.error, receivedBytes: firstRead.receivedBytes) else { return }
             let entry = NetworkCaptureEntry(
-                timestamp: startedAt,
-                method: "HTTPS",
-                scheme: "https",
-                host: host,
-                port: port,
-                path: "/",
+                method: "HTTPS", scheme: "https", host: host, port: port, path: "/",
                 durationMs: Int(Date().timeIntervalSince(startedAt) * 1000),
-                kind: .tlsPinnedError,
-                clientIP: clientIP,
-                errorMessage: "客户端在 TLS 握手后主动断开（常见原因：iPhone 未开启根证书完全信任，或该域名启用了 SSL Pinning）"
+                kind: kind, clientIP: clientIP,
+                errorMessage: kind == .tlsCertificateRejected
+                    ? "客户端拒绝了联调证书，请检查该设备的证书信任设置。"
+                    : "连接已结束，未收到完整的 HTTP 请求。"
             )
             onCapture?(entry)
         }
@@ -1287,12 +1332,12 @@ actor NetworkProxyServer {
 
     static func replay(entry: NetworkCaptureEntry) async -> NetworkCaptureEntry {
         let start = Date()
-        guard let url = URL(string: entry.fullURL) else {
+        guard !entry.requestBodyTruncated, let url = URL(string: entry.fullURL) else {
             var failed = entry
             failed.id = UUID()
             failed.timestamp = start
             failed.kind = .replayed
-            failed.errorMessage = "重放地址无效"
+            failed.errorMessage = entry.requestBodyTruncated ? "请求体不完整，无法重发" : "重放地址无效"
             return failed
         }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
@@ -1527,59 +1572,199 @@ actor NetworkProxyServer {
         return (full, host, port, path, query)
     }
 
+    /// 仅由读取请求的任务写入，回调写入使用锁保护。
+    private final class TLSReadStatus: @unchecked Sendable {
+        private let lock = NSLock()
+        private var failure: NWError?
+        var error: NWError? { lock.withLock { failure } }
+        func record(_ error: NWError?) { lock.withLock { failure = error } }
+        var receivedBytes = false
+    }
+
+    /// - Parameters:
+    ///   - error: 首次读取时收到的网络错误。
+    ///   - receivedBytes: 是否已经读取部分 HTTP 报文。
+    /// - Returns: 只有明确的拒绝信号或残缺报文才产生错误记录。
+    static func firstRequestFailure(error: NWError?, receivedBytes: Bool) -> NetworkTrafficKind? {
+        if case .tls(let code) = error,
+           [errSSLPeerUnknownCA, errSSLPeerBadCert, errSSLPeerCertUnknown, errSSLPeerCertExpired, errSSLPeerCertRevoked].contains(code) {
+            return .tlsCertificateRejected
+        }
+        return receivedBytes ? .incompleteRequest : nil
+    }
+
+    private enum UploadFraming: Sendable {
+        case fixed(Int)
+        case chunked
+    }
+
+    /// 仅保留有界预览和下一条请求的残余字节。
+    private struct UploadResult: Sendable {
+        var preview = Data()
+        var truncated = false
+        var tail = Data()
+    }
+
+    /// 两个端点分别由 URLSession 和唯一的生产任务持有，避免大文件落盘。
+    private nonisolated final class UploadPipe: @unchecked Sendable {
+        let input: InputStream
+        let output: OutputStream
+        init?() {
+            var reader: InputStream?
+            var writer: OutputStream?
+            Stream.getBoundStreams(withBufferSize: 262144, inputStream: &reader, outputStream: &writer)
+            guard let reader, let writer else { return nil }
+            input = reader
+            output = writer
+        }
+
+        func send(_ data: Data) async -> Bool {
+            var offset = 0
+            let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+            while offset < data.count {
+                guard !Task.isCancelled, ContinuousClock.now < deadline else { return false }
+                if !output.hasSpaceAvailable {
+                    guard output.streamStatus == .open || output.streamStatus == .opening else { return false }
+                    do { try await Task.sleep(for: .milliseconds(2)) } catch { return false }
+                    continue
+                }
+                let written = data.withUnsafeBytes { bytes -> Int in
+                    guard let base = bytes.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                    return output.write(base.advanced(by: offset), maxLength: data.count - offset)
+                }
+                guard written > 0 else { return false }
+                offset += written
+            }
+            return true
+        }
+    }
+
+    /// - Parameters:
+    ///   - connection: 客户端连接。
+    ///   - initial: 读取头部时已经收到的正文。
+    ///   - framing: 长度或分块边界。
+    ///   - sink: 上游写入端，命中本地规则时只消费报文。
+    ///   - upstream: 异常结束时须先取消上游，防止把半包当作正常的流结束。
+    /// - Returns: 完整消费后返回预览和下一条请求，异常或取消时返回空值。
+    private static func transferUpload(_ connection: NWConnection, _ initial: Data, _ framing: UploadFraming,
+                                       sink: UploadPipe?, upstream: URLSessionTask? = nil) async -> UploadResult? {
+        var complete = false
+        sink?.output.open()
+        defer {
+            if !complete { upstream?.cancel() }
+            sink?.output.close()
+        }
+        var result = UploadResult()
+        var pending = initial
+        func fill() async -> Bool {
+            guard !Task.isCancelled,
+                  let more = await receiveChunk(from: connection, maxLength: 65536, timeoutSeconds: 15),
+                  !more.isEmpty else { return false }
+            pending.append(more)
+            return true
+        }
+        func line() async -> Data? {
+            let delimiter = Data([13, 10])
+            while true {
+                if let boundary = pending.range(of: delimiter) {
+                    let value = Data(pending[..<boundary.lowerBound])
+                    guard value.count <= 8192 else { return nil }
+                    pending.removeSubrange(..<boundary.upperBound)
+                    return value
+                }
+                guard pending.count <= 8192, await fill() else { return nil }
+            }
+        }
+        func consume(_ size: Int) async -> Bool {
+            var left = size
+            while left > 0 {
+                if pending.isEmpty { guard await fill() else { return false } }
+                let count = min(pending.count, left)
+                let part = Data(pending.prefix(count))
+                if let sink, !(await sink.send(part)) { return false }
+                let room = maxCaptureBodyBytes - result.preview.count
+                result.preview.append(part.prefix(room))
+                if count > room { result.truncated = true }
+                pending.removeFirst(count)
+                left -= count
+            }
+            return true
+        }
+        switch framing {
+        case .fixed(let count):
+            guard await consume(count) else { return nil }
+        case .chunked:
+            while true {
+                guard let header = await line() else { return nil }
+                let digits = header.prefix { $0 != 59 }
+                guard !digits.isEmpty, digits.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
+                      let size = Int(String(decoding: digits, as: UTF8.self), radix: 16) else { return nil }
+                if size == 0 { break }
+                guard await consume(size), let end = await line(), end.isEmpty else { return nil }
+            }
+            var remaining = 65536
+            while true {
+                guard let trailer = await line() else { return nil }
+                if trailer.isEmpty { break }
+                remaining -= trailer.count + 2
+                guard remaining >= 0, trailer.contains(58) else { return nil }
+            }
+        }
+        complete = true
+        result.tail = Data(pending)
+        return result
+    }
+
     private static func readHTTPRequest(
         from connection: NWConnection,
         buffer: inout Data,
-        headTimeoutSeconds: Double = 12
-    ) async -> (head: ParsedHTTPRequestHead, body: Data)? {
+        headTimeoutSeconds: Double = 12, status: TLSReadStatus? = nil
+    ) async -> (head: ParsedHTTPRequestHead, body: Data, upload: UploadFraming?)? {
         var parsedHead: ParsedHTTPRequestHead? = buffer.isEmpty ? nil : parseHTTPRequestHead(buffer)
 
         while parsedHead == nil {
             guard buffer.count < 128 * 1024 else { return nil }
-            guard let chunk = await receiveChunk(from: connection, maxLength: 16384, timeoutSeconds: headTimeoutSeconds), !chunk.isEmpty else {
+            guard let chunk = await receiveChunk(from: connection, maxLength: 16384, timeoutSeconds: headTimeoutSeconds, status: status), !chunk.isEmpty else {
                 return nil
             }
             buffer.append(chunk)
+            status?.receivedBytes = true
             parsedHead = parseHTTPRequestHead(buffer)
         }
 
         guard let head = parsedHead else { return nil }
         var body = Data(buffer[head.bodyStartIndex...])
         buffer.removeAll(keepingCapacity: true)
-        // 兼容 iOS URLSession / Alamofire 上传大体积 Body 时的 Expect: 100-continue 握手
-        if head.headerValue("Expect")?.lowercased().contains("100-continue") == true {
-            _ = await sendData(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), on: connection)
-        }
         let encodings = head.headers.filter { $0.key.lowercased() == "transfer-encoding" }
         let lengths = head.headers.filter { $0.key.lowercased() == "content-length" }
-        let limit = 8 * 1024 * 1024
         guard encodings.count <= 1, lengths.count <= 1 else { return nil }
+        let length = lengths.first?.value ?? "0"
+        guard !length.isEmpty, length.utf8.allSatisfy({ (48...57).contains($0) }), let count = Int(length) else { return nil }
         if let encoding = encodings.first {
             guard encoding.value.lowercased() == "chunked", lengths.isEmpty else { return nil }
-            var parser = ChunkReader()
-            while body.count <= limit {
-                switch parser.consume(body) {
-                case .invalid: return nil
-                case .complete:
-                    buffer = Data(body[parser.cursor...])
-                    return (head, parser.decoded)
-                case .pending:
-                    guard let chunk = await receiveChunk(from: connection, maxLength: 65536, timeoutSeconds: 15),
-                          !chunk.isEmpty else { return nil }
-                    body.append(chunk)
-                }
-            }
-            return nil
         }
-        let length = lengths.first?.value ?? "0"
-        guard length.utf8.allSatisfy({ (48...57).contains($0) }), let count = Int(length), count <= limit else { return nil }
+        if head.headerValue("Expect")?.lowercased().contains("100-continue") == true {
+            guard await sendData(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), on: connection) else { return nil }
+        }
+        if !encodings.isEmpty {
+            var parser = ChunkReader()
+            switch parser.consume(body) {
+            case .invalid: return nil
+            case .complete:
+                buffer = Data(body[parser.cursor...])
+                return (head, parser.decoded, nil)
+            case .pending:
+                return (head, body, .chunked)
+            }
+        }
+        if count > maxCaptureBodyBytes { return (head, body, .fixed(count)) }
         while body.count < count {
             guard let chunk = await receiveChunk(from: connection, maxLength: min(65536, count - body.count), timeoutSeconds: 15),
                   !chunk.isEmpty else { return nil }
             body.append(chunk)
         }
         buffer = Data(body.dropFirst(count))
-        return (head, Data(body.prefix(count)))
+        return (head, Data(body.prefix(count)), nil)
     }
 
     /// 在累计缓冲区上逐块推进，零块后必须完整消费尾部字段及空行。
@@ -1615,7 +1800,7 @@ actor NetworkProxyServer {
                 let digits = line.prefix { $0 != 59 }
                 guard !digits.isEmpty, digits.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
                       let value = Int(String(decoding: digits, as: UTF8.self), radix: 16),
-                      value <= 8 * 1024 * 1024 - decoded.count else { return .invalid }
+                      value <= Int.max - 2 else { return .invalid }
                 if value == 0 { trailers = true } else { size = value }
             }
             return .pending
@@ -1628,11 +1813,12 @@ actor NetworkProxyServer {
         return (reader.decoded, state == .complete)
     }
 
-    private static func receiveChunk(from connection: NWConnection, maxLength: Int, timeoutSeconds: Double? = nil) async -> Data? {
+    private static func receiveChunk(from connection: NWConnection, maxLength: Int, timeoutSeconds: Double? = nil, status: TLSReadStatus? = nil) async -> Data? {
         await withCheckedContinuation { continuation in
             let settled = StateBox(false)
             connection.receive(minimumIncompleteLength: 1, maximumLength: maxLength) { content, _, isComplete, error in
                 guard settled.claim() else { return }
+                status?.record(error)
                 if let content, !content.isEmpty {
                     continuation.resume(returning: content)
                 } else if isComplete || error != nil {
@@ -1717,24 +1903,24 @@ actor NetworkProxyServer {
         queue: DispatchQueue,
         timeoutSeconds: Double,
         failOnWaiting: Bool = false
-    ) async -> (ready: Bool, failureReason: String?) {
+    ) async -> (ready: Bool, failureReason: String?, kind: NetworkTrafficKind) {
         await withCheckedContinuation { continuation in
             let settled = StateBox(false)
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    if settled.claim() { continuation.resume(returning: (true, nil)) }
+                    if settled.claim() { continuation.resume(returning: (true, nil, .httpsDecrypted)) }
                 case .waiting(let err):
                     if failOnWaiting, settled.claim() {
-                        continuation.resume(returning: (false, err.localizedDescription))
+                        continuation.resume(returning: (false, err.localizedDescription, Self.firstRequestFailure(error: err, receivedBytes: false) ?? .tlsHandshakeFailure))
                     }
                 case .failed(let err):
                     if settled.claim() {
-                        continuation.resume(returning: (false, err.localizedDescription))
+                        continuation.resume(returning: (false, err.localizedDescription, Self.firstRequestFailure(error: err, receivedBytes: false) ?? .tlsHandshakeFailure))
                     }
                 case .cancelled:
                     if settled.claim() {
-                        continuation.resume(returning: (false, "连接已取消"))
+                        continuation.resume(returning: (false, nil, .tlsHandshakeFailure))
                     }
                 default:
                     break
@@ -1743,7 +1929,7 @@ actor NetworkProxyServer {
             connection.start(queue: queue)
             queue.asyncAfter(deadline: .now() + timeoutSeconds) {
                 if settled.claim() {
-                    continuation.resume(returning: (false, "TLS 握手超时（\(Int(timeoutSeconds))s）"))
+                    continuation.resume(returning: (false, "TLS 握手超时（\(Int(timeoutSeconds))s）", .tlsTimeout))
                 }
             }
         }

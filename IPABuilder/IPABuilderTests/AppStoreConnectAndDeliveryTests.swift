@@ -527,6 +527,11 @@ final class AppStoreConnectAndDeliveryTests: XCTestCase {
                 host.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
                 host.frame = NSRect(x: 0, y: 0, width: width, height: height)
                 host.layoutSubtreeIfNeeded()
+                if name.contains("generator") || name.contains("capturepicker") {
+                    // 等待真实页面完成后台推导与高亮后再采集。
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+                    host.layoutSubtreeIfNeeded()
+                }
                 guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return XCTFail("无法分配截图缓冲区 \(name)") }
                 host.cacheDisplay(in: host.bounds, to: rep)
                 if let png = rep.representation(using: .png, properties: [:]) {
@@ -581,11 +586,99 @@ final class AppStoreConnectAndDeliveryTests: XCTestCase {
         let realProject = twelveProjects[0]
         var wizardProject = realProject
         wizardProject.workbenchMode = .wizard
+        let stressStore = AppStore(inMemoryOnly: true)
+        var slowResponse = sampleEntry1
+        slowResponse.statusCode = 504
+        slowResponse.statusReason = "Gateway Timeout"
+        slowResponse.durationMs = 123456
+        slowResponse.kind = .mocked
+        slowResponse.matchedMockRuleName = String(repeating: "订单列表超时后重试", count: 5)
+        slowResponse.path = "/" + String(repeating: "checkout/", count: 12)
+        stressStore.networkCapture.appendEntryImmediately(slowResponse)
+        stressStore.networkCapture.selectedEntryID = slowResponse.id
+        stressStore.networkCapture.searchQuery = "checkout"
+        let icon = try XCTUnwrap(NSImage(systemSymbolName: "photo", accessibilityDescription: nil)?.tiffRepresentation)
+        let cases: [(String, String, Data)] = [
+            ("image", "image/tiff", icon),
+            ("broken", "image/png", Data([137, 80, 78, 71])),
+            ("binary", "application/octet-stream", Data(repeating: 0, count: 70000)),
+            ("empty", "text/plain", Data()),
+            ("timeout", "text/plain", Data())
+        ]
+        let inspectors = cases.map { name, mime, data in
+            let session = AppStore(inMemoryOnly: true)
+            var entry = sampleEntry1
+            entry.id = UUID()
+            entry.requestHeaders = [("Content-Type", "application/json")]
+            entry.requestBodyData = richJSONData
+            entry.responseHeaders = [("Content-Type", mime)]
+            entry.responseBodyData = data
+            entry.totalResponseBytes = Int64(data.count)
+            if name == "empty" {
+                entry.statusCode = 204
+                entry.statusReason = "No Content"
+            } else if name == "timeout" {
+                entry.statusCode = nil
+                entry.kind = .tlsTimeout
+                entry.errorMessage = String(repeating: "等待握手超时。", count: 45)
+            }
+            session.networkCapture.appendEntryImmediately(entry)
+            session.networkCapture.selectedEntryID = entry.id
+            return (name, session)
+        }
         for (schemeName, scheme) in [("light", ColorScheme.light), ("dark", ColorScheme.dark)] {
+            for (width, height, split) in [(1060, 740, false), (1280, 820, false), (1740, 980, false), (1440, 900, true)] {
+                let key = "audit.models." + UUID().uuidString
+                let prefs = try XCTUnwrap(UserDefaults(suiteName: key))
+                defer { prefs.removePersistentDomain(forName: key) }
+                prefs.set("objectiveC", forKey: "models.lastLanguage")
+                prefs.set(split, forKey: "models.objectiveC.modelGenSplitFiles")
+                let sample = split ? String(decoding: richJSONData, as: UTF8.self) : "{\n  \"items\": [],\n  \"code\": 0,\n  \"message\": \"\"\n}"
+                let page = JSONModelGeneratorSheet(jsonText: sample, suggestedRootName: "AvailableItemsResponse",
+                    onCopyToast: { _ in }, onClose: {}, preferences: prefs)
+                dumpPNG(page, name: "window_objcgenerator_\(schemeName)_\(width)",
+                        width: CGFloat(width), height: CGFloat(height), scheme: scheme)
+            }
+            XCTAssertTrue(store.networkCapture.entries.contains { $0.hasModelCandidate(request: false) })
+            dumpPNG(ModelCapturePicker(capture: NetworkCaptureStore(inMemoryOnly: true), hasDraft: false, allowMerge: false, select: { _, _, _ in }),
+                    name: "window_capturepicker_empty_\(schemeName)_410", width: 410, height: 360, scheme: scheme)
+            dumpPNG(ModelCapturePicker(capture: store.networkCapture, hasDraft: true, allowMerge: true, select: { _, _, _ in }),
+                    name: "window_capturepicker_\(schemeName)_410", width: 410, height: 360, scheme: scheme)
+            let swiftKey = "audit.models." + UUID().uuidString
+            let swiftPreferences = try XCTUnwrap(UserDefaults(suiteName: swiftKey))
+            defer { swiftPreferences.removePersistentDomain(forName: swiftKey) }
+            swiftPreferences.set(ModelTargetLanguage.swift.rawValue, forKey: "models.lastLanguage")
+            swiftPreferences.set(ModelSerializationStyle.swiftSmartCodable.rawValue, forKey: "models.swift.modelGenFramework")
+            for (width, height) in [(1060, 740), (1280, 820), (1440, 900)] {
+                let page = JSONModelGeneratorSheet(jsonText: String(decoding: richJSONData, as: UTF8.self),
+                    suggestedRootName: "SampleResponse", onCopyToast: { _ in }, onClose: {}, preferences: swiftPreferences)
+                dumpPNG(page, name: "window_generator_\(schemeName)_\(width)",
+                        width: CGFloat(width), height: CGFloat(height), scheme: scheme)
+            }
+            multiProjectStore.themeMode = scheme == .dark ? .dark : .light
+            dumpPNG(HStack(spacing: 0) {
+                SidebarView(store: multiProjectStore).frame(width: 266)
+                NetworkDebuggerView(store: store).frame(width: 1584)
+            }, name: "window_network_\(schemeName)_1850", width: 1850, height: 1128, scheme: scheme)
             for (width, height) in [(1060, 740), (1280, 820)] {
+                var endpoint = sampleEntry1
+                endpoint.requestBodyData = Data(#"{"page":1}"#.utf8)
+                endpoint.requestHeaders = [("Content-Type", "application/json")]
+                let hostSize = CGSize(width: width, height: height)
+                let size = CaptureModelDraft.size(in: hostSize, expanded: false)
+                for origin in [CaptureModelDraft.Origin.request, .response, .manual] {
+                    let request = origin == .request
+                    let text = origin == .manual ? "" : try endpoint.modelSnapshot(request: request)
+                    let draft = CaptureModelDraft(text: text, root: CaptureModelDraft.name(for: endpoint.path, request: request),
+                        origin: origin, entry: origin == .manual ? nil : endpoint)
+                    let sheet = JSONModelGeneratorSheet(jsonText: draft.text, suggestedRootName: draft.root,
+                        onCopyToast: { _ in }, onClose: {}, preferences: swiftPreferences, workspaceStore: store,
+                        captureDraft: draft, hostSize: hostSize)
+                    dumpPNG(sheet, name: "window_inlinegenerator_\(origin.rawValue)_\(schemeName)_\(width)",
+                            width: size.width, height: size.height, scheme: scheme)
+                }
                 multiProjectStore.themeMode = scheme == .dark ? .dark : .light
-                dumpPNG(JSONModelGeneratorSheet(jsonText: String(decoding: richJSONData, as: UTF8.self), suggestedRootName: "SampleResponse", onCopyToast: { _ in }, onClose: {}),
-                        name: "window_generator_\(schemeName)_\(width)", width: CGFloat(width), height: CGFloat(height), scheme: scheme)
+                stressStore.themeMode = multiProjectStore.themeMode
                 dumpPNG(NetworkRulesCenterSheet(store: store, initialTab: .mapRemote, onEditMock: { _ in }, onEditMapRemote: { _ in }, onClose: {}),
                         name: "window_rules_\(schemeName)_\(width)", width: CGFloat(width), height: CGFloat(height), scheme: scheme)
                 dumpPNG(CrashSymbolicatorSheet(store: store),
@@ -593,6 +686,7 @@ final class AppStoreConnectAndDeliveryTests: XCTestCase {
                 let pages: [(String, AnyView)] = [
                     ("wizard", AnyView(BuildWorkbenchView(store: multiProjectStore, project: wizardProject))),
                     ("network", AnyView(NetworkDebuggerView(store: store))),
+                    ("networklong", AnyView(NetworkDebuggerView(store: stressStore))),
                     ("overview", AnyView(ProjectOverviewView(store: multiProjectStore, project: realProject))),
                     ("build", AnyView(BuildWorkbenchView(store: multiProjectStore, project: realProject))),
                     ("history", AnyView(BuildHistoryView(store: multiProjectStore, project: realProject))),
@@ -602,7 +696,17 @@ final class AppStoreConnectAndDeliveryTests: XCTestCase {
                     ("distribute", AnyView(DistributionAndBotsView(store: multiProjectStore, project: realProject))),
                     ("inspector", AnyView(IPAInspectorView(store: multiProjectStore)))
                 ]
-                for (name, page) in pages {
+                var auditPages = pages
+                for (name, session) in inspectors {
+                    session.themeMode = multiProjectStore.themeMode
+                    auditPages.append(("network" + name, AnyView(NetworkDebuggerView(store: session))))
+                    if name == "image" {
+                        for tab in [NetworkDebuggerView.InspectorTab.request, .overview, .headers] {
+                            auditPages.append(("network" + tab.rawValue, AnyView(NetworkDebuggerView(store: session, initialTab: tab))))
+                        }
+                    }
+                }
+                for (name, page) in auditPages {
                     dumpPNG(HStack(spacing: 0) {
                         SidebarView(store: multiProjectStore).frame(width: 266)
                         page.frame(width: CGFloat(width - 266))

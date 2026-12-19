@@ -531,7 +531,7 @@ final class NetworkDebuggerTests: XCTestCase {
         XCTAssertTrue(redirectRes.stdout.contains("302"), "代理不应吞掉 302 状态码: \(redirectRes.stdout)")
         XCTAssertTrue(redirectRes.stdout.lowercased().contains("location: https://auth.example.com/sso"), "代理应原样保留 Location 响应头")
 
-        // 7. 回归验证：未信任根证书的客户端发起 HTTPS（TLS 1.3 拒绝后主动断开），代理必须在 2 秒内立即记录 .tlsPinnedError 绝不挂起泄漏端口
+        // 7. 回归验证：未信任根证书的客户端发起 HTTPS（TLS 1.3 拒绝后主动断开），代理必须在 2 秒内立即记录 .tlsHandshakeFailure 绝不挂起泄漏端口
         let beforeUntrustedCount = collector.snapshot().count
         let untrustedRes = await ShellRunner.inspect(
             executable: "/usr/bin/curl",
@@ -549,13 +549,13 @@ final class NetworkDebuggerTests: XCTestCase {
         var sawTLSError = false
         for _ in 0..<25 {
             let items = collector.snapshot().dropFirst(beforeUntrustedCount)
-            if items.contains(where: { $0.host == "untrusted-client.ipabuilder.test" && $0.kind == .tlsPinnedError }) {
+            if items.contains(where: { $0.host == "untrusted-client.ipabuilder.test" && $0.kind.isTLSFailure }) {
                 sawTLSError = true
                 break
             }
             try? await Task.sleep(for: .milliseconds(80))
         }
-        XCTAssertTrue(sawTLSError, "未信任证书断开后代理必须立即上报 .tlsPinnedError，绝不可挂起导致界面 0 条")
+        XCTAssertTrue(sawTLSError, "未信任证书断开后代理必须立即上报 .tlsHandshakeFailure，绝不可挂起导致界面 0 条")
 
         await proxy.stop()
     }
@@ -839,13 +839,13 @@ final class NetworkDebuggerTests: XCTestCase {
             return XCTFail("Expected HAR export data")
         }
         let importedStore = NetworkCaptureStore(inMemoryOnly: true)
-        let importedCount = importedStore.importHARData(harData)
+        let importedCount = importedStore.appendHAR(NetworkCaptureStore.decodeHAR(harData))
         XCTAssertEqual(importedCount, 2)
         XCTAssertEqual(importedStore.entries.count, 2)
         XCTAssertEqual(importedStore.entries.first?.path, "/v1/feed")
     }
 
-    func testMultiLanguageJSONModelGeneratorCoversAll10LanguagesAndDualFileObjC() {
+    func testAllModelTargetsAndDualFileObjC() {
         let sampleJSON = """
         {
           "code": 0,
@@ -862,7 +862,7 @@ final class NetworkDebuggerTests: XCTestCase {
         }
         """
 
-        // 覆盖全部 10 种主流语言与默认框架，确认全部能生成有效代码且合并数组元素字段
+        // 覆盖全部生成目标与默认框架，确认全部能生成有效代码且合并数组元素字段
         for lang in ModelTargetLanguage.allCases {
             var opts = JSONModelGenerator.Options()
             opts.language = lang
@@ -952,9 +952,9 @@ final class NetworkDebuggerTests: XCTestCase {
         XCTAssertNotNil(jsonpOut)
         XCTAssertTrue(jsonpOut?.primaryCode.contains("struct PingResponse") == true)
 
-        // 全量遍历全部 17 种语言 × 40 种序列化框架与协议，确认零空输出且关键语法正确
-        XCTAssertEqual(ModelTargetLanguage.allCases.count, 17)
-        XCTAssertEqual(ModelTargetLanguage.totalFrameworkCount, 40)
+        // 全量遍历全部生成目标和框架，确认零空输出且关键语法正确
+        XCTAssertEqual(ModelTargetLanguage.allCases.count, 20)
+        XCTAssertEqual(ModelTargetLanguage.totalFrameworkCount, 45)
         for lang in ModelTargetLanguage.allCases {
             for fw in lang.availableFrameworks {
                 var o = JSONModelGenerator.Options(
@@ -1070,7 +1070,7 @@ extension NetworkDebuggerTests {
         XCTAssertTrue(SystemProxyManager.conflictNotice(pac: false, interfaces: ["utun1"]).contains("VPN"))
         XCTAssertTrue(SystemProxyManager.conflictNotice(pac: false, interfaces: ["en0"]).isEmpty)
         for _ in 0..<4 {
-            capture.appendEntryImmediately(NetworkCaptureEntry(method: "CONNECT", scheme: "https", host: "test.example.org", port: 443, path: "/", kind: .tlsPinnedError))
+            capture.appendEntryImmediately(NetworkCaptureEntry(method: "CONNECT", scheme: "https", host: "test.example.org", port: 443, path: "/", kind: .tlsHandshakeFailure))
         }
         XCTAssertEqual(capture.frequentTLSFailure(excluding: [])?.count, 4)
         XCTAssertNil(capture.frequentTLSFailure(excluding: ["test.example.org"]))
@@ -1206,5 +1206,450 @@ extension NetworkDebuggerTests {
         XCTAssertEqual(commands.first, ["-setwebproxy", "Wi-Fi", "proxy.example.org", "3128"])
         XCTAssertEqual(commands[1].last, "off")
         XCTAssertEqual(commands.last?.last, "on")
+    }
+}
+
+extension NetworkDebuggerTests {
+    func testIdleAndPartialReadsAreNotCertificateFailures() {
+        XCTAssertNil(NetworkProxyServer.firstRequestFailure(error: nil, receivedBytes: false))
+        XCTAssertNil(NetworkProxyServer.firstRequestFailure(error: .posix(.ECONNRESET), receivedBytes: false))
+        XCTAssertEqual(NetworkProxyServer.firstRequestFailure(error: nil, receivedBytes: true), .incompleteRequest)
+        XCTAssertEqual(NetworkProxyServer.firstRequestFailure(error: .tls(errSSLPeerUnknownCA), receivedBytes: false), .tlsCertificateRejected)
+    }
+
+    @MainActor
+    func testHandshakeWindowIsScopedToSourceAndReason() {
+        let store = NetworkCaptureStore(inMemoryOnly: true)
+        let now = Date()
+        func emit(_ client: String, _ kind: NetworkTrafficKind) {
+            store.appendEntryImmediately(NetworkCaptureEntry(timestamp: now, method: "HTTPS", scheme: "https",
+                host: "sample.example.org", port: 443, path: "/", kind: kind, clientIP: client))
+        }
+        emit("one", .tlsTimeout)
+        emit("one", .tlsCertificateRejected)
+        emit("one", .tlsCertificateRejected)
+        emit("two", .tlsCertificateRejected)
+        XCTAssertNil(store.frequentTLSFailure(excluding: [], now: now))
+        emit("one", .tlsCertificateRejected)
+        emit("two", .httpsDecrypted)
+        XCTAssertEqual(store.frequentTLSFailure(excluding: [], now: now)?.count, 3)
+        XCTAssertNil(store.frequentTLSFailure(excluding: [], now: now.addingTimeInterval(61)))
+        emit("one", .httpsDecrypted)
+        XCTAssertNil(store.frequentTLSFailure(excluding: [], now: now))
+    }
+
+    @MainActor
+    func testSharedPayloadsDoNotExposeQueryOrBody() throws {
+        let marker = "sample-private-field"
+        let data = Data(marker.utf8)
+        let item = NetworkCaptureEntry(method: "POST", scheme: "https", host: "example.org", port: 443,
+            path: "/users/" + marker, query: "key=" + marker, requestHeaders: [("X-Custom", marker)],
+            requestBodyData: data, responseBodyData: data, errorMessage: marker)
+        let har = try XCTUnwrap(NetworkCaptureStore.exportRedactedHAR(entries: [item]))
+        for text in [String(decoding: har, as: UTF8.self), NetworkCaptureStore.generateCurl(for: item, maskSensitive: true),
+                     NetworkCaptureStore.generateQABugMarkdown(for: item, appName: "", deviceName: "")] {
+            XCTAssertFalse(text.contains(marker))
+        }
+    }
+}
+
+extension NetworkDebuggerTests {
+    /// 使用回环端点验证完整上行字节，避免只断言预览长度。
+    func testUploadExceedingOldLimitReachesOrigin() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let payload = Data(repeating: 65, count: 8 * 1024 * 1024 + 1)
+        try payload.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
+        let queue = DispatchQueue(label: "test.upload.loopback")
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            Task {
+                defer { connection.cancel() }
+                var input = Data()
+                var start: Int?
+                while input.count < payload.count + (start ?? 65536) {
+                    let part: Data? = await withCheckedContinuation { continuation in
+                        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { bytes, _, _, _ in
+                            continuation.resume(returning: bytes)
+                        }
+                    }
+                    guard let part, !part.isEmpty else { return }
+                    input.append(part)
+                    if start == nil, let head = NetworkProxyServer.parseHTTPRequestHead(input) {
+                        start = head.bodyStartIndex
+                    }
+                }
+                guard let start else { return }
+                XCTAssertEqual(input.dropFirst(start), payload)
+                let reply = Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".utf8)
+                await withCheckedContinuation { continuation in
+                    connection.send(content: reply, completion: .contentProcessed { _ in continuation.resume() })
+                }
+            }
+        }
+        listener.start(queue: queue)
+        defer { listener.cancel() }
+        for _ in 0..<100 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        let port = try XCTUnwrap(listener.port)
+        let proxy = NetworkProxyServer(caManager: LocalDevCAManager(inMemoryOnly: true))
+        let captured = expectation(description: "预览受限")
+        await proxy.setCaptureHandler { item in
+            XCTAssertTrue(item.requestBodyTruncated)
+            XCTAssertEqual(item.requestBodyData.count, NetworkProxyServer.maxCaptureBodyBytes)
+            captured.fulfill()
+        }
+        let local = try await proxy.start(preferredPort: 18959)
+        defer { Task { await proxy.stop() } }
+        let result = await ShellRunner.inspect(executable: "/usr/bin/curl", arguments: [
+            "--fail", "--silent", "--show-error", "--max-time", "12", "--noproxy", "",
+            "--proxy", "http://127.0.0.1:\(local)", "--upload-file", file.path,
+            "http://127.0.0.1:\(port.rawValue)/upload"
+        ], timeout: .seconds(15))
+        XCTAssertTrue(result.succeeded, result.stderr)
+        XCTAssertEqual(result.stdout, "OK")
+        await fulfillment(of: [captured], timeout: 3)
+    }
+
+    func testContractDraftsAndScalaMappings() throws {
+        let text = #"{"user_name":"sample","meta":{"id":1}}"#
+        for language in [ModelTargetLanguage.scala, .graphQL, .openAPI] {
+            for style in language.availableFrameworks {
+                let opts = JSONModelGenerator.Options(language: language, framework: style, rootName: "Account")
+                let code = try XCTUnwrap(JSONModelGenerator.generate(fromJSONText: text, options: opts)?.primaryCode)
+                XCTAssertTrue(code.contains("user_name"))
+                if language == .openAPI {
+                    XCTAssertNoThrow(try JSONSerialization.jsonObject(with: Data(code.utf8)))
+                    XCTAssertTrue(code.contains("#/components/schemas/"))
+                } else if language == .graphQL {
+                    XCTAssertTrue(code.contains(style == .graphInput ? "input AccountInput" : "type Account"))
+                } else {
+                    XCTAssertTrue(code.contains("case class Account"))
+                }
+            }
+        }
+    }
+}
+
+extension NetworkDebuggerTests {
+    func testSelectiveHTTPSUsesExactHostAndRespectsBypass() {
+        let hosts: Set<String> = ["api.example.org", "api.apple.com"]
+        func bypass(_ host: String, _ exclusions: [String] = []) -> Bool {
+            NetworkProxyServer.shouldBypassDecryption(host: host, decryptHTTPS: true,
+                userBypassDomains: exclusions, decryptionHosts: hosts)
+        }
+        XCTAssertFalse(bypass("API.EXAMPLE.ORG"))
+        XCTAssertTrue(bypass("api.example.org.invalid"))
+        XCTAssertTrue(bypass("api.apple.com"))
+        XCTAssertTrue(bypass("api.example.org", ["api.example.org"]))
+    }
+}
+
+extension NetworkDebuggerTests {
+    func testFieldOverridesKeepOriginalCodingKeysAndDropUnusedTypes() throws {
+        let sample = #"{"user_id":8,"details":{"value":1},"name":"Example"}"#
+        let key = ModelFieldKey(entity: "Sample", rawKey: "user_id")
+        let nested = ModelFieldKey(entity: "Sample", rawKey: "details")
+        var options = JSONModelGenerator.Options(rootName: "Sample")
+        options.edits[key] = ModelFieldEdit(name: "accountCode", scalar: .string, nullable: false)
+        options.edits[nested] = ModelFieldEdit(ignored: true)
+        let output = try XCTUnwrap(JSONModelGenerator.generate(fromJSONText: sample, options: options))
+        XCTAssertTrue(output.primaryCode.contains("accountCode: String"))
+        XCTAssertFalse(output.primaryCode.contains("accountCode: String?"))
+        XCTAssertTrue(output.primaryCode.contains("accountCode = \"user_id\""))
+        XCTAssertEqual(output.entityCount, 1)
+        XCTAssertTrue(output.fields.contains { $0.id == nested })
+        XCTAssertFalse(output.primaryCode.contains("details"))
+        options.edits.removeAll()
+        let restored = try XCTUnwrap(JSONModelGenerator.generate(fromJSONText: sample, options: options))
+        XCTAssertEqual(restored.entityCount, 2)
+    }
+}
+
+extension NetworkDebuggerTests {
+    @MainActor
+    func testResetCaptureFiltersPreservesPause() {
+        let store = NetworkCaptureStore(inMemoryOnly: true)
+        store.isCapturePaused = true
+        store.focusFilter = .errorsOnly
+        store.searchQuery = "status:500"
+        store.methodFilter = "POST"
+        store.selectedHostFilter = "example.org"
+        store.selectedPathPrefixFilter = "/login"
+        XCTAssertTrue(store.hasActiveFilters)
+        store.resetFilters()
+        XCTAssertFalse(store.hasActiveFilters)
+        XCTAssertTrue(store.isCapturePaused)
+    }
+
+    func testReplayRequiresCompleteHTTPTransaction() {
+        var entry = NetworkCaptureEntry(method: "POST", scheme: "https", host: "example.org", port: 443, path: "/")
+        XCTAssertTrue(entry.canReplay)
+        entry.requestBodyTruncated = true
+        XCTAssertFalse(entry.canReplay)
+        entry.requestBodyTruncated = false
+        for kind: NetworkTrafficKind in [.httpsTunnel, .websocket, .tlsHandshakeFailure, .tlsTimeout,
+                                        .tlsCertificateRejected, .localCertificateFailure, .incompleteRequest] {
+            entry.kind = kind
+            XCTAssertFalse(entry.canReplay)
+        }
+        entry.kind = .http
+        entry.method = "CONNECT"
+        XCTAssertFalse(entry.canReplay)
+    }
+
+    func testObjectiveCPreviewPairsBothExtensionsByStem() throws {
+        let input = #"{"items":[{"name":"Sample"}],"metadata":{"count":1}}"#
+        for style in ModelTargetLanguage.objectiveC.availableFrameworks {
+            for split in [true, false] {
+                let options = JSONModelGenerator.Options(language: .objectiveC, framework: style, rootName: "Sample", splitByType: split)
+                var output = try XCTUnwrap(JSONModelGenerator.generate(fromJSONText: input, options: options))
+                XCTAssertEqual(output.files.count, split ? 6 : 2)
+                output.files.sort { $0.fileName.suffix(1) > $1.fileName.suffix(1) }
+                for (index, file) in output.files.enumerated() {
+                    let pair = try XCTUnwrap(output.objectiveCPair(at: index))
+                    let stem = file.fileName.dropLast(2)
+                    XCTAssertEqual(pair.header.fileName, stem + ".h")
+                    XCTAssertEqual(pair.implementation.fileName, stem + ".m")
+                }
+                output.files.removeAll { $0.fileName.hasSuffix(".h") }
+                XCTAssertNil(output.objectiveCPair(at: 0))
+                XCTAssertNil(output.objectiveCPair(at: -1))
+            }
+        }
+    }
+}
+
+extension NetworkDebuggerTests {
+    func testModelSampleXMLAndNodeSelection() throws {
+        let xml = #"<feed xmlns:p="urn:items"><p:item id="001">A</p:item><p:item id="2"><![CDATA[B]]></p:item><empty/></feed>"#
+        let root = try ModelSample.parse(xml)
+        XCTAssertEqual(root.format, .xml)
+        XCTAssertEqual(root.children, [.key("feed")])
+        let item = try ModelSample.parse(xml, path: [.key("feed"), .key("p:item"), .index(0)])
+        let fields = try JSONDecoder().decode([String: String].self, from: Data(item.json.utf8))
+        XCTAssertEqual(fields, ["@id": "001", "#text": "A"])
+        XCTAssertThrowsError(try ModelSample.parse("<foo>"))
+        XCTAssertThrowsError(try ModelSample.parse("<!DOCTYPE item><item/>"))
+        XCTAssertThrowsError(try ModelSample.parse(String(repeating: "<a>", count: 66) + String(repeating: "</a>", count: 66)))
+    }
+
+    func testModelSampleBinaryAndXMLPropertyLists() throws {
+        for format: PropertyListSerialization.PropertyListFormat in [.binary, .xml] {
+            let bytes = try PropertyListSerialization.data(fromPropertyList: ["code": 42], format: format, options: 0)
+            let sample = try ModelSample.parse(ModelSample.text(bytes))
+            XCTAssertEqual(sample.format, .plist)
+            XCTAssertEqual(try JSONDecoder().decode([String: Int].self, from: Data(sample.json.utf8)), ["code": 42])
+        }
+        XCTAssertThrowsError(try ModelSample.text(Data(repeating: 0, count: ModelSample.limit + 1)))
+    }
+
+    func testModelSampleMergeAndLiteralKeys() throws {
+        let input = #"{"a.b/0":[{"id":1,"nickname":null}]}"#
+        let path: [ModelSample.Step] = [.key("a.b/0"), .index(0)]
+        let a = try ModelSample.parse(input, path: path)
+        let b = try ModelSample.parse(#"{"id":2,"nickname":"Alice","avatar":"sample.png"}"#)
+        let merged = try a.merging(b)
+        let options = JSONModelGenerator.Options(language: .swift, framework: .swiftCodableStruct, rootName: "User", allOptional: false)
+        let output = try XCTUnwrap(JSONModelGenerator.generate(fromJSONText: merged, options: options))
+        XCTAssertTrue(output.primaryCode.contains("nickname: String?"))
+        XCTAssertTrue(output.primaryCode.contains("avatar: String?"))
+        XCTAssertThrowsError(try a.merging(ModelSample.parse(#"{"id":true}"#)))
+        XCTAssertThrowsError(try ModelSample.parse(input, path: [.key("a")]))
+    }
+}
+
+extension NetworkDebuggerTests {
+    @MainActor
+    func testIndependentModelWorkspaceAndCaptureSnapshot() throws {
+        let store = AppStore(inMemoryOnly: true)
+        XCTAssertEqual(WorkspaceTab.toolTabs, [.ipaInspector, .devices, .networkDebugger])
+        store.navigate(to: .networkDebugger)
+        XCTAssertNil(store.selectedProject)
+        XCTAssertFalse(store.networkCapture.isRunning)
+        for (type, source) in [("application/xml", "<feed><name>A</name></feed>"),
+                               ("application/json", #"{"code":200}"#)] {
+            var entry = NetworkCaptureEntry(method: "POST", scheme: "https", host: "example.org", port: 443, path: "/feed",
+                requestHeaders: [("Content-Type", type)], requestBodyData: Data(source.utf8),
+                responseHeaders: [("Content-Type", type)], responseBodyData: Data(source.utf8))
+            store.networkCapture.appendEntryImmediately(entry)
+            let stored = try XCTUnwrap(store.networkCapture.entries.first)
+            let copy = try stored.modelSnapshot(request: false)
+            XCTAssertEqual(copy, try stored.modelSnapshot(request: true))
+            store.networkCapture.clearEntries()
+            XCTAssertTrue(store.networkCapture.entries.isEmpty)
+            XCTAssertFalse(try ModelSample.parse(copy).json.isEmpty)
+            entry.requestBodyTruncated = true
+            entry.responseBodyTruncated = true
+            XCTAssertThrowsError(try entry.modelSnapshot(request: true))
+            XCTAssertThrowsError(try entry.modelSnapshot(request: false))
+        }
+        let plist = try PropertyListSerialization.data(fromPropertyList: ["count": 3], format: .binary, options: 0)
+        let binary = NetworkCaptureStore.decodeBodyPayload(data: plist, contentType: "application/octet-stream")
+        XCTAssertEqual(try ModelSample.parse(binary.modelText()).format, .plist)
+        let html = NetworkCaptureStore.decodeBodyPayload(data: Data("<html/>".utf8), contentType: "text/html")
+        XCTAssertThrowsError(try html.modelText())
+    }
+}
+
+extension NetworkDebuggerTests {
+    func testModelSampleReadsOnlyBoundedRegularFiles() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        XCTAssertThrowsError(try ModelSample.read(directory))
+        let url = directory.appendingPathComponent("Items.plist")
+        let bytes = try PropertyListSerialization.data(fromPropertyList: ["items": [1, 2]], format: .binary, options: 0)
+        try bytes.write(to: url)
+        let sample = try ModelSample.parse(ModelSample.read(url))
+        XCTAssertEqual(sample.children, [.key("items")])
+        try Data(repeating: 32, count: ModelSample.limit + 1).write(to: url)
+        XCTAssertThrowsError(try ModelSample.read(url))
+    }
+
+    @MainActor
+    func testModelOpenCommandTracksAttachedWorkspace() throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 660),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let key = "audit.open." + UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: key))
+        defer { preferences.removePersistentDomain(forName: key) }
+        let host = NSHostingView(rootView: JSONModelGeneratorSheet(jsonText: "", suggestedRootName: "Item",
+            onCopyToast: { _ in }, onClose: {}, preferences: preferences))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        XCTAssertNotNil(ModelFileCommand.Receiver.receivers.object(forKey: window)?.action)
+        window.contentView = nil
+        XCTAssertNil(ModelFileCommand.Receiver.receivers.object(forKey: window))
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        XCTAssertNotNil(ModelFileCommand.Receiver.receivers.object(forKey: window)?.action)
+    }
+}
+
+extension NetworkDebuggerTests {
+    @MainActor
+    func testCancelledGeneratorConversionCannotReplaceNewerSample() async {
+        let store = AppStore(inMemoryOnly: true)
+        let payload = NetworkCaptureStore.decodeBodyPayload(data: Data(#"{"ok":true}"#.utf8), contentType: "application/json")
+        let route = ModelSampleConversion()
+        route.convert(payload, in: store) { _ in XCTFail("旧转换不应覆盖新样本") }
+        let ready = expectation(description: "最新样本")
+        route.convert(payload, in: store) { text in
+            XCTAssertEqual(text, payload.prettyText)
+            ready.fulfill()
+        }
+        await fulfillment(of: [ready], timeout: 3)
+    }
+
+    func testGeneratedLineCountTracksSplitImports() {
+        var file = GeneratedModelFile(fileName: "Item.swift", label: "Item", content: "struct Item {}")
+        XCTAssertEqual(file.lineCount, 1)
+        file.content = "import Foundation\n\n" + file.content
+        XCTAssertEqual(file.lineCount, 3)
+    }
+}
+
+extension NetworkDebuggerTests {
+    @MainActor
+    func testCaptureSheetSnapshotIsIndependentAndExcludesCredentials() throws {
+        let store = AppStore(inMemoryOnly: true)
+        store.selectedTab = .networkDebugger
+        let entry = NetworkCaptureEntry(method: "POST", scheme: "https", host: "example.org",
+            port: 443, path: "/user/list", query: "page=1", statusCode: 200,
+            requestHeaders: [("Content-Type", "application/json"), ("Cookie", "private")],
+            requestBodyData: Data(#"{"page":1}"#.utf8),
+            responseHeaders: [("Content-Type", "application/json"), ("Set-Cookie", "private")],
+            responseBodyData: Data(#"{"items":[]}"#.utf8))
+        store.networkCapture.appendEntryImmediately(entry)
+        let draft = CaptureModelDraft(text: try entry.modelSnapshot(request: false),
+            root: CaptureModelDraft.name(for: entry.path, request: false), origin: .response, entry: entry)
+        store.networkCapture.clearEntries()
+        let copy = try XCTUnwrap(draft.entry)
+        XCTAssertTrue(copy.query.isEmpty)
+        XCTAssertEqual(copy.requestHeaders.map(\.key), ["Content-Type"])
+        XCTAssertEqual(copy.responseHeaders.map(\.key), ["Content-Type"])
+        XCTAssertEqual(try copy.modelSnapshot(request: false), draft.text)
+        XCTAssertTrue(try copy.modelSnapshot(request: true).contains("page"))
+        XCTAssertEqual(draft.root, "UserListResponse")
+        XCTAssertEqual(CaptureModelDraft.name(for: copy.path, request: true), "UserListRequest")
+        XCTAssertEqual(store.selectedTab, .networkDebugger)
+    }
+
+    func testCaptureSheetFitsHost() {
+        for (w, h) in [(960, 640), (1060, 740), (1280, 820), (1440, 900), (1920, 1080)] {
+            let host = CGSize(width: w, height: h)
+            let normal = CaptureModelDraft.size(in: host, expanded: false)
+            let expanded = CaptureModelDraft.size(in: host, expanded: true)
+            XCTAssertGreaterThan(expanded.width, normal.width)
+            XCTAssertGreaterThan(expanded.height, normal.height)
+            XCTAssertLessThan(expanded.width, host.width)
+            XCTAssertLessThan(expanded.height, host.height)
+        }
+    }
+}
+
+extension NetworkDebuggerTests {
+    @MainActor
+    func testCapturePanelRefreshIsolationAndDraftLifetime() throws {
+        let store = AppStore(inMemoryOnly: true)
+        store.selectedTab = .networkDebugger
+        let panel = CaptureModelPanel()
+        let other = CaptureModelPanel()
+        let capture = store.networkCapture
+        let item = NetworkCaptureEntry(method: "GET", scheme: "https", host: "example.org", port: 443, path: "/items")
+        capture.appendEntryImmediately(item)
+        capture.selectedEntryID = item.id
+        capture.searchQuery = "items"
+        for index in 1...100 {
+            var draft = CaptureModelDraft(text: #"{"items":[]}"#, root: "Items")
+            draft.path = [.key("items")]
+            draft.format = .json
+            panel.open(draft, host: CGSize(width: 1060, height: 740), rows: capture.entries, capture: capture)
+            capture.appendEntryImmediately(NetworkCaptureEntry(method: "GET", scheme: "https", host: "example.org", port: 443, path: "/items"))
+            XCTAssertEqual(panel.visibleCount, index)
+            XCTAssertEqual(capture.entries.count, index + 1)
+            XCTAssertEqual(panel.domains?.first?.count, index)
+            panel.saved = panel.active
+            panel.active = nil
+            panel.resumeList()
+            XCTAssertNil(panel.visibleCount)
+            XCTAssertNil(panel.domains)
+            XCTAssertEqual(panel.saved?.path, [.key("items")])
+            XCTAssertEqual(capture.selectedEntryID, item.id)
+            XCTAssertEqual(capture.searchQuery, "items")
+        }
+        XCTAssertNil(other.saved)
+        XCTAssertEqual(store.selectedTab, .networkDebugger)
+        XCTAssertTrue(store.backStack.isEmpty)
+    }
+
+    @MainActor
+    func testNativeModelSheetKeepsCaptureWindowWhenRequested() throws {
+        guard FileManager.default.fileExists(atPath: "/tmp/ipabuilder_ui_audit") else { return }
+        let store = AppStore(inMemoryOnly: true)
+        store.selectedTab = .networkDebugger
+        let panel = CaptureModelPanel()
+        let bounds = NSRect(x: -5000, y: -5000, width: 1060, height: 740)
+        let window = NSWindow(contentRect: bounds, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = NSHostingView(rootView: NetworkDebuggerView(store: store, modelPanel: panel))
+        window.orderBack(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        let draft = CaptureModelDraft(text: #"{"name":"Sample"}"#, root: "Item")
+        panel.open(draft, host: bounds.size, rows: [], capture: store.networkCapture)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        XCTAssertNotNil(window.attachedSheet)
+        XCTAssertEqual(store.selectedTab, .networkDebugger)
+        panel.active = nil
+        RunLoop.main.run(until: Date().addingTimeInterval(0.7))
+        XCTAssertNil(window.attachedSheet)
+        XCTAssertNil(panel.visibleCount)
+        XCTAssertTrue(store.backStack.isEmpty)
     }
 }

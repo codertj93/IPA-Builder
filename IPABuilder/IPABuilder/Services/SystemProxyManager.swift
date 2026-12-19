@@ -200,7 +200,9 @@ actor SystemProxyManager {
             let names = targetServices.joined(separator: " / ")
             return (true, notice + "已托管 Mac 与 iOS 模拟器系统代理（\(names) → \(host):\(port)），停止抓包时自动还原")
         }
-        await restoreSystemProxy()
+        guard await restoreSystemProxy() else {
+            return (false, "本机代理只完成部分配置，原设置尚未还原，请点击「重试还原」")
+        }
         return (false, "设置 macOS 系统代理失败（可能取消了系统授权或当前账号无网络修改权限）")
     }
 
@@ -231,18 +233,18 @@ actor SystemProxyManager {
             if !result.succeeded { restored = false }
         }
         guard restored else { return false }
+        if FileManager.default.fileExists(atPath: backupURL.path) {
+            do { try FileManager.default.removeItem(at: backupURL) }
+            catch { return false }
+        }
         activeSnapshot = nil
         BusinessNetwork.isManaged = false
-        clearBackupSnapshotFile()
         return true
     }
 
-    /// 启动时检测上次异常退出是否遗留代理快照，若有则自动静默还原
-    func restoreIfDirtyOnStartup() async {
-        guard !inMemoryOnly else { return }
-        if FileManager.default.fileExists(atPath: backupURL.path) {
-            await restoreSystemProxy()
-        }
+    /// 即使快照损坏也要阻止新配置覆盖尚未还原的备份。
+    var needsRestoration: Bool {
+        !inMemoryOnly && (activeSnapshot != nil || FileManager.default.fileExists(atPath: backupURL.path))
     }
 
     /// 进程退出同步安全兜底（`applicationWillTerminate` 中同步调用，保证绝不留脏代理）
@@ -286,11 +288,5 @@ actor SystemProxyManager {
     private func loadBackupSnapshotFromDisk() -> BackupSnapshot? {
         guard let data = try? Data(contentsOf: backupURL) else { return nil }
         return try? JSONDecoder().decode(BackupSnapshot.self, from: data)
-    }
-
-    private func clearBackupSnapshotFile() {
-        if FileManager.default.fileExists(atPath: backupURL.path) {
-            try? FileManager.default.removeItem(at: backupURL)
-        }
     }
 }

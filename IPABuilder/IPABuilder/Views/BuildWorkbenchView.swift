@@ -2291,14 +2291,7 @@ private struct BuildLogConsole: View {
                                 .font(AppFont.captionRegular)
                                 .frame(minWidth: 40)
                             if !logSearchQuery.isEmpty {
-                                Button {
-                                    logSearchQuery = ""
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
+                                SearchClearButton(text: $logSearchQuery)
                             }
                         }
                         .padding(.horizontal, 8)

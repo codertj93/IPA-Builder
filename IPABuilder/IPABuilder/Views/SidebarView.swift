@@ -252,7 +252,7 @@ struct SidebarView: View {
                             Image(systemName: "magnifyingglass")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
-                            TextField("筛选工程、Bundle ID 或分支...", text: $projectSearchQuery)
+                            TextField("工程名、Bundle ID 或分支", text: $projectSearchQuery)
                                 .textFieldStyle(.plain)
                                 .font(AppFont.captionRegular)
                                 .onSubmit {
@@ -261,14 +261,7 @@ struct SidebarView: View {
                                     }
                                 }
                             if !projectSearchQuery.isEmpty {
-                                Button {
-                                    projectSearchQuery = ""
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
+                                SearchClearButton(text: $projectSearchQuery)
                             }
                         }
                         .padding(.horizontal, 9)
@@ -516,7 +509,7 @@ struct SidebarView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
-                TextField("搜索工程名称、Bundle ID、Git 分支或路径...", text: $popoverSearchQuery)
+                TextField("搜索工程、Bundle ID、分支或路径", text: $popoverSearchQuery)
                     .textFieldStyle(.plain)
                     .font(AppFont.secondary)
                     .onSubmit {
@@ -525,14 +518,7 @@ struct SidebarView: View {
                         }
                     }
                 if !popoverSearchQuery.isEmpty {
-                    Button {
-                        popoverSearchQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
+                    SearchClearButton(text: $popoverSearchQuery)
                 }
             }
             .padding(.horizontal, 9)

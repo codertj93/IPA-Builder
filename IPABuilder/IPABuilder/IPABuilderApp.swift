@@ -40,10 +40,12 @@ struct IPABuilderApp: App {
         .defaultSize(width: 1280, height: 820)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("导入 iOS 工程...") {
-                    store.presentAddProjectPanel()
+                Button("打开…") {
+                    if !ModelFileCommand.openIfActive() { store.presentAddProjectPanel() }
                 }
                 .keyboardShortcut("o", modifiers: [.command])
+
+                Button("导入 iOS 工程…") { store.presentAddProjectPanel() }
 
                 Button("体检本地 IPA 安装包...") {
                     store.presentOpenIPAPanel()
@@ -79,6 +81,8 @@ struct IPABuilderApp: App {
 
                 Button("网络抓包工作台") { store.navigate(to: .networkDebugger) }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
+
+                Button("新建模型窗口") { ModelWorkspace.open(store: store) }
 
                 Button(store.presentationPrivacyMode ? "关闭演示隐私模式" : "开启演示隐私模式") {
                     store.presentationPrivacyMode.toggle()
@@ -156,6 +160,19 @@ struct IPABuilderApp: App {
                 }
             }
         }
+
+        Window("网络抓包工作台", id: "network-workbench") {
+            NetworkDebuggerView(store: store, standalone: true)
+                .padding(12)
+                .frame(minWidth: 960, minHeight: 640)
+                .overlay(alignment: .bottom) {
+                    if let toast = store.toastMessage {
+                        WorkbenchToastView(message: toast, isError: store.toastIsError).padding()
+                    }
+                }
+                .preferredColorScheme(store.resolvedColorScheme)
+        }
+        .defaultSize(width: 1280, height: 820)
 
         // 多态感知菜单栏图标：实时透传打包进度 / TestFlight 云端处理 / 队列 / 过期提醒
         MenuBarExtra(isInserted: $store.showMenuBarExtra) {

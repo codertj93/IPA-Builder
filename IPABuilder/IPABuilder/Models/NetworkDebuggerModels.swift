@@ -151,7 +151,15 @@ nonisolated enum NetworkTrafficKind: String, Codable, Sendable, Hashable {
     case mappedRemote
     case replayed
     case websocket
-    case tlsPinnedError
+    case tlsHandshakeFailure
+    case tlsCertificateRejected
+    case tlsTimeout
+    case localCertificateFailure
+    case incompleteRequest
+
+    var isTLSFailure: Bool {
+        self == .tlsHandshakeFailure || self == .tlsCertificateRejected || self == .tlsTimeout
+    }
 
     var badgeText: String {
         switch self {
@@ -162,7 +170,11 @@ nonisolated enum NetworkTrafficKind: String, Codable, Sendable, Hashable {
         case .mappedRemote: return "映射"
         case .replayed: return "REPLAY"
         case .websocket: return "WS"
-        case .tlsPinnedError: return "证书锁定"
+        case .tlsHandshakeFailure: return "握手失败"
+        case .tlsCertificateRejected: return "证书被拒绝"
+        case .tlsTimeout: return "握手超时"
+        case .localCertificateFailure: return "签发失败"
+        case .incompleteRequest: return "请求不完整"
         }
     }
 }
@@ -181,6 +193,7 @@ nonisolated struct NetworkCaptureEntry: Identifiable, Sendable, Hashable {
     var durationMs: Int = 0
     var requestHeaders: [(key: String, value: String)] = []
     var requestBodyData: Data = Data()
+    var requestBodyTruncated: Bool = false
     var responseHeaders: [(key: String, value: String)] = []
     var responseBodyData: Data = Data()
     var responseBodyTruncated: Bool = false
@@ -198,6 +211,41 @@ nonisolated struct NetworkCaptureEntry: Identifiable, Sendable, Hashable {
 
     var isMarker: Bool { markerLabel != nil }
 
+    /// 只有原始 HTTP 请求完整时才允许重发，防止将握手诊断当作业务请求。
+    var canReplay: Bool {
+        guard !isMarker, !requestBodyTruncated, !host.isEmpty,
+              ["http", "https"].contains(scheme.lowercased()),
+              !["", "CONNECT", "HTTPS"].contains(method.uppercased()) else { return false }
+        switch kind {
+        case .http, .httpsDecrypted, .mocked, .mappedRemote, .replayed: return true
+        case .httpsTunnel, .websocket, .tlsHandshakeFailure, .tlsCertificateRejected,
+             .tlsTimeout, .localCertificateFailure, .incompleteRequest: return false
+        }
+    }
+
+    /// 仅检查前缀和元数据，避免每次筛选都解压整份会话。
+    func hasModelCandidate(request: Bool) -> Bool {
+        let data = request ? requestBodyData : responseBodyData
+        guard !isMarker, !data.isEmpty, data.count <= ModelSample.limit,
+              !(request ? requestBodyTruncated : responseBodyTruncated) else { return false }
+        let mime = (request ? requestHeaders.first { $0.key.lowercased() == "content-type" }?.value ?? "" : responseContentType).lowercased()
+        if mime.contains("html") { return false }
+        if mime.contains("json") || mime.contains("xml") || mime.contains("plist") || data.starts(with: [0x1f, 0x8b]) || data.starts(with: "bplist00".utf8) { return true }
+        let prefix = String(decoding: data.prefix(128), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return prefix.hasPrefix("{") || prefix.hasPrefix("[") || prefix.hasPrefix("<")
+    }
+
+    /// - Parameter request: 选择请求体，否则使用响应体。
+    /// - Returns: 与抓包列表生命周期独立的可编辑副本。
+    /// - Throws: 正文缺失、不完整或格式不可用于推导。
+    func modelSnapshot(request: Bool) throws -> String {
+        guard hasModelCandidate(request: request) else { throw ModelSample.Failure("请选取完整的请求体或响应体") }
+        let data = request ? requestBodyData : responseBodyData
+        let type = request ? requestHeaders.first { $0.key.lowercased() == "content-type" }?.value ?? "" : responseContentType
+        let decoded = NetworkCaptureStore.decodeBodyPayload(data: data, contentType: type)
+        return try decoded.modelText()
+    }
+
     var fullURL: String {
         let defaultPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
         let hostPart = defaultPort ? host : "\(host):\(port)"
@@ -208,7 +256,7 @@ nonisolated struct NetworkCaptureEntry: Identifiable, Sendable, Hashable {
     }
 
     var isError: Bool {
-        if kind == .tlsPinnedError || errorMessage != nil { return true }
+        if kind.isTLSFailure || errorMessage != nil { return true }
         if let code = statusCode, code >= 400 { return true }
         return false
     }

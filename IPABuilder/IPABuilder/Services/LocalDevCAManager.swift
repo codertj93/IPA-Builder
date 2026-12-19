@@ -110,7 +110,7 @@ actor LocalDevCAManager {
             timeout: .seconds(15)
         )
         guard genKey.succeeded else {
-            throw CAError.openSSLFailed("无法生成根私钥")
+            throw CAError.openSSLFailed("无法生成根私钥（退出码 \(genKey.exitCode)）")
         }
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: rootKeyURL.path)
 

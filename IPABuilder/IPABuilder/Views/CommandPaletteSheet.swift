@@ -110,6 +110,16 @@ struct CommandPaletteSheet: View {
             ))
         }
 
+        list.append(PaletteCommand(
+            id: "act-model-window",
+            title: "新建模型窗口",
+            subtitle: "粘贴或导入 JSON、XML、Plist，无需启动抓包",
+            icon: "curlybraces.square",
+            tint: .teal,
+            keywords: "模型生成器 JSON XML Plist Codable Model",
+            action: { ModelWorkspace.open(store: store) }
+        ))
+
         // 4. 全局工具与外观
         list.append(PaletteCommand(
             id: "act-network-debugger",
@@ -254,7 +264,7 @@ struct CommandPaletteSheet: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(.secondary)
-                TextField("搜索工程、页面或快捷命令...（↑↓ 选择，回车执行）", text: $query)
+                TextField("搜索工程、页面或快捷命令", text: $query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 15))
                     .focused($searchFocused)
@@ -265,13 +275,7 @@ struct CommandPaletteSheet: View {
                         run(items[idx])
                     }
                 if !query.isEmpty {
-                    Button {
-                        query = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.tertiary)
-                    }
-                    .buttonStyle(.plain)
+                    SearchClearButton(text: $query)
                 }
                 Text("⌘K")
                     .font(AppFont.monoSmall)

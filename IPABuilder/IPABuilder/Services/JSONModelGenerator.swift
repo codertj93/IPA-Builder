@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - 多语言 JSON 模型代码生成引擎（协议化 Builder 架构 · 17 种语言 · 40 种序列化框架与协议 · 纯 Swift 零依赖）
+// MARK: - 多语言 JSON 模型代码生成引擎（协议化 Builder 架构 · 多目标输出 · 纯 Swift 零依赖）
 
 nonisolated enum ModelLanguageGroup: String, CaseIterable, Identifiable, Sendable {
     case clientAndWeb
@@ -29,7 +29,7 @@ nonisolated enum ModelTargetLanguage: String, CaseIterable, Identifiable, Codabl
     case arkTS
     case typeScript
     case javaScript
-    // 服务端、系统与协议（10）
+    // 服务端、系统与协议
     case java
     case go
     case python
@@ -40,6 +40,7 @@ nonisolated enum ModelTargetLanguage: String, CaseIterable, Identifiable, Codabl
     case ruby
     case protobuf
     case jsonSchema
+    case scala, graphQL, openAPI
 
     var id: String { rawValue }
 
@@ -47,7 +48,7 @@ nonisolated enum ModelTargetLanguage: String, CaseIterable, Identifiable, Codabl
         switch self {
         case .swift, .objectiveC, .kotlin, .dart, .arkTS, .typeScript, .javaScript:
             return .clientAndWeb
-        case .java, .go, .python, .rust, .csharp, .cpp, .php, .ruby, .protobuf, .jsonSchema:
+        case .java, .go, .python, .rust, .csharp, .cpp, .php, .ruby, .protobuf, .scala, .graphQL, .openAPI, .jsonSchema:
             return .backendAndSchema
         }
     }
@@ -71,6 +72,9 @@ nonisolated enum ModelTargetLanguage: String, CaseIterable, Identifiable, Codabl
         case .ruby: return "Ruby"
         case .protobuf: return "Protobuf"
         case .jsonSchema: return "JSON Schema"
+        case .scala: return "Scala"
+        case .graphQL: return "GraphQL"
+        case .openAPI: return "OpenAPI"
         }
     }
 
@@ -93,6 +97,9 @@ nonisolated enum ModelTargetLanguage: String, CaseIterable, Identifiable, Codabl
         case .ruby: return "Ruby"
         case .protobuf: return "Proto3"
         case .jsonSchema: return "Schema"
+        case .scala: return "Scala"
+        case .graphQL: return "GQL"
+        case .openAPI: return "OAS"
         }
     }
 
@@ -115,6 +122,9 @@ nonisolated enum ModelTargetLanguage: String, CaseIterable, Identifiable, Codabl
         case .ruby: return "rb"
         case .protobuf: return "proto"
         case .jsonSchema: return "schema.json"
+        case .scala: return "scala"
+        case .graphQL: return "graphql"
+        case .openAPI: return "openapi.json"
         }
     }
 
@@ -124,7 +134,7 @@ nonisolated enum ModelTargetLanguage: String, CaseIterable, Identifiable, Codabl
 
     var supportsParentClass: Bool {
         switch self {
-        case .protobuf, .jsonSchema, .rust, .cpp:
+        case .protobuf, .scala, .graphQL, .openAPI, .jsonSchema, .rust, .cpp:
             return false
         default:
             return true
@@ -184,6 +194,9 @@ nonisolated enum ModelTargetLanguage: String, CaseIterable, Identifiable, Codabl
             return [.protobufV3]
         case .jsonSchema:
             return [.jsonSchemaDraft2020]
+        case .scala: return [.scalaClass, .scalaCirce]
+        case .graphQL: return [.graphObject, .graphInput]
+        case .openAPI: return [.openAPIComponents]
         }
     }
 
@@ -253,6 +266,11 @@ nonisolated enum ModelSerializationStyle: String, CaseIterable, Identifiable, Co
     // Protobuf (1)
     case protobufV3 = "Proto3 Message"
     // JSON Schema (1)
+    case scalaClass = "Case Class"
+    case scalaCirce = "Circe Codec"
+    case graphObject = "Object Type（草稿）"
+    case graphInput = "Input Type（草稿）"
+    case openAPIComponents = "3.1 Components（草稿）"
     case jsonSchemaDraft2020 = "Draft 2020-12"
 
     var id: String { rawValue }
@@ -271,13 +289,71 @@ nonisolated struct GeneratedModelFile: Identifiable, Sendable, Equatable {
     var id: String { fileName }
     var fileName: String
     var label: String
-    var content: String
+    var content: String {
+        didSet { lineCount = Self.lines(in: content) }
+    }
+    private(set) var lineCount: Int
+
+    init(fileName: String, label: String, content: String) {
+        self.fileName = fileName
+        self.label = label
+        self.content = content
+        lineCount = Self.lines(in: content)
+    }
+
+    private static func lines(in text: String) -> Int {
+        text.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
+    }
+}
+
+/// 模型名和原始键分开保存，避免键中的点或方括号造成冲突。
+nonisolated struct ModelFieldKey: Hashable, Sendable {
+    let entity: String
+    let rawKey: String
+}
+
+/// 修正保留在当前草稿，避免把样本字段写入共享偏好。
+nonisolated struct ModelFieldEdit: Equatable, Sendable {
+    enum Scalar: String, CaseIterable, Sendable {
+        case inferred = "自动"
+        case string = "字符串"
+        case integer = "整数"
+        case decimal = "浮点数"
+        case boolean = "布尔值"
+    }
+
+    var name = ""
+    var scalar = Scalar.inferred
+    var nullable: Bool?
+    var ignored = false
+}
+
+/// 结构面板展示推导基线，以便逐字段恢复。
+nonisolated struct ModelFieldSummary: Identifiable, Equatable, Sendable {
+    let id: ModelFieldKey
+    let property: String
+    let inferred: String
+    let nullable: Bool
+    let container: Bool
 }
 
 nonisolated struct GeneratedModelOutput: Sendable, Equatable {
     var files: [GeneratedModelFile]
     var entityCount: Int
     var propertyCount: Int
+    var fields: [ModelFieldSummary] = []
+
+    /// - Parameter index: 当前选中的头文件或实现文件索引。
+    /// - Returns: 只匹配同一模型，生成顺序和拆分文件数量均不影响配对。
+    func objectiveCPair(at index: Int) -> (header: GeneratedModelFile, implementation: GeneratedModelFile)? {
+        guard files.indices.contains(index) else { return nil }
+        let name = files[index].fileName
+        guard name.hasSuffix(".h") || name.hasSuffix(".m") else { return nil }
+        let stem = String(name.dropLast(2))
+        guard let header = files.first(where: { $0.fileName == stem + ".h" }),
+              let implementation = files.first(where: { $0.fileName == stem + ".m" }) else { return nil }
+        return (header, implementation)
+    }
 
     var primaryCode: String { files.first?.content ?? "" }
     var secondaryCode: String? { files.count > 1 ? files[1].content : nil }
@@ -316,6 +392,7 @@ nonisolated enum JSONModelGenerator {
         // 结构优化与分文件
         var reuseNestedTypes: Bool = false
         var splitByType: Bool = false
+        var edits: [ModelFieldKey: ModelFieldEdit] = [:]
     }
 
     // MARK: - 统一 Schema 中间表示（AST）
@@ -369,6 +446,9 @@ nonisolated enum JSONModelGenerator {
             PHPModelEmitter(),
             RubyModelEmitter(),
             ProtobufModelEmitter(),
+            ScalaEmitter(),
+            GraphEmitter(),
+            OpenAPIEmitter(),
             JSONSchemaModelEmitter()
         ]
         var map: [ModelTargetLanguage: any ModelCodeEmitter] = [:]
@@ -387,8 +467,11 @@ nonisolated enum JSONModelGenerator {
         let staging = directory.appendingPathComponent(".models-" + UUID().uuidString, isDirectory: true)
         try manager.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { if manager.fileExists(atPath: staging.path) { try? manager.removeItem(at: staging) } }
+        var names = Set<String>()
         for file in output.files {
-            guard !file.fileName.hasPrefix("."), !file.fileName.contains("/"), !file.fileName.isEmpty else {
+            let canonical = file.fileName.precomposedStringWithCanonicalMapping.lowercased()
+            guard names.insert(canonical).inserted, !file.fileName.contains("\\"), !file.fileName.contains(":"),
+                  !file.fileName.hasPrefix("."), !file.fileName.contains("/"), !file.fileName.isEmpty else {
                 throw CocoaError(.fileWriteInvalidFileName)
             }
             try Data(file.content.utf8).write(to: staging.appendingPathComponent(file.fileName), options: .withoutOverwriting)
@@ -407,6 +490,7 @@ nonisolated enum JSONModelGenerator {
     }
 
     static func generate(fromJSONText text: String, options: Options) -> GeneratedModelOutput? {
+        guard !Task.isCancelled else { return nil }
         let cleaned = preprocessJSONText(text)
         guard let data = cleaned.data(using: .utf8),
               let jsonObject = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
@@ -423,6 +507,8 @@ nonisolated enum JSONModelGenerator {
             return nil
         }
 
+        guard !Task.isCancelled else { return nil }
+        let fields = applyEdits(to: &schema, options: normalizedOptions)
         if normalizedOptions.reuseNestedTypes {
             schema = reuseEntities(schema)
         }
@@ -435,8 +521,77 @@ nonisolated enum JSONModelGenerator {
         return GeneratedModelOutput(
             files: files,
             entityCount: schema.entities.count,
-            propertyCount: propCount
+            propertyCount: propCount, fields: fields
         )
+    }
+
+    /// 字段修正先于同构复用，避免相同结构的另一处引用被连带修改。
+    /// - Parameters:
+    ///   - schema: 本次生成独享的推导树。
+    ///   - options: 当前语言及草稿修正。
+    /// - Returns: 原始字段列表，含被忽略字段。
+    private static func applyEdits(to schema: inout RootSchema, options: Options) -> [ModelFieldSummary] {
+        var summaries: [ModelFieldSummary] = []
+        for index in schema.entities.indices {
+            let entity = schema.entities[index]
+            var used = Set<String>()
+            var fields = [FieldSchema]()
+            for var field in entity.fields {
+                let key = ModelFieldKey(entity: entity.name, rawKey: field.rawKey)
+                let inferred: String
+                var container = false
+                switch field.type {
+                case .string: inferred = "字符串"
+                case .int: inferred = "整数"
+                case .bool: inferred = "布尔值"
+                case .double: inferred = "浮点数"
+                case .anyObject: inferred = "待确认"
+                case .object(let name): inferred = name; container = true
+                case .array: inferred = "数组"; container = true
+                }
+                summaries.append(ModelFieldSummary(id: key, property: field.propertyName, inferred: inferred,
+                                                   nullable: field.isNullable, container: container))
+                if let edit = options.edits[key] {
+                    if edit.ignored { continue }
+                    if !edit.name.isEmpty {
+                        field.propertyName = normalizedPropertyName(for: edit.name, options: options)
+                    }
+                    if let nullable = edit.nullable { field.isNullable = nullable }
+                    if !container {
+                        switch edit.scalar {
+                        case .inferred: break
+                        case .string: field.type = .string
+                        case .integer: field.type = .int
+                        case .decimal: field.type = .double
+                        case .boolean: field.type = .bool
+                        }
+                    }
+                }
+                let base = field.propertyName
+                var suffix = 2
+                while !used.insert(field.propertyName).inserted {
+                    field.propertyName = base + String(suffix)
+                    suffix += 1
+                }
+                fields.append(field)
+            }
+            schema.entities[index].fields = fields
+        }
+        if !options.edits.isEmpty {
+            var reachable = Set([schema.entities.first?.name ?? schema.rootName])
+            func visit(_ type: FieldType) {
+                switch type {
+                case .object(let name): reachable.insert(name)
+                case .array(let element): visit(element)
+                default: break
+                }
+            }
+            for entity in schema.entities where reachable.contains(entity.name) {
+                for field in entity.fields { visit(field.type) }
+            }
+            schema.entities.removeAll { !reachable.contains($0.name) }
+        }
+        return summaries
     }
 
     private static func emit(schema: RootSchema, options: Options) -> [GeneratedModelFile] {
@@ -720,6 +875,11 @@ nonisolated enum JSONModelGenerator {
         case .ruby:
             propName = toASCIISnakeCase(rawKey)
             if RubyModelEmitter.keywords.contains(propName) { propName += "_value" }
+        case .graphQL, .scala:
+            propName = toASCIICamelCase(rawKey)
+            if ["toString", "hashCode", "getClass", "copy", "equals", "wait", "notify", "notifyAll", "clone", "finalize", "productPrefix", "productArity"].contains(propName) {
+                propName += "Value"
+            }
         case .protobuf:
             propName = toASCIISnakeCase(rawKey)
             if ProtobufModelEmitter.keywords.contains(propName) { propName += "_value" }
@@ -827,6 +987,7 @@ nonisolated enum JSONModelGenerator {
 
         var merged: [String: Any] = [:]
         var keyOccurrenceCounts: [String: Int] = [:]
+        var arraySamples: [String: [Any]] = [:]
         var partialKeys = Set<String>()
 
         for d in dicts {
@@ -835,6 +996,11 @@ nonisolated enum JSONModelGenerator {
                 if v is NSNull {
                     partialKeys.insert(k)
                     if merged[k] == nil { merged[k] = v }
+                    continue
+                }
+                // 分页数据的首批列表可能为空，保留后续元素用于字段与可选性推断。
+                if let items = v as? [Any] {
+                    arraySamples[k, default: []].append(contentsOf: items)
                     continue
                 }
                 if let existing = merged[k] {
@@ -857,6 +1023,9 @@ nonisolated enum JSONModelGenerator {
                     merged[k] = v
                 }
             }
+        }
+        for (key, items) in arraySamples where merged[key] == nil || merged[key] is NSNull {
+            merged[key] = items
         }
         for (k, count) in keyOccurrenceCounts where count < dicts.count {
             partialKeys.insert(k)
@@ -2958,7 +3127,7 @@ private nonisolated struct JSONSchemaModelEmitter: ModelCodeEmitter {
         out.append("  }")
     }
 
-    private func emitObjectBody(
+    fileprivate func emitObjectBody(
         entity: JSONModelGenerator.EntitySchema,
         indent: String,
         isSplit: Bool,
@@ -3007,7 +3176,138 @@ private nonisolated struct JSONSchemaModelEmitter: ModelCodeEmitter {
         }
     }
 
-    private func schemaTypeInline(_ type: JSONModelGenerator.FieldType, isSplit: Bool) -> String {
+    fileprivate func schemaTypeInline(_ type: JSONModelGenerator.FieldType, isSplit: Bool) -> String {
         schemaFieldExpr(type, nullable: false, isSplit: isSplit)
+    }
+}
+
+/// Scala 3 数据类在伴生对象中保留字段与原始键的映射。
+private nonisolated struct ScalaEmitter: ModelCodeEmitter {
+    let language: ModelTargetLanguage = .scala
+
+    func emit(schema: JSONModelGenerator.RootSchema, options: JSONModelGenerator.Options) -> [GeneratedModelFile] {
+        let circe = options.framework == .scalaCirce
+        func type(_ field: JSONModelGenerator.FieldType) -> String {
+            switch field {
+            case .int: return "BigInt"
+            case .double: return "BigDecimal"
+            case .bool: return "Boolean"
+            case .string: return "String"
+            case .anyObject: return circe ? "io.circe.Json" : "Matchable"
+            case .object(let name): return name
+            case .array(let item): return "List[\(type(item))]"
+            }
+        }
+        var code = circe ? "import io.circe.derivation.{ConfiguredCodec, Configuration}\n\n" : ""
+        for entity in schema.entities {
+            let fields = entity.fields.map { field in
+                let key = JSONModelGenerator.literal(field.rawKey, language)
+                let alias = !circe && field.propertyName != field.rawKey ? "// JSON: \(key)\n  " : ""
+                let value = type(field.type)
+                let declared = field.isNullable ? "Option[\(value)]" : value
+                return "  \(alias)`\(field.propertyName)`: \(declared)"
+            }
+            code += "final case class \(entity.name)(\n\(fields.joined(separator: ",\n"))\n)\n"
+            if circe {
+                let keys = entity.fields.filter { $0.rawKey != $0.propertyName }
+                code += "object \(entity.name) {\n  private given Configuration = Configuration.default"
+                if !keys.isEmpty {
+                    code += ".withTransformMemberNames {\n"
+                    for field in keys {
+                        code += "    case \"\(field.propertyName)\" => \"\(JSONModelGenerator.literal(field.rawKey, language))\"\n"
+                    }
+                    code += "    case key => key\n  }"
+                }
+                code += "\n  given ConfiguredCodec[\(entity.name)] = ConfiguredCodec.derived\n}\n"
+            }
+        }
+        if schema.isRootArray, let element = schema.rootArrayElementType {
+            code += "type \(schema.rootName)List = List[\(type(element))]\n"
+        }
+        let file = schema.rootName + ".scala"
+        return [GeneratedModelFile(fileName: file, label: file, content: code)]
+    }
+}
+
+/// 仅生成类型片段，样本无法推断查询入口和服务器约束。
+private nonisolated struct GraphEmitter: ModelCodeEmitter {
+    let language: ModelTargetLanguage = .graphQL
+
+    func emit(schema: JSONModelGenerator.RootSchema, options: JSONModelGenerator.Options) -> [GeneratedModelFile] {
+        let input = options.framework == .graphInput
+        func name(_ value: String) -> String {
+            let safe = value.hasPrefix("_") || ["String", "Int", "Boolean", "Float", "ID"].contains(value) ? "Model" + value : value
+            return safe + (input ? "Input" : "")
+        }
+        func type(_ field: JSONModelGenerator.FieldType) -> String {
+            switch field {
+            case .int: return "Int"
+            case .double: return "Float"
+            case .bool: return "Boolean"
+            case .string: return "String"
+            case .anyObject: return "JSON"
+            case .object(let target): return name(target)
+            case .array(let item): return "[\(type(item))]"
+            }
+        }
+        var code = "# Schema draft\n"
+        if schema.isRootArray, let element = schema.rootArrayElementType {
+            code += "# Root: [\(type(element))]\n"
+        }
+        for entity in schema.entities {
+            code += "\(input ? "input" : "type") \(name(entity.name))"
+            if entity.fields.isEmpty { code += "\n"; continue }
+            code += " {\n"
+            for field in entity.fields {
+                if field.propertyName != field.rawKey {
+                    code += "  # JSON: \(JSONModelGenerator.literal(field.rawKey, language))\n"
+                }
+                code += "  \(field.propertyName): \(type(field.type))\(field.isNullable ? "" : "!")\n"
+            }
+            code += "}\n"
+        }
+        if code.contains(": JSON") || code.contains("[JSON") {
+            code = (options.splitByType ? "# Requires scalar JSON\n" : "scalar JSON\n") + code
+        }
+        let file = name(schema.rootName) + ".graphql"
+        return [GeneratedModelFile(fileName: file, label: file, content: code)]
+    }
+}
+
+/// OpenAPI 3.1 组件复用 JSON Schema 类型表达式，只重写引用位置。
+private nonisolated struct OpenAPIEmitter: ModelCodeEmitter {
+    let language: ModelTargetLanguage = .openAPI
+
+    func emit(schema: JSONModelGenerator.RootSchema, options: JSONModelGenerator.Options) -> [GeneratedModelFile] {
+        let writer = JSONSchemaModelEmitter()
+        var components: [String] = []
+        for entity in schema.entities {
+            var lines: [String] = []
+            writer.emitObjectBody(entity: entity, indent: "      ", isSplit: false, hasFollowing: false, into: &lines)
+            var body = lines.joined(separator: "\n")
+            body = body.replacingOccurrences(of: "\"$ref\": \"#/$defs/", with: "\"$ref\": \"#/components/schemas/")
+            if options.splitByType {
+                for target in Set(entity.fields.compactMap({ dependency($0.type) })) {
+                    let ref = "#/components/schemas/" + target
+                    body = body.replacingOccurrences(of: "\"$ref\": \"\(ref)\"", with: "\"$ref\": \"./\(target).openapi.json\(ref)\"")
+                }
+            }
+            components.append("    \"\(entity.name)\": {\n\(body)\n    }")
+        }
+        if schema.isRootArray, let element = schema.rootArrayElementType {
+            let items = writer.schemaTypeInline(element, isSplit: false).replacingOccurrences(of: "#/$defs/", with: "#/components/schemas/")
+            components.append("    \"\(schema.rootName)List\": { \"type\": \"array\", \"items\": \(items) }")
+        }
+        let code = "{\n  \"components\": { \"schemas\": {\n\(components.joined(separator: ",\n"))\n  } }\n}"
+        let file = schema.rootName + ".openapi.json"
+        return [GeneratedModelFile(fileName: file, label: file, content: code)]
+    }
+
+    private func dependency(_ field: JSONModelGenerator.FieldType) -> String? {
+        switch field {
+        case .object(let name): return name
+        case .array(let item): return dependency(item)
+        default: return nil
+        }
     }
 }

@@ -389,8 +389,7 @@ struct NetworkRulesCenterSheet: View {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "ipa-builder-network-rules.json"
         if panel.runModal() == .OK, let url = panel.url {
-            try? data.write(to: url, options: .atomic)
-            store.showToast("已导出规则包：\(url.lastPathComponent)")
+            store.saveNetworkFile(to: url) { data }
         }
     }
 

@@ -6,7 +6,7 @@
 
 **原生 macOS 工艺 · 为 iOS 工程师打造的工程体检、多类型 IPA 打包、真机调试与网络抓包一体化工作台**
 
-[![Download macOS](https://img.shields.io/badge/Download-macOS%20DMG%20v1.5.0-0071E3?style=flat-square&logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/releases/download/v1.5.0/IPABuilder-v1.5.0-macOS.dmg)
+[![Download macOS](https://img.shields.io/badge/Download-macOS%20DMG%20v1.5.1-0071E3?style=flat-square&logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/releases/download/v1.5.1/IPABuilder-v1.5.1-macOS.dmg)
 [![macOS 14.0+](https://img.shields.io/badge/macOS-14.0%2B%20(Universal)-10B981?style=flat-square)](https://github.com/codertj93/IPA-Builder/releases/latest)
 [![SwiftUI](https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white)](https://developer.apple.com/xcode/swiftui/)
 [![License](https://img.shields.io/badge/License-MIT-6366F1?style=flat-square)](LICENSE)
@@ -24,7 +24,7 @@ https://github.com/user-attachments/assets/90930d11-b890-4b6a-bdad-ea338010eefb
 ## 核心能力
 
 - **独立「网络抓包工作台」（`⌘⇧N`）与零依赖原生代理引擎**：纯 Swift `Network.framework` 实现，支持局域网真机免 USB 扫码配置代理与一键托管 Mac / Xcode 模拟器系统代理（退出自动无损还原）；纯内存 `SecIdentity` 签发本地联调证书（零 macOS 钥匙串密码弹窗），自动直连放行苹果及金融支付类 SSL Pinning 域名；完整覆盖 **HTTPS 明文解码、本地 API Mock、环境域名映射（Map Remote）、弱网限速、SSE 流式透传、WebSocket 帧解析、请求编辑重发、双请求 Diff、纯本地 JWT 解码、敏感凭证脱敏与 HAR 1.2 导入导出**。
-- **17 语言 × 40 框架 JSON 模型生成器**：抓包响应一键直达，采用协议化 Builder 架构，支持 **Swift**（`Codable` / `SmartCodable` / `HandyJSON` / `KakaJSON` / `ObjectMapper` / `SwiftyJSON`）、**Objective-C**（`YYModel` / `MJExtension` / `JSONModel` / 原生 `.h`+`.m` 双文件并排预览）、**Kotlin**、**Dart / Flutter**（含 `json_serializable` / `Freezed`）、**ArkTS 鸿蒙**、**TypeScript**（含 `Zod`）、**JavaScript**、**Java**（含 `FastJSON2` / `Java Record`）、**Go**、**Python**、**Rust**、**C#**、**C++**、**PHP**、**Ruby**、**Protobuf** 与 **JSON Schema**；自动合并数组全量字段、去重同构嵌套类并支持按类型拆分多文件导出。
+- **多语言模型生成器**：在网络抓包工具栏直接粘贴 JSON 或 XML，无需启动代理。也可从请求或响应就地打开，关闭后继续查看当前请求。支持 **Swift**（`Codable` / `SmartCodable` / `HandyJSON` / `KakaJSON` / `ObjectMapper` / `SwiftyJSON`）、**Objective-C**（`YYModel` / `MJExtension` / `JSONModel` / 原生 `.h`+`.m` 双文件自适应预览）、**Kotlin**、**Dart / Flutter**（含 `json_serializable` / `Freezed`）、**ArkTS 鸿蒙**、**TypeScript**（含 `Zod`）、**JavaScript**、**Java**（含 `FastJSON2` / `Java Record`）、**Go**、**Python**、**Rust**、**C#**、**C++**、**PHP**、**Ruby**、**Protobuf** 与 **JSON Schema**；自动合并数组全量字段、去重同构嵌套类并支持按类型拆分多文件导出。
 - **全栈工程扫描、多工程批量管理、小白 3 步向导与 Git 安全流**：支持批量多选/拖放导入多个 iOS / Flutter / React Native 工程（5+ 工程自动切换有界侧边栏与全局快切浮层），解析多 Target / App Extensions、生成式 `INFOPLIST_KEY_*`、Universal Links 实时校验与签名状态；内置 **小白 3 步场景化打包向导（`⌘⇧W`）** 与专家模式（多 Xcode 绑定、环境色标、内测角标水印、单测门禁、`.ipabuilder.json` 构建配方、Git 代码卫士与多受众发版说明生成）。
 - **全页式「真机工作台」（`⌘⇧D`）、USB 原生实况与有线桌面操控**：基于原生 IOKit Apple USB 硬件热插拔实时监听（0% 空闲 CPU），内置 **USB 原生实况画面（VideoToolbox 零拷贝 + 全屏查看 + 按需 Mac 音频回放）** 与 **有线桌面操控（点按、拖动和触控板双指滚动，iOS 17+）**；支持多机目录快切、并发批量装机、UDID 一键云端授权与准入矩阵、沙盒文件浏览、纯 AppKit `NSTableView` 120Hz 应用管理、截屏灯箱、`.ips` 崩溃日志、描述文件管理及一键导出 **Apple Developer Portal 设备登记表 (`.txt`)**。
 - **IPA 体检仪 2.0 与深度重签名工作台（`⌘4`）**：5 页签分层深度剖析（总览 / 包体分析 / 提审与安全 / 签名与 SDK / 包内探索），支持已连接真机装机兼容预检、Treemap 体积分布、`Assets.car` 图集穿透与可量化瘦身清单、`PlugIns/*.appex` 扩展与 `PrivacyInfo.xcprivacy` 提审自检、敏感密钥防泄露扫描、`codesign --verify --strict` 验签、资产一键提取，以及支持钥匙串/临时 `.p12` 的多扩展一键重签名与直装。
@@ -42,7 +42,7 @@ https://github.com/user-attachments/assets/90930d11-b890-4b6a-bdad-ea338010eefb
       <img src="docs/assets/screenshot_network_dark.png" alt="网络抓包工作台" width="100%" />
     </td>
     <td width="50%" align="center">
-      <b>多语言 JSON 模型生成器 · 17 语言 × 40 框架（夜间）</b><br/><br/>
+      <b>多语言模型生成器 · JSON 与 XML（夜间）</b><br/><br/>
       <img src="docs/assets/screenshot_model_generator_dark.png" alt="多语言 JSON 模型生成器" width="100%" />
     </td>
   </tr>
@@ -94,7 +94,7 @@ https://github.com/user-attachments/assets/90930d11-b890-4b6a-bdad-ea338010eefb
 
 ### 直接下载安装包（推荐）
 - **macOS 通用版（Apple Silicon & Intel，macOS 14.0+）**：
-  👉 前往 [GitHub Releases（含 `.dmg` / `.zip` 与 `SHA256SUMS.txt`）](https://github.com/codertj93/IPA-Builder/releases/latest) 下载，或直接获取 [IPABuilder-v1.5.0-macOS.dmg](https://github.com/codertj93/IPA-Builder/releases/download/v1.5.0/IPABuilder-v1.5.0-macOS.dmg) / [IPABuilder-v1.5.0-macOS.zip](https://github.com/codertj93/IPA-Builder/releases/download/v1.5.0/IPABuilder-v1.5.0-macOS.zip)
+  👉 前往 [GitHub Releases（含 `.dmg` / `.zip` 与 `SHA256SUMS.txt`）](https://github.com/codertj93/IPA-Builder/releases/latest) 下载，或直接获取 [IPABuilder-v1.5.1-macOS.dmg](https://github.com/codertj93/IPA-Builder/releases/download/v1.5.1/IPABuilder-v1.5.1-macOS.dmg) / [IPABuilder-v1.5.1-macOS.zip](https://github.com/codertj93/IPA-Builder/releases/download/v1.5.1/IPABuilder-v1.5.1-macOS.zip)
 - 双击 `.dmg` 将 **IPA Builder** 拖入 `Applications` 即可使用。
   > 首次打开如提示「无法验证开发者」（开源未公证应用正常提示），可在「系统设置 → 隐私与安全性」点击 **仍要打开**，或在终端执行：`xattr -cr "/Applications/IPA Builder.app"`。
 
@@ -109,6 +109,7 @@ open IPABuilder/IPABuilder.xcodeproj
 
 ## 更新日志
 
+- **v1.5.1 (Build 14)** 改进抓包详情布局和握手异常提示，支持就地生成模型、粘贴 JSON 或 XML、保留草稿和同时预览 Objective-C 双文件。
 - **v1.5.0 (Build 13)**：新增独立原生 **「网络抓包工作台」（`⌘⇧N`）**（纯 Swift `Network.framework` 代理引擎、扫码免 USB 配置、纯内存 `SecIdentity` 零弹窗 HTTPS 解码、本机/模拟器系统代理一键托管与退出自动还原、本地 API Mock / Map Remote / 弱网限速 / SSE 流式转发 / WebSocket 帧解析 / 请求重发 / 双请求 Diff / 纯本地 JWT 解码 / 脱敏 HAR 1.2 导入导出）与 **17 语言 × 40 框架 JSON 模型生成器**（协议化 Builder 引擎，覆盖 Swift 7 大框架、OC 4 大框架双文件预览、Kotlin、Flutter/Freezed、鸿蒙 ArkTS、TS/Zod、Java/FastJSON2/Record、Go、Python、Rust、C#、C++、PHP、Ruby、Protobuf 与 JSON Schema，支持同构类去重与按类型拆分导出）；新增多工程批量导入与有界侧边栏快切浮层、全局活动中心、TestFlight 驾驶舱与真机 UDID 一键云端授权、Universal Links 校验、多受众发版说明与版本增量归因报告，并完成全站 UI 细节精修、文案规范化与开源领域化模块重构。
 - **v1.4.0 (Build 12)**：全面聚焦性能与稳定性深度治理——修复现代 USB 真机空闲隧道误判锁屏问题，拆分「待确认 / 已锁屏 / 就绪」状态并精简为单一「操控手机 / 退出操控」开关，杜绝丢回执手势重复执行；优化历史分组（3,000 条 P95 降至 17.6 ms）、缓存页热切页（Release 中位数提速 18.3%）并根治系统外观通知高 CPU 重复重绘；沙盒智能清理改异步预览并保护共享产物，加固 `state.json` 与 `.secrets.vault` 防覆盖回滚、`BotConfig` 弹性解码、删除工程草稿隔离、子进程管道与临时钥匙串安全清理，以及全站弹窗深浅色一致性。
 - **v1.3.0 (Build 11)**：新增真机工作台 **USB 原生实况画面（VideoToolbox 零拷贝、全屏查看与按需 Mac 音频回放）** 及 **有线桌面操控（持久长连接、点按/拖动/触控板滚动/Mac 键盘输入/多任务与音量键）**；升级设备概览 2.0、多设备搜索目录、本机工程 UDID 准入矩阵与沙盒浏览器，彻底修复热插拔换机与多机隔离串数问题；以纯 AppKit `NSTableView` 与原生 `NSTextView` 重写应用列表与 50,000 行日志终端，全面落地响应式构建布局、统一高级构建选项与全站主题/无障碍细节精修。

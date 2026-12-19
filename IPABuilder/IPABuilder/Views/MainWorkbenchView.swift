@@ -69,7 +69,7 @@ struct MainWorkbenchView: View {
                                 .foregroundStyle(Color.accentColor)
                             Text("松开鼠标立即导入")
                                 .font(.system(size: 17, weight: .bold))
-                            Text("支持工程目录、.ipa、.xcarchive、.ips 崩溃日志、.mobileprovision 与证书文件")
+                            Text("支持工程、安装包、归档、崩溃日志、签名文件及 JSON、XML、Plist")
                                 .font(AppFont.body)
                                 .foregroundStyle(.secondary)
                         }
@@ -176,7 +176,12 @@ struct MainWorkbenchView: View {
             for fileURL in droppedURLs {
                 let path = fileURL.path
                 let ext = fileURL.pathExtension.lowercased()
-                if ext == "ipa" {
+                if ["json", "xml", "plist"].contains(ext), !fileURL.hasDirectoryPath {
+                    do {
+                        let source = try await Task.detached(priority: .userInitiated) { try ModelSample.read(fileURL) }.value
+                        ModelWorkspace.open(jsonText: source, store: store)
+                    } catch { store.showToast(error.localizedDescription, isError: true) }
+                } else if ext == "ipa" {
                     store.inspectIPA(at: path)
                 } else if ext == "xcarchive" {
                     if let pid = store.selectedProjectID {

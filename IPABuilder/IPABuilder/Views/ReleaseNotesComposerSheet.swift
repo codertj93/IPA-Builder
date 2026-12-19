@@ -37,8 +37,11 @@ struct ReleaseNotesComposerSheet: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 16))
                         .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
                 .keyboardShortcut(.escape, modifiers: [])
             }
 

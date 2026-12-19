@@ -322,66 +322,66 @@ struct BuildHistoryView: View {
             .padding(.top, 14)
             .padding(.bottom, 10)
 
-            // 第二行：多维筛选 + 分组模式（默认按日期，支持按版本）+ 搜索框（宽窄窗口均不拥挤）
-            HStack(spacing: 8) {
-                if project != nil && store.projects.count > 1 {
-                    Picker("", selection: $scopeAllProjects) {
-                        Text("当前工程").tag(false)
-                        Text("全部工程").tag(true)
+            HStack(alignment: .top, spacing: 10) {
+                AppFlowLayout(spacing: 8) {
+                    if project != nil && store.projects.count > 1 {
+                        Picker("", selection: $scopeAllProjects) {
+                            Text("当前工程").tag(false)
+                            Text("全部工程").tag(true)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .fixedSize()
+                    }
+
+                    Picker("", selection: $groupingMode) {
+                        ForEach(BuildHistoryGroupingMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .fixedSize()
-                }
+                    .help("切换构建历史分组方式：按日期（默认）或按版本号分组")
 
-                Picker("", selection: $groupingMode) {
-                    ForEach(BuildHistoryGroupingMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
+                    Picker("", selection: $statusFilter) {
+                        Text("全部").tag("all")
+                        Text("成功").tag("succeeded")
+                        Text("异常").tag("failed")
                     }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .fixedSize()
-                .help("切换构建历史分组方式：按日期（默认）或按版本号分组")
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
 
-                Picker("", selection: $statusFilter) {
-                    Text("全部").tag("all")
-                    Text("成功").tag("succeeded")
-                    Text("异常").tag("failed")
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .fixedSize()
-
-                Menu {
-                    Button("全部打包类型") { packTypeFilter = nil }
-                    Divider()
-                    ForEach(PackagingType.allCases) { t in
-                        Button(t.title) { packTypeFilter = t }
+                    Menu {
+                        Button("全部打包类型") { packTypeFilter = nil }
+                        Divider()
+                        ForEach(PackagingType.allCases) { t in
+                            Button(t.title) { packTypeFilter = t }
+                        }
+                    } label: {
+                        Label(packTypeFilter?.title ?? "全部类型", systemImage: "line.3.horizontal.decrease.circle")
+                            .font(AppFont.caption)
                     }
-                } label: {
-                    Label(packTypeFilter?.title ?? "全部类型", systemImage: "line.3.horizontal.decrease.circle")
-                        .font(AppFont.caption)
-                }
-                .menuStyle(.borderedButton)
-                .controlSize(.small)
-                .fixedSize()
-
-                if statusFilter != "all" || packTypeFilter != nil || !searchText.isEmpty {
-                    Button("重置") {
-                        statusFilter = "all"
-                        packTypeFilter = nil
-                        searchText = ""
-                    }
-                    .buttonStyle(.link)
-                    .font(AppFont.caption)
+                    .menuStyle(.borderedButton)
+                    .controlSize(.small)
                     .fixedSize()
                 }
-
-                Spacer(minLength: 6)
-
-                AppGlassSearchField(placeholder: "搜索文件名、版本或分支…", text: $searchText)
-                    .frame(minWidth: 150, maxWidth: 230)
+                HStack(spacing: 8) {
+                    if statusFilter != "all" || packTypeFilter != nil || !searchText.isEmpty {
+                        Button("重置") {
+                            statusFilter = "all"
+                            packTypeFilter = nil
+                            searchText = ""
+                        }
+                        .buttonStyle(.link)
+                        .font(AppFont.caption)
+                        .fixedSize()
+                    }
+                    AppGlassSearchField(placeholder: "文件名、版本或分支", text: $searchText)
+                        .frame(width: 188)
+                }
+                .fixedSize()
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 12)

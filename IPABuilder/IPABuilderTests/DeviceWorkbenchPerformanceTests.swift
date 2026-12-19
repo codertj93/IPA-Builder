@@ -766,8 +766,31 @@ final class DeviceWorkbenchPerformanceTests: XCTestCase {
         }
         render(MenuBarConsoleView(store: store), name: "audit_22_menubar_dark", mode: .dark, size: NSSize(width: 360, height: 520))
         render(MenuBarConsoleView(store: store), name: "audit_23_menubar_light", mode: .light, size: NSSize(width: 360, height: 520))
-        render(CommandPaletteSheet(store: store), name: "audit_24_sheet_palette_dark", mode: .dark, size: NSSize(width: 580, height: 420))
-        render(BuildQueueSheet(store: store), name: "audit_25_sheet_queue_light", mode: .light, size: NSSize(width: 640, height: 500))
+        let configurationStore = AppStore(inMemoryOnly: true)
+        configurationStore.projects = [proj]
+        configurationStore.selectedProjectID = proj.id
+        configurationStore.distributionProfiles = [DistributionProfile(name: "开发包发布", platform: .pgyer)]
+        configurationStore.botConfigs = [BotConfig(name: "测试通知", platform: .feishu, webhookURL: "")]
+        configurationStore.emailConfigs = [EmailNotificationConfig(name: "测试邮件")]
+        configurationStore.dsymUploadConfigs = [DSYMUploadConfig(name: "崩溃监控", platform: .sentry)]
+        for mode in [AppThemeMode.light, .dark] {
+            let suffix = mode == .dark ? "dark" : "light"
+            configurationStore.themeMode = mode
+            for section in 0...3 {
+                for size in [narrow, std] {
+                    render(DistributionAndBotsView(store: configurationStore, project: proj, initialSection: section),
+                           name: "audit_delivery_\(section)_\(suffix)_\(Int(size.width))",
+                           mode: mode, size: NSSize(width: size.width - 266, height: size.height))
+                }
+            }
+            render(CommandPaletteSheet(store: store), name: "audit_24_sheet_palette_\(suffix)", mode: mode, size: NSSize(width: 580, height: 420))
+            render(BuildQueueSheet(store: store), name: "audit_25_sheet_queue_\(suffix)", mode: mode, size: NSSize(width: 640, height: 500))
+            render(ReleaseNotesComposerSheet(store: store, project: proj), name: "audit_sheet_notes_\(suffix)", mode: mode, size: NSSize(width: 600, height: 620))
+            render(DeviceUDIDAuthorizeSheet(store: store, device: dev1, projectID: proj.id, projectName: "CloudNotes",
+                                           bundleID: "com.cloudnotes.ios", localIPAPath: nil),
+                   name: "audit_sheet_authorize_\(suffix)", mode: mode, size: NSSize(width: 540, height: 560))
+            render(ActivityCenterPopover(store: store), name: "audit_activity_\(suffix)", mode: mode, size: NSSize(width: 400, height: 510))
+        }
         render(CrashSymbolicatorSheet(store: store), name: "audit_26_sheet_crash_dark", mode: .dark, size: NSSize(width: 860, height: 640))
         render(TeamSigningVaultSheet(store: store), name: "audit_27_sheet_vault_light", mode: .light, size: NSSize(width: 560, height: 460))
         render(VaultPruneSheet(store: store), name: "audit_29_sheet_prune_dark", mode: .dark, size: NSSize(width: 500, height: 590))

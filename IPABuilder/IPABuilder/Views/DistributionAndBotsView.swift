@@ -581,7 +581,7 @@ struct DistributionAndBotsView: View {
                         Text(current.platform.description)
                             .font(AppFont.captionRegular)
                             .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 8)
                     Toggle("启用", isOn: Binding(
@@ -593,17 +593,16 @@ struct DistributionAndBotsView: View {
                     .fixedSize()
                 }
 
-                HStack(spacing: 8) {
+                AppFlowLayout(spacing: 8) {
                     let compatLabel = current.platform == .testFlight
                         ? "仅适用于 TestFlight / App Store 打包"
                         : "适用于 Development / Ad-Hoc / Enterprise 打包"
                     StatusPill(text: compatLabel, icon: "shippingbox", tint: .accentColor)
                     if let warn = current.configurationWarning {
-                        StatusPill(text: warn, icon: "exclamationmark.triangle.fill", tint: .orange)
+                        StatusPill(text: warn, icon: "exclamationmark.triangle.fill", tint: .orange).help(warn)
                     } else {
                         StatusPill(text: "配置已就绪", icon: "checkmark.circle.fill", tint: .green)
                     }
-                    Spacer()
                 }
 
                 Divider()
@@ -836,41 +835,46 @@ struct DistributionAndBotsView: View {
                 Divider()
 
                 // 明确的保存 / 还原 / 删除操作底栏
-                HStack(spacing: 10) {
-                    if hasUnsavedChanges {
-                        StatusPill(text: "有未保存的修改", icon: "pencil.circle.fill", tint: .orange)
-                    } else if current.isConfigured {
-                        StatusPill(text: "配置已保存", icon: "checkmark.circle.fill", tint: .green)
-                    } else {
-                        StatusPill(text: "待完善必填参数", icon: "exclamationmark.circle", tint: .orange)
-                    }
-
-                    Spacer()
-
-                    Button(role: .destructive) {
-                        pendingDeleteDistribution = saved
-                    } label: {
-                        Label("删除配置", systemImage: "trash")
-                    }
-                    .buttonStyle(.bordered)
-
-                    if hasUnsavedChanges {
-                        Button("还原修改") {
-                            draftDistribution = saved
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    Button {
-                        saveDraftDistribution()
-                    } label: {
-                        Label("保存配置", systemImage: "checkmark.circle.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut("s", modifiers: .command)
-                    .disabled(!hasUnsavedChanges && saved.isConfigured)
-                }
+                configurationFooter(
+                    modified: hasUnsavedChanges, configured: current.isConfigured,
+                    canSave: hasUnsavedChanges || !saved.isConfigured,
+                    warning: "待完善必填参数",
+                    delete: { pendingDeleteDistribution = saved },
+                    reset: { draftDistribution = saved },
+                    save: { saveDraftDistribution() }
+                )
             }
+        }
+    }
+
+    /// 左侧状态随内容变化，右侧操作始终成组，避免窄窗下错误提示挤压保存按钮。
+    private func configurationFooter(
+        modified: Bool, configured: Bool, canSave: Bool, warning: @autoclosure () -> String,
+        delete: @escaping () -> Void, reset: @escaping () -> Void, save: @escaping () -> Void
+    ) -> some View {
+        let message = modified ? "有未保存的修改" : (configured ? "配置已保存" : warning())
+        return AppFlowLayout(spacing: 10, trailingLast: true) {
+            StatusPill(text: message,
+                       icon: modified ? "pencil.circle.fill" : (configured ? "checkmark.circle.fill" : "exclamationmark.circle"),
+                       tint: configured && !modified ? .green : .orange)
+                .help(message)
+            HStack(spacing: 10) {
+                Button(role: .destructive, action: delete) {
+                    Label("删除配置", systemImage: "trash")
+                }
+                .buttonStyle(.bordered)
+                if modified {
+                    Button("还原修改", action: reset)
+                        .buttonStyle(.bordered)
+                }
+                Button(action: save) {
+                    Label("保存配置", systemImage: "checkmark.circle.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(!canSave)
+            }
+            .fixedSize()
         }
     }
 
@@ -1042,10 +1046,10 @@ struct DistributionAndBotsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(current.platform.title)
                             .font(AppFont.sectionTitle)
-                        Text("上传至分发平台后，自动向群内推送带 iOS 在线安装链接的富文本卡片")
+                        Text("分发成功后向群内推送安装链接")
                             .font(AppFont.captionRegular)
                             .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 8)
                     HStack(spacing: 10) {
@@ -1168,40 +1172,14 @@ struct DistributionAndBotsView: View {
                 Divider()
 
                 // 明确的保存 / 还原 / 删除操作底栏
-                HStack(spacing: 10) {
-                    if hasUnsavedChanges {
-                        StatusPill(text: "有未保存的修改", icon: "pencil.circle.fill", tint: .orange)
-                    } else if current.isConfigured {
-                        StatusPill(text: "配置已保存", icon: "checkmark.circle.fill", tint: .green)
-                    } else {
-                        StatusPill(text: "请填写有效的 Webhook URL", icon: "exclamationmark.circle", tint: .orange)
-                    }
-
-                    Spacer()
-
-                    Button(role: .destructive) {
-                        pendingDeleteBot = saved
-                    } label: {
-                        Label("删除配置", systemImage: "trash")
-                    }
-                    .buttonStyle(.bordered)
-
-                    if hasUnsavedChanges {
-                        Button("还原修改") {
-                            draftBot = saved
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    Button {
-                        saveDraftBot()
-                    } label: {
-                        Label("保存配置", systemImage: "checkmark.circle.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut("s", modifiers: .command)
-                    .disabled(!hasUnsavedChanges && saved.isConfigured)
-                }
+                configurationFooter(
+                    modified: hasUnsavedChanges, configured: current.isConfigured,
+                    canSave: hasUnsavedChanges || !saved.isConfigured,
+                    warning: "请填写有效的 Webhook URL",
+                    delete: { pendingDeleteBot = saved },
+                    reset: { draftBot = saved },
+                    save: { saveDraftBot() }
+                )
             }
         }
     }
@@ -1370,10 +1348,12 @@ struct DistributionAndBotsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(current.name.isEmpty ? "邮件通知方案" : current.name)
                             .font(AppFont.sectionTitle)
-                        Text("上传至云端分发平台后，自动发送含下载按钮与扫码二维码的 HTML 发版邮件")
+                            .lineLimit(2)
+                            .help(current.name)
+                        Text("分发成功后自动发送下载链接")
                             .font(AppFont.captionRegular)
                             .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 8)
                     HStack(spacing: 8) {
@@ -1415,14 +1395,13 @@ struct DistributionAndBotsView: View {
                     .fixedSize()
                 }
 
-                HStack(spacing: 8) {
-                    StatusPill(text: "发送在线下载链接 + 二维码（不发 .ipa 附件）", icon: "link", tint: .accentColor)
+                AppFlowLayout(spacing: 8) {
+                    StatusPill(text: "不附加 IPA 文件", icon: "link", tint: .accentColor)
                     if let warn = current.configurationWarning {
-                        StatusPill(text: warn, icon: "exclamationmark.triangle.fill", tint: .orange)
+                        StatusPill(text: warn, icon: "exclamationmark.triangle.fill", tint: .orange).help(warn)
                     } else {
                         StatusPill(text: "配置已就绪 · \(current.parsedRecipients.count) 位收件人", icon: "checkmark.circle.fill", tint: .green)
                     }
-                    Spacer()
                 }
 
                 Divider()
@@ -1576,40 +1555,14 @@ struct DistributionAndBotsView: View {
 
                 Divider()
 
-                HStack(spacing: 10) {
-                    if hasUnsavedChanges {
-                        StatusPill(text: "有未保存的修改", icon: "pencil.circle.fill", tint: .orange)
-                    } else if current.isConfigured {
-                        StatusPill(text: "配置已保存", icon: "checkmark.circle.fill", tint: .green)
-                    } else {
-                        StatusPill(text: current.configurationWarning ?? "待完善必填参数", icon: "exclamationmark.circle", tint: .orange)
-                    }
-
-                    Spacer()
-
-                    Button(role: .destructive) {
-                        pendingDeleteEmail = saved
-                    } label: {
-                        Label("删除配置", systemImage: "trash")
-                    }
-                    .buttonStyle(.bordered)
-
-                    if hasUnsavedChanges {
-                        Button("还原修改") {
-                            draftEmail = saved
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    Button {
-                        saveDraftEmail()
-                    } label: {
-                        Label("保存配置", systemImage: "checkmark.circle.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut("s", modifiers: .command)
-                    .disabled(!hasUnsavedChanges && saved.isConfigured)
-                }
+                configurationFooter(
+                    modified: hasUnsavedChanges, configured: current.isConfigured,
+                    canSave: hasUnsavedChanges || !saved.isConfigured,
+                    warning: current.configurationWarning ?? "待完善必填参数",
+                    delete: { pendingDeleteEmail = saved },
+                    reset: { draftEmail = saved },
+                    save: { saveDraftEmail() }
+                )
             }
         }
     }
@@ -1782,7 +1735,7 @@ struct DistributionAndBotsView: View {
                         Text(current.platform.description)
                             .font(AppFont.captionRegular)
                             .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 8)
                     Toggle("启用", isOn: Binding(
@@ -1794,12 +1747,13 @@ struct DistributionAndBotsView: View {
                     .fixedSize()
                 }
 
-                HStack(spacing: 8) {
-                    StatusPill(text: "敏感密钥经 AES-256-GCM 加密托管", icon: "lock.shield.fill", tint: .green)
+                AppFlowLayout(spacing: 8) {
+                    StatusPill(text: "密钥加密存储", icon: "lock.shield.fill", tint: .green)
+                        .help("敏感密钥使用 AES-256-GCM 加密存储")
                     if current.isConfigured {
                         StatusPill(text: "配置就绪", icon: "checkmark.circle.fill", tint: .green)
                     } else if let warn = current.configurationWarning {
-                        StatusPill(text: warn, icon: "exclamationmark.triangle.fill", tint: .orange)
+                        StatusPill(text: warn, icon: "exclamationmark.triangle.fill", tint: .orange).help(warn)
                     }
                 }
 
@@ -2033,40 +1987,14 @@ struct DistributionAndBotsView: View {
 
                 Divider()
 
-                HStack(spacing: 10) {
-                    if hasUnsavedChanges {
-                        StatusPill(text: "有未保存的修改", icon: "pencil.circle.fill", tint: .orange)
-                    } else if current.isConfigured {
-                        StatusPill(text: "配置已保存", icon: "checkmark.circle.fill", tint: .green)
-                    } else {
-                        StatusPill(text: current.configurationWarning ?? "待完善必填参数", icon: "exclamationmark.circle", tint: .orange)
-                    }
-
-                    Spacer()
-
-                    Button(role: .destructive) {
-                        pendingDeleteDSYM = saved
-                    } label: {
-                        Label("删除配置", systemImage: "trash")
-                    }
-                    .buttonStyle(.bordered)
-
-                    if hasUnsavedChanges {
-                        Button("还原修改") {
-                            draftDSYM = saved
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    Button {
-                        saveDraftDSYM()
-                    } label: {
-                        Label("保存配置", systemImage: "checkmark.circle.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut("s", modifiers: .command)
-                    .disabled(!hasUnsavedChanges && saved.isConfigured)
-                }
+                configurationFooter(
+                    modified: hasUnsavedChanges, configured: current.isConfigured,
+                    canSave: hasUnsavedChanges || !saved.isConfigured,
+                    warning: current.configurationWarning ?? "待完善必填参数",
+                    delete: { pendingDeleteDSYM = saved },
+                    reset: { draftDSYM = saved },
+                    save: { saveDraftDSYM() }
+                )
             }
         }
     }
