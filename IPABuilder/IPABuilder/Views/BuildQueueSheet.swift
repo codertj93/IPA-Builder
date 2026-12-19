@@ -178,11 +178,11 @@ struct BuildQueueSheet: View {
 
                     if !store.isBuilding {
                         Button {
-                            if let firstQueued = store.buildQueue.first(where: { $0.status == .queued }) {
-                                store.navigate(to: .build, projectID: firstQueued.projectID)
-                            }
-                            dismiss()
                             store.dequeueAndStartNextBuildIfNeeded()
+                            if let running = store.buildQueue.first(where: { $0.status == .running }) {
+                                store.navigate(to: .build, projectID: running.projectID)
+                                dismiss()
+                            }
                         } label: {
                             Label("开始执行队列 (\(store.pendingQueueCount) 项)", systemImage: "play.fill")
                         }
@@ -237,16 +237,16 @@ struct BuildQueueSheet: View {
                         StatusPill(text: preset, icon: "bookmark.fill", tint: .purple)
                     }
                 }
-                HStack(spacing: 8) {
-                    Text("\(item.scheme) / \(item.configuration)")
+                Text("\(item.scheme) / \(item.configuration)")
+                    .font(AppFont.captionRegular)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if !item.note.isEmpty {
+                    Text(item.note)
                         .font(AppFont.captionRegular)
-                        .foregroundStyle(.secondary)
-                    if !item.note.isEmpty {
-                        Text("· \(item.note)")
-                            .font(AppFont.captionRegular)
-                            .foregroundStyle(.orange)
-                            .lineLimit(1)
-                    }
+                        .foregroundStyle(.orange)
+                        .lineLimit(3)
+                        .help(item.note)
                 }
             }
 

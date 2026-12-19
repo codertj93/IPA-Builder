@@ -1662,6 +1662,130 @@ final class IPABuilderTests: XCTestCase {
             appearance: NSAppearance(named: .aqua)!,
             outputPath: "\(assetsDir)/screenshot_settings_light.png"
         )
+
+        // 9. 网络抓包工作台（夜间 · HTTPS 明文 + Mock + 详情检查器）
+        demoStore.networkCapture.isRunning = true
+        demoStore.networkCapture.listenPort = 8888
+        demoStore.networkCapture.availableInterfaces = [
+            LANInterfaceOption(name: "en0", displayName: "Wi-Fi / 主网卡 (en0)", ipAddress: "192.168.1.105", isPrimaryWiFi: true)
+        ]
+        demoStore.networkCapture.selectedInterfaceID = "en0:192.168.1.105"
+        demoStore.networkMockRules = [
+            NetworkMockRule(name: "订单列表空态演练", isEnabled: true, hostPattern: "api.cloudnotes.dev", pathPattern: "/api/v2/orders*", method: "GET", statusCode: 200, delayMs: 120, responseBody: "{\"code\":0,\"data\":[]}")
+        ]
+        let sampleJSONText = """
+        {
+          "code": 0,
+          "message": "success",
+          "user_profile": {
+            "user_id": 10086,
+            "nickname": "CloudNotes Dev",
+            "is_vip": true,
+            "balance": 199.5
+          },
+          "items": [
+            {
+              "item_id": 202612,
+              "title": "IPA Builder 1.5.0 网络抓包与多语言模型生成",
+              "price": 0,
+              "tags": ["iOS", "macOS", "SwiftUI"]
+            },
+            {
+              "item_id": 202613,
+              "title": "零依赖纯原生代理引擎 · 支持 Mock 与 Map Remote",
+              "price": 12.5,
+              "extra_badge": "Featured"
+            }
+          ]
+        }
+        """
+        let netEntry1 = NetworkCaptureEntry(
+            method: "POST",
+            scheme: "https",
+            host: "api.cloudnotes.dev",
+            port: 443,
+            path: "/api/v2/feed/list",
+            query: "page=1&size=20",
+            statusCode: 200,
+            statusReason: "OK",
+            durationMs: 64,
+            requestHeaders: [("Host", "api.cloudnotes.dev"), ("Authorization", "Bearer demo-showcase-token-123456"), ("Content-Type", "application/json")],
+            requestBodyData: Data("{\"page\":1,\"size\":20}".utf8),
+            responseHeaders: [("Content-Type", "application/json; charset=utf-8"), ("Cache-Control", "no-cache")],
+            responseBodyData: Data(sampleJSONText.utf8),
+            totalResponseBytes: Int64(sampleJSONText.utf8.count),
+            kind: .httpsDecrypted,
+            clientIP: "192.168.1.118"
+        )
+        let netEntry2 = NetworkCaptureEntry(
+            method: "GET",
+            scheme: "https",
+            host: "api.cloudnotes.dev",
+            port: 443,
+            path: "/api/v2/orders/summary",
+            statusCode: 200,
+            statusReason: "OK",
+            durationMs: 124,
+            responseHeaders: [("Content-Type", "application/json")],
+            responseBodyData: Data("{\"code\":0,\"data\":[]}".utf8),
+            totalResponseBytes: 20,
+            kind: .mocked,
+            clientIP: "192.168.1.118",
+            matchedMockRuleName: "订单列表空态演练"
+        )
+        let netEntry3 = NetworkCaptureEntry(
+            method: "POST",
+            scheme: "https",
+            host: "api.cloudnotes.dev",
+            port: 443,
+            path: "/api/v2/checkout/verify",
+            statusCode: 500,
+            statusReason: "Internal Server Error",
+            durationMs: 386,
+            responseHeaders: [("Content-Type", "application/json")],
+            responseBodyData: Data("{\"code\":5001,\"error\":\"upstream timeout\"}".utf8),
+            totalResponseBytes: 41,
+            kind: .httpsDecrypted,
+            clientIP: "192.168.1.118"
+        )
+        demoStore.networkCapture.appendEntryImmediately(netEntry1)
+        demoStore.networkCapture.appendEntryImmediately(netEntry2)
+        demoStore.networkCapture.appendEntryImmediately(netEntry3)
+        demoStore.networkCapture.selectedEntryID = netEntry1.id
+        demoStore.selectedTab = .networkDebugger
+        demoStore.themeMode = .dark
+        try renderShowcaseScreenshot(
+            view: ShowcaseWindowFrame(store: demoStore, colorScheme: .dark),
+            appearance: NSAppearance(named: .darkAqua)!,
+            outputPath: "\(assetsDir)/screenshot_network_dark.png"
+        )
+
+        // 10. 多语言 JSON 模型生成器（夜间 · 17 种语言 · 40 种框架与协议）
+        let prevLang = UserDefaults.standard.object(forKey: "modelGenLanguage")
+        let prevFw = UserDefaults.standard.object(forKey: "modelGenFramework")
+        let prevFont = UserDefaults.standard.object(forKey: "modelGenCodeFontSize")
+        UserDefaults.standard.set(ModelTargetLanguage.swift.rawValue, forKey: "modelGenLanguage")
+        UserDefaults.standard.set(ModelSerializationStyle.swiftCodableStruct.rawValue, forKey: "modelGenFramework")
+        UserDefaults.standard.set(14.5, forKey: "modelGenCodeFontSize")
+        defer {
+            if let prevLang { UserDefaults.standard.set(prevLang, forKey: "modelGenLanguage") } else { UserDefaults.standard.removeObject(forKey: "modelGenLanguage") }
+            if let prevFw { UserDefaults.standard.set(prevFw, forKey: "modelGenFramework") } else { UserDefaults.standard.removeObject(forKey: "modelGenFramework") }
+            if let prevFont { UserDefaults.standard.set(prevFont, forKey: "modelGenCodeFontSize") } else { UserDefaults.standard.removeObject(forKey: "modelGenCodeFontSize") }
+        }
+        try renderShowcaseScreenshot(
+            view: JSONModelGeneratorSheet(
+                jsonText: sampleJSONText,
+                suggestedRootName: "FeedListResponse",
+                onCopyToast: { _ in },
+                onClose: {}
+            )
+            .frame(width: 1260, height: 780)
+            .background(Color(red: 0.09, green: 0.10, blue: 0.13))
+            .environment(\.colorScheme, .dark)
+            .preferredColorScheme(.dark),
+            appearance: NSAppearance(named: .darkAqua)!,
+            outputPath: "\(assetsDir)/screenshot_model_generator_dark.png"
+        )
     }
 
     @MainActor
@@ -3649,6 +3773,46 @@ final class IPABuilderTests: XCTestCase {
     }
 
     @MainActor
+    func testResendNeverExpandsToUnselectedDestinations() throws {
+        let store = makeDemoShowcaseStore()
+        let record = try XCTUnwrap(store.latestBuildRecord)
+        store.buildHistory = [record]
+        let plan = try XCTUnwrap(store.notificationResendPlan(for: record))
+        XCTAssertEqual(plan.bots.map(\.id), store.projects[0].selectedBotIDs)
+        XCTAssertFalse(plan.summary.contains("https://"))
+        let bot = try XCTUnwrap(plan.bots.first)
+        let index = try XCTUnwrap(store.botConfigs.firstIndex(where: { $0.id == bot.id }))
+        store.botConfigs[index].isEnabled = false
+        XCTAssertNotEqual(store.notificationResendPlan(for: record), plan)
+        store.botConfigs[index] = bot
+        store.projects[0].selectedBotIDs = []
+        store.projects[0].selectedEmailIDs = []
+        XCTAssertNil(store.notificationResendPlan(for: record))
+        store.projects = []
+        XCTAssertNil(store.notificationResendPlan(for: record))
+    }
+
+    @MainActor
+    func testQueuedPresetsRejectReplacementAndDeletionWithoutChangingProject() throws {
+        let store = makeDemoShowcaseStore()
+        let project = try XCTUnwrap(store.projects.first)
+        let preset = try XCTUnwrap(project.presets.first)
+        XCTAssertNotNil(store.enqueuePreset(preset, for: project.id, autoStart: false))
+        store.projects[0].presets[0].scheme = "Changed"
+        XCTAssertNil(store.enqueuePreset(preset, for: project.id, autoStart: false))
+        store.dequeueAndStartNextBuildIfNeeded()
+        XCTAssertEqual(store.buildQueue.first?.status, .failed)
+        XCTAssertEqual(store.projects[0].selectedScheme, project.selectedScheme)
+        store.projects[0].presets = project.presets
+        XCTAssertNotNil(store.enqueuePreset(preset, for: project.id, autoStart: false))
+        store.deletePreset(id: preset.id, for: project.id)
+        store.dequeueAndStartNextBuildIfNeeded()
+        XCTAssertEqual(store.buildQueue.last?.status, .failed)
+        XCTAssertNil(store.activeQueueItemID)
+        XCTAssertFalse(store.isBuilding)
+    }
+
+    @MainActor
     func testRound1QueuePresetFidelityProjectRemovalCleanupAndBackdropDownscaling() throws {
         let store = makeDemoShowcaseStore()
         let proj = try XCTUnwrap(store.projects.first)
@@ -4668,6 +4832,8 @@ private struct ShowcaseWindowFrame: View {
                             IPAInspectorView(store: store)
                         case .devices:
                             DeviceWorkbenchView(store: store)
+                        case .networkDebugger:
+                            NetworkDebuggerView(store: store)
                         case .distribute:
                             DistributionAndBotsView(store: store, project: store.selectedProject, initialSection: distributeSection)
                         case .settings:

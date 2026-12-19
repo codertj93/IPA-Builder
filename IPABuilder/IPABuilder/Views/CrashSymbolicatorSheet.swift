@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 /// `.dSYM` 崩溃日志 UUID 自动匹配与原生 `atos` 符号化弹窗
 struct CrashSymbolicatorSheet: View {
     @Bindable var store: AppStore
+    var input: AppStore.CrashInput?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
@@ -54,16 +55,14 @@ struct CrashSymbolicatorSheet: View {
         .environment(\.colorScheme, store.resolvedColorScheme)
         .preferredColorScheme(store.resolvedColorScheme)
         .onAppear {
-            if let preferred = store.pendingCrashSymbolicatorDSYMPath, !preferred.isEmpty {
+            if let preferred = input?.dsymPath, !preferred.isEmpty {
                 selectedDSYMPath = preferred
-                store.pendingCrashSymbolicatorDSYMPath = nil
             } else if selectedDSYMPath.isEmpty, let first = dsymHistoryRecords.first?.dsymZipPath {
                 selectedDSYMPath = first
             }
-            if let pendingRaw = store.pendingCrashLogRawText, !pendingRaw.isEmpty {
+            if let pendingRaw = input?.rawText, !pendingRaw.isEmpty {
                 inputMode = 0
                 rawCrashText = pendingRaw
-                store.pendingCrashLogRawText = nil
                 parseCurrentInput()
             }
         }

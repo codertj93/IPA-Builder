@@ -50,6 +50,19 @@ description: >-
      - 趋势图表仅对**同一工程**的可比构建样本生效，严禁把多个不同 App 混在同一条包体曲线里算出假增幅；
      - 批量队列编排应先入队后由用户显式触发或跟在运行任务之后，绝不在空闲态绕过 Git 代码卫士静默开打；
      - 在全局资产管家（如删除/导入描述文件）变更本机环境后，必须实时同步关联工程的缓存状态，确保跨页面所见即真实磁盘状态。
+9. **开源级工程命名、架构与代码品质规范（Open-Source Craft Standards）**
+   - **严禁以版本号或里程碑编号命名源码文件、类型与测试类**：
+     - 任何 `.swift` 文件名、扩展文件名（`AppStore+...`）、结构体/类/枚举名与 `XCTestCase` 子类名，**一律严禁**出现 `V12*`、`V13*`、`V15*`、`*V2*`、`M1*`、`Phase2*` 等版本号或迭代编号前缀/后缀；
+     - 必须始终以**清晰、持久的业务领域职责**命名，例如：`NetworkDebuggerModels.swift`、`ReleaseAutomationModels.swift`、`DeliveryWorkflowModels.swift`、`AppStore+AppStoreConnect.swift`、`AppStore+BuildAutomation.swift`、`BuildGovernanceTests.swift`、`MultiDeviceHotSwapTests.swift`。
+     - 该规则已写入 [run_tests.sh](./scripts/run_tests.sh) 自动化静态审计红线，触发即拦截构建。
+   - **高内聚、低耦合的领域模块化拆分**：
+     - 按业务域组织 `Models/`、`Services/`、`Views/` 与 `IPABuilderTests/`；单个文件只承载单一清晰职责，禁止将多个无关迭代功能混写进按版本号命名的「大杂烩」文件。
+   - **源码注释「去流水账化」与专业文档风格**：
+     - 文件头与类型文档注释只阐述「组件职责、核心不变量、并发隔离模型与安全边界」，严禁在类型或方法旁堆砌 `// v1.2.0 新增`、`// v1.5.0 改造` 等流水账式版本号标签（版本演进统一由 Git Commit 与 `docs/release-notes/` 承载）。
+   - **Swift 6 严格并发、资源边界与零警告交付**：
+     - 纯数据模型与无状态计算/解析服务必须显式标注 `nonisolated` + `Sendable`；所有网络、子进程与文件 I/O 均须具备超时、取消与内存上限边界；严禁编译警告、死代码或调试遗留语句。
+   - **测试即规范（Domain-Driven Test Suites）**：
+     - 单元测试按业务域分文件组织，与主工程服务/模型一一对应；所有核心解析器、状态机、向后兼容 `Codable` 解码与高危回归缺陷都必须具备确定性、离线可复现的单元测试。
 
 ---
 

@@ -8,6 +8,45 @@ nonisolated struct BuildEngineCallbacks: Sendable {
 }
 
 nonisolated enum BuildEngine {
+    /// 仅解码导出校验需要的标识，兼容不同版本 Xcode 添加的其他元数据。
+    private nonisolated struct ApplicationInfo: Decodable {
+        let CFBundleIdentifier: String
+    }
+
+    /// 归档顶层标识必须取自应用属性，避免误读其他嵌套包。
+    private nonisolated struct ArchiveInfo: Decodable {
+        let ApplicationProperties: ApplicationInfo
+    }
+
+    /// 归档目录与实际应用必须同时属于当前工程，避免用另一份包沿用当前工程的分发配置。
+    /// - Parameters:
+    ///   - path: 源归档或复制后的工作目录。
+    ///   - expected: 当前 Scheme 解析出的主应用标识。
+    /// - Returns: 可展示的阻止原因，通过时返回空值。
+    static func archiveIssue(at path: String, expected: String) -> String? {
+        let root = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        func readInfo<Info: Decodable>(_ directory: URL, as type: Info.Type) -> Info? {
+            let file = directory.appendingPathComponent("Info.plist").resolvingSymlinksInPath()
+            guard file.path.hasPrefix(root.path + "/"),
+                  let attrs = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  attrs.isRegularFile == true, let size = attrs.fileSize, size <= 4 * 1024 * 1024,
+                  let data = try? Data(contentsOf: file) else { return nil }
+            return try? PropertyListDecoder().decode(type, from: data)
+        }
+        guard !expected.isEmpty else { return "无法确认当前工程的 Bundle ID，请重新扫描工程" }
+        guard let identifier = readInfo(root, as: ArchiveInfo.self)?.ApplicationProperties.CFBundleIdentifier, !identifier.isEmpty else {
+            return "无法读取归档 Info.plist 中的 Bundle ID，请选择有效的应用归档"
+        }
+        guard identifier == expected else { return "归档的 Bundle ID（\(identifier)）与当前工程（\(expected)）不一致，请切换工程或选择其他归档" }
+        let apps = root.appendingPathComponent("Products/Applications")
+        guard let children = try? FileManager.default.contentsOfDirectory(at: apps, includingPropertiesForKeys: nil),
+              case let bundles = children.filter({ $0.pathExtension == "app" }), bundles.count == 1,
+              let app = bundles.first, readInfo(app, as: ApplicationInfo.self)?.CFBundleIdentifier == expected else {
+            return "归档中的主应用缺失、存在多个主应用或 Bundle ID 与归档不一致"
+        }
+        return nil
+    }
+
     /// 执行完整的 5 阶段 iOS 打包流水线（支持混编前置校验、自动/手动证书签名、沙盒归档、分阶段耗时与结构化诊断）
     static func execute(
         request: BuildRequest,
@@ -54,7 +93,8 @@ nonisolated enum BuildEngine {
             dsymUploadOutcomes: [DSYMUploadOutcome] = [],
             timingTopTasks: [BuildTimingTaskEntry] = [],
             dartSymbolsPath: String? = nil,
-            iconBadged: Bool = false
+            iconBadged: Bool = false,
+            retainedArchivePath: String? = nil
         ) -> BuildRecord {
             let finalTimings = stageTracker.finish(finalStatus: status)
             rawCallbacks.onStageTimings?(finalTimings)
@@ -100,8 +140,15 @@ nonisolated enum BuildEngine {
                 dsymUploadOutcomes: dsymUploadOutcomes,
                 buildTimingTopTasks: timingTopTasks,
                 dartSymbolsPath: dartSymbolsPath,
-                iconBadged: iconBadged
+                environmentTag: request.environmentTag,
+                iconBadged: iconBadged,
+                retainedArchivePath: retainedArchivePath
             )
+        }
+
+        if let path = request.existingArchivePath,
+           let issue = archiveIssue(at: path, expected: request.bundleIdentifier) {
+            return finishRecord(status: .failed, errorSummary: issue)
         }
 
         // MARK: - Stage 1: 环境与依赖检查
@@ -351,149 +398,204 @@ nonisolated enum BuildEngine {
             emit(.success, "✅ 单元测试门禁校验通过")
         }
 
-        // MARK: - Stage 2: 编译归档 (xcodebuild archive)
-        callbacks.onStageChange(.archive, "正在执行 xcodebuild archive 编译源码...")
-        callbacks.onProgress(0.20)
+        // MARK: - Stage 2: 编译归档 (xcodebuild archive) 或复用已有 .xcarchive 免编译极速再导出
+        let enabledDSYMUploads = request.dsymUploadConfigs.filter { $0.isEnabled && $0.isConfigured }
+        var timingTopTasks: [BuildTimingTaskEntry] = []
+        let reusedExistingArchive: Bool
 
-        var archiveArgs: [String] = []
-        if let ws = request.workspacePath, !ws.isEmpty {
-            archiveArgs += ["-workspace", ws]
-        } else if let proj = request.xcodeprojPath, !proj.isEmpty {
-            archiveArgs += ["-project", proj]
+        if let existing = request.existingArchivePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty {
+            reusedExistingArchive = true
+            callbacks.onStageChange(.archive, "复用已有 .xcarchive（免编译极速再导出）...")
+            callbacks.onProgress(0.58)
+            emit(.info, "⚡ 复用已有归档：\(URL(fileURLWithPath: existing).lastPathComponent)，跳过源码编译直达封装与分发")
+            let cpRes = await ShellRunner.run(
+                executable: "/bin/cp",
+                arguments: ["-a", existing, archivePath]
+            )
+            guard cpRes.succeeded, fm.fileExists(atPath: archivePath) else {
+                emit(.error, "❌ 复制复用 .xcarchive 失败：\(cpRes.stderr)")
+                return finishRecord(status: .failed, errorSummary: "复用 .xcarchive 失败")
+            }
+            let appsDir = URL(fileURLWithPath: archivePath).appendingPathComponent("Products/Applications")
+            let appItems = (try? fm.contentsOfDirectory(atPath: appsDir.path))?.filter { $0.hasSuffix(".app") } ?? []
+            guard !appItems.isEmpty else {
+                emit(.error, "❌ 指定的 .xcarchive 中未找到 Products/Applications/*.app，归档已损坏或不是有效的 iOS 应用归档")
+                return finishRecord(status: .failed, errorSummary: "无效的 .xcarchive 归档")
+            }
+            callbacks.onProgress(0.66)
+            if let issue = archiveIssue(at: archivePath, expected: request.bundleIdentifier) {
+                return finishRecord(status: .failed, errorSummary: issue)
+            }
+            emit(.success, "✅ 已加载复用的 .xcarchive 归档")
         } else {
-            emit(.error, "❌ 缺少 .xcworkspace 或 .xcodeproj 路径")
-            return finishRecord(status: .failed, errorSummary: "缺少有效工程容器")
-        }
+            reusedExistingArchive = false
+            callbacks.onStageChange(.archive, "正在执行 xcodebuild archive 编译源码...")
+            callbacks.onProgress(0.20)
 
-        archiveArgs += [
-            "-scheme", request.scheme,
-            "-configuration", request.configuration,
-            "-destination", "generic/platform=iOS",
-            "-archivePath", archivePath,
-            "-showBuildTimingSummary"
-        ]
-        if let injectedBuild = injectedBuildNumber {
-            archiveArgs.append("CURRENT_PROJECT_VERSION=\(injectedBuild)")
-        }
-        if request.useIsolatedSPMCache {
-            let spmCacheDir = workTempDir.appendingPathComponent("IsolatedSPM").path
-            archiveArgs += ["-clonedSourcePackagesDirPath", spmCacheDir]
-            emit(.info, "📦 已启用隔离 SwiftPM 包缓存目录，规避与 Xcode IDE 的依赖锁冲突")
-        }
+            var archiveArgs: [String] = []
+            if let ws = request.workspacePath, !ws.isEmpty {
+                archiveArgs += ["-workspace", ws]
+            } else if let proj = request.xcodeprojPath, !proj.isEmpty {
+                archiveArgs += ["-project", proj]
+            } else {
+                emit(.error, "❌ 缺少 .xcworkspace 或 .xcodeproj 路径")
+                return finishRecord(status: .failed, errorSummary: "缺少有效工程容器")
+            }
 
-        // 签名模式参数注入：支持无 Apple 账号登录的手动证书与描述文件签名（并安全兼容含 App Extensions 的多 Target 工程）
-        let isManualSigning = request.signingMode == .manual
-        if isManualSigning {
-            if !request.hasExtensionTargets {
-                archiveArgs.append("CODE_SIGN_STYLE=Manual")
-                if !request.manualSigningIdentityName.isEmpty {
-                    archiveArgs.append("CODE_SIGN_IDENTITY=\(request.manualSigningIdentityName)")
-                }
-                if let profile = request.manualProfile {
-                    archiveArgs.append("PROVISIONING_PROFILE_SPECIFIER=\(profile.name)")
-                    if !profile.teamID.isEmpty {
+            archiveArgs += [
+                "-scheme", request.scheme,
+                "-configuration", request.configuration,
+                "-destination", "generic/platform=iOS",
+                "-archivePath", archivePath,
+                "-showBuildTimingSummary"
+            ]
+            if let injectedBuild = injectedBuildNumber {
+                archiveArgs.append("CURRENT_PROJECT_VERSION=\(injectedBuild)")
+            }
+            if request.injectDisableUserScriptSandboxing {
+                archiveArgs.append("ENABLE_USER_SCRIPT_SANDBOXING=NO")
+                emit(.info, "🛡️ 已临时注入 ENABLE_USER_SCRIPT_SANDBOXING=NO（零源码修改，绕过脚本沙盒拦截）")
+            }
+            if request.useIsolatedSPMCache {
+                let spmCacheDir = workTempDir.appendingPathComponent("IsolatedSPM").path
+                archiveArgs += ["-clonedSourcePackagesDirPath", spmCacheDir]
+                emit(.info, "📦 已启用隔离 SwiftPM 包缓存目录，规避与 Xcode IDE 的依赖锁冲突")
+            }
+
+            // 签名模式参数注入：支持无 Apple 账号登录的手动证书与描述文件签名（并安全兼容含 App Extensions 的多 Target 工程）
+            let isManualSigning = request.signingMode == .manual
+            if isManualSigning {
+                if !request.hasExtensionTargets {
+                    archiveArgs.append("CODE_SIGN_STYLE=Manual")
+                    if !request.manualSigningIdentityName.isEmpty {
+                        archiveArgs.append("CODE_SIGN_IDENTITY=\(request.manualSigningIdentityName)")
+                    }
+                    if let profile = request.manualProfile {
+                        archiveArgs.append("PROVISIONING_PROFILE_SPECIFIER=\(profile.name)")
+                        if !profile.teamID.isEmpty {
+                            archiveArgs.append("DEVELOPMENT_TEAM=\(profile.teamID)")
+                        }
+                        emit(.info, "🔐 使用手动签名：证书「\(request.manualSigningIdentityName)」+ 描述文件「\(profile.name)」")
+                    }
+                } else {
+                    if !request.manualSigningIdentityName.isEmpty {
+                        archiveArgs.append("CODE_SIGN_IDENTITY=\(request.manualSigningIdentityName)")
+                    }
+                    if let profile = request.manualProfile, !profile.teamID.isEmpty {
                         archiveArgs.append("DEVELOPMENT_TEAM=\(profile.teamID)")
                     }
-                    emit(.info, "🔐 使用手动签名：证书「\(request.manualSigningIdentityName)」+ 描述文件「\(profile.name)」")
+                    emit(.info, "🔐 多 Target 工程手动签名：Archive 保留各 Target 自身配置，Export 阶段按 Bundle ID 精准映射主 App 与 \(request.extensionManualProfiles.count) 个扩展描述文件")
                 }
             } else {
-                if !request.manualSigningIdentityName.isEmpty {
-                    archiveArgs.append("CODE_SIGN_IDENTITY=\(request.manualSigningIdentityName)")
+                if request.signingMode == .automatic {
+                    archiveArgs.append("CODE_SIGN_STYLE=Automatic")
                 }
-                if let profile = request.manualProfile, !profile.teamID.isEmpty {
-                    archiveArgs.append("DEVELOPMENT_TEAM=\(profile.teamID)")
-                }
-                emit(.info, "🔐 多 Target 工程手动签名：Archive 保留各 Target 自身配置，Export 阶段按 Bundle ID 精准映射主 App 与 \(request.extensionManualProfiles.count) 个扩展描述文件")
-            }
-        } else {
-            if request.signingMode == .automatic {
-                archiveArgs.append("CODE_SIGN_STYLE=Automatic")
-            }
-            if request.allowProvisioningUpdates {
-                archiveArgs.append("-allowProvisioningUpdates")
-            }
-        }
-
-        for token in parseExtraArgs(request.extraXcodebuildArgs) where !archiveArgs.contains(token) {
-            archiveArgs.append(token)
-        }
-
-        // 若勾选了 dSYM 自动上传，确保 Debug/自定义 Configuration 也强制生成 .dSYM 符号表
-        let enabledDSYMUploads = request.dsymUploadConfigs.filter { $0.isEnabled && $0.isConfigured }
-        if (request.forceDwarfWithDSYM || !enabledDSYMUploads.isEmpty),
-           !archiveArgs.contains(where: { $0.hasPrefix("DEBUG_INFORMATION_FORMAT=") }) {
-            archiveArgs.append("DEBUG_INFORMATION_FORMAT=dwarf-with-dsym")
-            emit(.info, "🧩 已启用 dSYM 自动上传：本次编译自动注入 DEBUG_INFORMATION_FORMAT=dwarf-with-dsym")
-        }
-
-        if request.cleanBeforeBuild || didRepairPods {
-            archiveArgs.append("clean")
-        }
-        archiveArgs.append("archive")
-
-        let progressTracker = ArchiveProgressTracker(onUpdate: { progress, subtitle in
-            callbacks.onProgress(progress)
-            if let subtitle {
-                callbacks.onStageChange(.archive, subtitle)
-            }
-        })
-
-        emit(.command, "$ xcodebuild \(archiveArgs.joined(separator: " "))")
-        var archiveRes = await ShellRunner.stream(
-            executable: "/usr/bin/xcodebuild",
-            arguments: archiveArgs,
-            workingDirectory: request.iosProjectDirectory,
-            extraEnv: buildEnv,
-            cancellationBox: cancellationBox
-        ) { line, isErr in
-            progressTracker.observe(line: line)
-            emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
-        }
-
-        // 自愈容错：若与正在打开的 Xcode IDE 发生 DerivedData 锁冲突，自动使用隔离 DerivedData 目录重试一次
-        if !cancellationBox.isCancelled && !archiveRes.succeeded {
-            let lowerOut = archiveRes.combinedOutput.lowercased()
-            let isDerivedDataConflict = lowerOut.contains("database is locked")
-                || lowerOut.contains("invalid reuse after initialization failure")
-                || lowerOut.contains("build.db")
-            if isDerivedDataConflict && !archiveArgs.contains("-derivedDataPath") {
-                let isolatedDD = workTempDir.appendingPathComponent("IsolatedDerivedData").path
-                var retryArgs = archiveArgs
-                if let archiveIdx = retryArgs.lastIndex(of: "archive") {
-                    retryArgs.insert(contentsOf: ["-derivedDataPath", isolatedDD], at: archiveIdx)
-                } else {
-                    retryArgs += ["-derivedDataPath", isolatedDD]
-                }
-                callbacks.onStageChange(.archive, "检测到 DerivedData 占用，已自动切换隔离目录重试编译...")
-                emit(.warning, "⚠️ 检测到 Xcode IDE 正在占用共享 DerivedData，自动切换至隔离目录重试编译...")
-                emit(.command, "$ xcodebuild \(retryArgs.joined(separator: " "))")
-                archiveRes = await ShellRunner.stream(
-                    executable: "/usr/bin/xcodebuild",
-                    arguments: retryArgs,
-                    workingDirectory: request.iosProjectDirectory,
-                    extraEnv: buildEnv,
-                    cancellationBox: cancellationBox
-                ) { line, isErr in
-                    progressTracker.observe(line: line)
-                    emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
+                if request.allowProvisioningUpdates {
+                    archiveArgs.append("-allowProvisioningUpdates")
                 }
             }
+
+            for token in parseExtraArgs(request.extraXcodebuildArgs) where !archiveArgs.contains(token) {
+                archiveArgs.append(token)
+            }
+
+            // 若勾选了 dSYM 自动上传，确保 Debug/自定义 Configuration 也强制生成 .dSYM 符号表
+            if (request.forceDwarfWithDSYM || !enabledDSYMUploads.isEmpty),
+               !archiveArgs.contains(where: { $0.hasPrefix("DEBUG_INFORMATION_FORMAT=") }) {
+                archiveArgs.append("DEBUG_INFORMATION_FORMAT=dwarf-with-dsym")
+                emit(.info, "🧩 已启用 dSYM 自动上传：本次编译自动注入 DEBUG_INFORMATION_FORMAT=dwarf-with-dsym")
+            }
+
+            if request.cleanBeforeBuild || didRepairPods {
+                archiveArgs.append("clean")
+            }
+            archiveArgs.append("archive")
+
+            let progressTracker = ArchiveProgressTracker(onUpdate: { progress, subtitle in
+                callbacks.onProgress(progress)
+                if let subtitle {
+                    callbacks.onStageChange(.archive, subtitle)
+                }
+            })
+
+            emit(.command, "$ xcodebuild \(archiveArgs.joined(separator: " "))")
+            var archiveRes = await ShellRunner.stream(
+                executable: "/usr/bin/xcodebuild",
+                arguments: archiveArgs,
+                workingDirectory: request.iosProjectDirectory,
+                extraEnv: buildEnv,
+                cancellationBox: cancellationBox
+            ) { line, isErr in
+                progressTracker.observe(line: line)
+                emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
+            }
+
+            // 自愈容错：若与正在打开的 Xcode IDE 发生 DerivedData 锁冲突，自动使用隔离 DerivedData 目录重试一次
+            if !cancellationBox.isCancelled && !archiveRes.succeeded {
+                let lowerOut = archiveRes.combinedOutput.lowercased()
+                let isDerivedDataConflict = lowerOut.contains("database is locked")
+                    || lowerOut.contains("invalid reuse after initialization failure")
+                    || lowerOut.contains("build.db")
+                if isDerivedDataConflict && !archiveArgs.contains("-derivedDataPath") {
+                    let isolatedDD = workTempDir.appendingPathComponent("IsolatedDerivedData").path
+                    var retryArgs = archiveArgs
+                    if let archiveIdx = retryArgs.lastIndex(of: "archive") {
+                        retryArgs.insert(contentsOf: ["-derivedDataPath", isolatedDD], at: archiveIdx)
+                    } else {
+                        retryArgs += ["-derivedDataPath", isolatedDD]
+                    }
+                    callbacks.onStageChange(.archive, "检测到 DerivedData 占用，已自动切换隔离目录重试编译...")
+                    emit(.warning, "⚠️ 检测到 Xcode IDE 正在占用共享 DerivedData，自动切换至隔离目录重试编译...")
+                    emit(.command, "$ xcodebuild \(retryArgs.joined(separator: " "))")
+                    archiveRes = await ShellRunner.stream(
+                        executable: "/usr/bin/xcodebuild",
+                        arguments: retryArgs,
+                        workingDirectory: request.iosProjectDirectory,
+                        extraEnv: buildEnv,
+                        cancellationBox: cancellationBox
+                    ) { line, isErr in
+                        progressTracker.observe(line: line)
+                        emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
+                    }
+                }
+            }
+
+            if cancellationBox.isCancelled {
+                emit(.warning, "🛑 打包任务已被用户取消")
+                return finishRecord(status: .cancelled, errorSummary: "用户已取消编译任务")
+            }
+
+            timingTopTasks = BuildGovernanceService.parseBuildTimingSummary(logText: archiveRes.combinedOutput)
+
+            guard archiveRes.succeeded, fm.fileExists(atPath: archivePath) else {
+                let summary = collectedErrors.summary() ?? "xcodebuild archive 编译失败 (exit=\(archiveRes.exitCode))"
+                emit(.error, "❌ Archive 编译归档失败：\(summary)")
+                return finishRecord(status: .failed, errorSummary: summary, timingTopTasks: timingTopTasks)
+            }
+            callbacks.onProgress(0.66)
+            emit(.success, "✅ Archive 编译归档成功")
         }
 
-        if cancellationBox.isCancelled {
-            emit(.warning, "🛑 打包任务已被用户取消")
-            return finishRecord(status: .cancelled, errorSummary: "用户已取消编译任务")
+        // 可选保留单份最新 .xcarchive（每个工程仅保留 1 份，防止磁盘膨胀）
+        var savedRetainedArchivePath: String? = reusedExistingArchive ? request.existingArchivePath : nil
+        if request.retainLatestXCArchive && !reusedExistingArchive {
+            let retainedDir = URL(fileURLWithPath: request.managedVaultDirectory)
+                .appendingPathComponent("RetainedArchives", isDirectory: true)
+            let destArchiveURL = retainedDir.appendingPathComponent("Latest.xcarchive")
+            try? fm.createDirectory(at: retainedDir, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: destArchiveURL.path) {
+                try? fm.removeItem(at: destArchiveURL)
+            }
+            let cpKeep = await ShellRunner.run(
+                executable: "/bin/cp",
+                arguments: ["-a", archivePath, destArchiveURL.path]
+            )
+            if cpKeep.succeeded && fm.fileExists(atPath: destArchiveURL.path) {
+                savedRetainedArchivePath = destArchiveURL.path
+                emit(.info, "🗂️ 已保留本次 .xcarchive（后续可 15 秒免编译换渠道导出，每个工程仅留最新 1 份）")
+            }
         }
-
-        let timingTopTasks = BuildGovernanceService.parseBuildTimingSummary(logText: archiveRes.combinedOutput)
-
-        guard archiveRes.succeeded, fm.fileExists(atPath: archivePath) else {
-            let summary = collectedErrors.summary() ?? "xcodebuild archive 编译失败 (exit=\(archiveRes.exitCode))"
-            emit(.error, "❌ Archive 编译归档失败：\(summary)")
-            return finishRecord(status: .failed, errorSummary: summary, timingTopTasks: timingTopTasks)
-        }
-        callbacks.onProgress(0.66)
-        emit(.success, "✅ Archive 编译归档成功")
 
         // 零源码触碰后处理：回读校验注入 Build 号 + 可选非 TestFlight 动态图标角标水印
         var didStampIconBadge = false
@@ -599,7 +701,7 @@ nonisolated enum BuildEngine {
                 "-exportPath", exportOutputDir.path,
                 "-exportOptionsPlist", exportOptionsURL.path
             ]
-            if !isManualSigning && request.allowProvisioningUpdates {
+            if request.signingMode != .manual && request.allowProvisioningUpdates {
                 exportArgs.append("-allowProvisioningUpdates")
             }
 
@@ -879,7 +981,8 @@ nonisolated enum BuildEngine {
             dsymUploadOutcomes: dsymUploadOutcomes,
             timingTopTasks: timingTopTasks,
             dartSymbolsPath: archivedDartSymbolsPath,
-            iconBadged: didStampIconBadge
+            iconBadged: didStampIconBadge,
+            retainedArchivePath: savedRetainedArchivePath
         )
     }
 

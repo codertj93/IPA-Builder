@@ -508,7 +508,7 @@ struct PreBuildGitAlertSheet: View {
                 if !currentStatus.needsPreBuildAttention {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
-                        Text("远端最新代码已同步且工作区干净，可以直接开始打包！")
+                        Text("工作区干净且已与远端同步，可开始构建。")
                             .font(AppFont.bodyMedium)
                             .foregroundStyle(.green)
                     }
@@ -548,7 +548,8 @@ struct PreBuildGitAlertSheet: View {
                     let pid = context.projectID
                     store.pendingPreBuildGitAlert = nil
                     dismiss()
-                    store.requestStartBuild(for: pid, bypassWarnings: true)
+                    // 跳过已确认的 Git 提醒，但仍执行 TestFlight Build 号冲突预检（非 TestFlight 渠道会直接启动打包）
+                    store.runASCPreBuildCheckAndStart(for: pid)
                 } label: {
                     Label(
                         currentStatus.needsPreBuildAttention ? "仍按当前本地代码继续打包" : "立即开始打包",

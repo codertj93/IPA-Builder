@@ -24,7 +24,7 @@ struct TeamSigningVaultSheet: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("团队加密签名资产包（.ipabuilder-vault）")
                         .font(AppFont.sectionTitle)
-                    Text("采用 AES-256-GCM + 100,000 次加盐密钥派生，新成员 10 秒配齐描述文件与签名环境")
+                    Text("采用 AES-256-GCM 与 100,000 次加盐密钥派生，帮助团队成员快速同步描述文件与签名环境")
                         .font(AppFont.captionRegular)
                         .foregroundStyle(.secondary)
                 }
@@ -84,7 +84,7 @@ struct TeamSigningVaultSheet: View {
                     selectedProfileIDs = Set(store.localProvisioningProfiles.filter { !$0.isExpired }.map(\.uuid))
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .controlSize(.small)
             }
 
             ScrollView {
@@ -122,7 +122,7 @@ struct TeamSigningVaultSheet: View {
                     chooseP12Files()
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .controlSize(.small)
             }
 
             HStack(spacing: 10) {

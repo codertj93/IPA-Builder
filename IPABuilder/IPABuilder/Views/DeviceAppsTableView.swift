@@ -30,6 +30,7 @@ struct DeviceAppsTableView: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.clipsToBounds = true
         scrollView.contentInsets = NSEdgeInsets(top: 8, left: 0, bottom: 8, right: 0)
 
         let tableView = NSTableView()

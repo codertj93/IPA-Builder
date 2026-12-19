@@ -5,7 +5,7 @@ import ImageIO
 import AppKit
 @testable import IPABuilder
 
-final class V12BuildGovernanceTests: XCTestCase {
+final class BuildGovernanceTests: XCTestCase {
     func testBuildTimingSummaryParserExtractsAndSortsTopTasks() {
         let sampleLog = """
         Build Timing Summary

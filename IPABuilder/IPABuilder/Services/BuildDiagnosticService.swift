@@ -64,9 +64,10 @@ nonisolated enum BuildDiagnosticService {
             appendUnique(BuildDiagnosticItem(
                 category: .sandbox,
                 title: "Xcode 脚本沙盒拦截（ENABLE_USER_SCRIPT_SANDBOXING）",
-                suggestion: "Xcode 15+ 默认开启用户脚本沙盒常导致 CocoaPods 脚本报错。请在工程 Build Settings 将 User Script Sandboxing 设为 NO。",
+                suggestion: "Xcode 15+ 默认开启用户脚本沙盒常导致 CocoaPods 脚本报错。可直接点击下方「临时关闭脚本沙盒并重试」（零源码修改），或在工程 Build Settings 关闭。",
                 rawDetail: firstMatchingLine(in: combined, containingAny: ["sandbox:"]),
-                quickAction: .openInXcode
+                quickAction: .openInXcode,
+                suggestDisableUserScriptSandboxingRetry: true
             ))
         }
 
@@ -96,8 +97,9 @@ nonisolated enum BuildDiagnosticService {
             appendUnique(BuildDiagnosticItem(
                 category: .signing,
                 title: "macOS 登录钥匙串已锁定，无法访问签名私钥",
-                suggestion: "打开「钥匙串访问」解锁登录钥匙串（或执行 security unlock-keychain），并允许 codesign 访问对应证书私钥。",
-                rawDetail: firstMatchingLine(in: combined, containingAny: ["user interaction is not allowed"])
+                suggestion: "点击下方「打开钥匙串访问」解锁登录钥匙串（或执行 security unlock-keychain），并允许 codesign 访问对应证书私钥。",
+                rawDetail: firstMatchingLine(in: combined, containingAny: ["user interaction is not allowed"]),
+                suggestUnlockKeychain: true
             ))
         }
 
@@ -174,13 +176,17 @@ nonisolated enum BuildDiagnosticService {
             ))
         }
 
-        if lower.contains("could not resolve package dependencies") || lower.contains("package resolution failed") {
+        if lower.contains("could not resolve package dependencies")
+            || lower.contains("package resolution failed")
+            || (lower.contains("swiftpm") && (lower.contains("checksum mismatch") || lower.contains("package manifest")))
+            || lower.contains("failed retrieving the 'swiftpm'") {
             appendUnique(BuildDiagnosticItem(
                 category: .dependency,
                 title: "Swift Package Manager（SPM）依赖解析失败",
-                suggestion: "检查网络与 Git SSH 凭证，或在 Xcode 中执行 File -> Packages -> Resolve Package Versions。",
-                rawDetail: firstMatchingLine(in: combined, containingAny: ["package dependencies", "package resolution"]),
-                quickAction: .openInXcode
+                suggestion: "可尝试点击下方「隔离 SPM 缓存并重试」规避 Xcode 依赖锁冲突，或检查网络与 Git SSH 凭证。",
+                rawDetail: firstMatchingLine(in: combined, containingAny: ["package dependencies", "package resolution", "package manifest", "checksum mismatch"]),
+                quickAction: .openInXcode,
+                suggestIsolatedSPMRetry: true
             ))
         }
 

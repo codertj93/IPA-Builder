@@ -106,7 +106,7 @@ struct BuildDiagnosticsPanel: View {
                         .font(AppFont.caption)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .controlSize(.small)
             }
 
             if diagnostics.isEmpty {
@@ -219,6 +219,41 @@ struct BuildDiagnosticsPanel: View {
                         .controlSize(.small)
                     }
 
+                    if item.suggestDisableUserScriptSandboxingRetry {
+                        Button {
+                            store.retryWithDisabledScriptSandboxing(for: project.id)
+                        } label: {
+                            Label("临时关闭脚本沙盒并重试", systemImage: "shield.slash.fill")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(store.isBuilding)
+                    }
+
+                    if item.suggestIsolatedSPMRetry {
+                        Button {
+                            store.retryWithIsolatedSPMCache(for: project.id)
+                        } label: {
+                            Label("隔离 SPM 缓存并重试", systemImage: "shippingbox.and.arrow.backward.fill")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(store.isBuilding)
+                    }
+
+                    if item.suggestUnlockKeychain {
+                        Button {
+                            store.openKeychainAccessApp()
+                        } label: {
+                            Label("打开钥匙串访问", systemImage: "key.fill")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+
                     if item.suggestCleanRetry {
                         Button {
                             store.cleanAndRetryBuild(for: project.id)
@@ -249,6 +284,9 @@ struct BuildDiagnosticsPanel: View {
     private func hasActions(_ item: BuildDiagnosticItem) -> Bool {
         (item.sourceFilePath?.isEmpty == false)
             || item.suggestIncrementBuildRetry
+            || item.suggestDisableUserScriptSandboxingRetry
+            || item.suggestIsolatedSPMRetry
+            || item.suggestUnlockKeychain
             || item.quickAction != nil
             || item.suggestOpenSigningAssets
             || item.suggestCleanRetry

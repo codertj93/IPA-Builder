@@ -965,6 +965,14 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
     var deepLinkTemplates: [ProjectDeepLinkTemplate] = []
     var preSubmissionChecklistIDs: [String] = []
 
+    // 工程级归档与调试扩展字段（全量向下兼容 decodeIfPresent）
+    /// 保留最近 1 份 .xcarchive 供 15 秒换渠道极速再导出（默认关闭防占盘）
+    var retainLatestXCArchive: Bool = false
+    /// 自愈引擎记住的工程级非破坏脚本沙盒覆写偏好（仅编译命令行传参，不修改源码）
+    var injectDisableUserScriptSandboxing: Bool = false
+    /// 抓包联调工作台「仅当前工程」自定义关注域名列表
+    var customCaptureDomains: [String] = []
+
     var displayTitle: String {
         lastScan?.effectiveDisplayName ?? URL(fileURLWithPath: rootPath).lastPathComponent
     }
@@ -981,6 +989,7 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         case workbenchMode, environmentTag, buildIncrementStrategy, preferredXcodeDeveloperDir, iconBadge
         case flutterFlavor, flutterDartDefineFile, flutterObfuscate, runUnitTestsBeforeBuild, useIsolatedSPMCache
         case deepLinkTemplates, preSubmissionChecklistIDs
+        case retainLatestXCArchive, injectDisableUserScriptSandboxing, customCaptureDomains
     }
 
     init(id: UUID = UUID(), rootPath: String, addedAt: Date = Date(), lastScan: ProjectScanResult? = nil) {
@@ -1043,6 +1052,9 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         useIsolatedSPMCache = try c.decodeIfPresent(Bool.self, forKey: .useIsolatedSPMCache) ?? false
         deepLinkTemplates = try c.decodeIfPresent([ProjectDeepLinkTemplate].self, forKey: .deepLinkTemplates) ?? []
         preSubmissionChecklistIDs = try c.decodeIfPresent([String].self, forKey: .preSubmissionChecklistIDs) ?? []
+        retainLatestXCArchive = try c.decodeIfPresent(Bool.self, forKey: .retainLatestXCArchive) ?? false
+        injectDisableUserScriptSandboxing = try c.decodeIfPresent(Bool.self, forKey: .injectDisableUserScriptSandboxing) ?? false
+        customCaptureDomains = try c.decodeIfPresent([String].self, forKey: .customCaptureDomains) ?? []
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1088,6 +1100,9 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         try c.encode(useIsolatedSPMCache, forKey: .useIsolatedSPMCache)
         try c.encode(deepLinkTemplates, forKey: .deepLinkTemplates)
         try c.encode(preSubmissionChecklistIDs, forKey: .preSubmissionChecklistIDs)
+        try c.encode(retainLatestXCArchive, forKey: .retainLatestXCArchive)
+        try c.encode(injectDisableUserScriptSandboxing, forKey: .injectDisableUserScriptSandboxing)
+        try c.encode(customCaptureDomains, forKey: .customCaptureDomains)
     }
 }
 

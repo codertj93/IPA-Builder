@@ -129,7 +129,7 @@ struct DistributionAndBotsView: View {
                                         }
                                     }
                                     if scannedProjects.isEmpty && !supportsGlobal {
-                                        Button("请先导入 iOS 工程...") {
+                                        Button("导入 iOS 工程…") {
                                             store.presentAddProjectPanel()
                                         }
                                     }
@@ -477,11 +477,11 @@ struct DistributionAndBotsView: View {
                             .foregroundStyle(.secondary)
                         Text("尚未配置分发渠道")
                             .font(AppFont.sectionTitle)
-                        Text("支持蒲公英、fir.im、TestFlight 与自定义企业分发服务器")
+                        Text("支持蒲公英、fir.im、TestFlight\n与自定义企业分发服务器")
                             .font(AppFont.secondary)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                            .padding(.horizontal, 18)
+                            .padding(.horizontal, 14)
                         HStack(spacing: 8) {
                             Button("添加蒲公英") {
                                 let created = store.addDistributionProfile(platform: .pgyer)
@@ -610,7 +610,7 @@ struct DistributionAndBotsView: View {
 
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 13) {
                     GridRow {
-                        Text("配置名称").frame(width: 124, alignment: .leading)
+                        Text("配置名称").frame(width: AppSpacing.formLabelWidth, alignment: .leading)
                         TextField("例如：蒲公英内测通道", text: strBinding(\.name))
                             .textFieldStyle(.roundedBorder)
                     }
@@ -814,6 +814,22 @@ struct DistributionAndBotsView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
+                    }
+                }
+
+                if current.platform == .testFlight {
+                    let liveCreds = ASCCredentials(
+                        keyID: draftDistribution?.ascKeyID ?? current.ascKeyID,
+                        issuerID: draftDistribution?.ascIssuerID ?? current.ascIssuerID,
+                        p8KeyPath: draftDistribution?.ascP8FilePath ?? current.ascP8FilePath
+                    )
+                    if liveCreds.isValid {
+                        ASCTestFlightCockpitView(
+                            store: store,
+                            credentials: liveCreds,
+                            defaultBundleID: project?.lastScan?.bundleIdentifier ?? "",
+                            defaultBetaGroupsText: draftDistribution?.ascDefaultBetaGroupName ?? current.ascDefaultBetaGroupName
+                        )
                     }
                 }
 
@@ -1064,7 +1080,7 @@ struct DistributionAndBotsView: View {
 
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 13) {
                     GridRow {
-                        Text("机器人名称").frame(width: 118, alignment: .leading)
+                        Text("机器人名称").frame(width: AppSpacing.formLabelWidth, alignment: .leading)
                         TextField("例如：iOS 测试群飞书机器人", text: strBinding(\.name))
                             .textFieldStyle(.roundedBorder)
                     }
@@ -1413,7 +1429,7 @@ struct DistributionAndBotsView: View {
 
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
                     GridRow {
-                        Text("方案名称").frame(width: 118, alignment: .leading)
+                        Text("方案名称").frame(width: AppSpacing.formLabelWidth, alignment: .leading)
                         TextField("例如：甲方客户验收邮件组", text: strBinding(\.name))
                             .textFieldStyle(.roundedBorder)
                     }
@@ -1791,7 +1807,7 @@ struct DistributionAndBotsView: View {
 
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 13) {
                     GridRow {
-                        Text("配置名称").frame(width: 126, alignment: .leading)
+                        Text("配置名称").frame(width: AppSpacing.formLabelWidth, alignment: .leading)
                         TextField("例如：生产环境 Bugly / 正式服 Sentry", text: strBinding(\.name))
                             .textFieldStyle(.roundedBorder)
                     }
@@ -1836,7 +1852,7 @@ struct DistributionAndBotsView: View {
                                     TextField("选择 buglyqq-upload-symbol.jar", text: strBinding(\.buglyJarPath))
                                         .textFieldStyle(.roundedBorder)
                                         .font(AppFont.mono)
-                                    Button("选择文件...") {
+                                    Button("选择文件…") {
                                         if let path = chooseSingleFile(title: "选择 buglyqq-upload-symbol.jar") {
                                             draftDSYM?.buglyJarPath = path
                                         }
@@ -1855,7 +1871,7 @@ struct DistributionAndBotsView: View {
                                     TextField("留空则自动探测当前工程中的 GoogleService-Info.plist", text: strBinding(\.firebaseGoogleServicePlistPath))
                                         .textFieldStyle(.roundedBorder)
                                         .font(AppFont.mono)
-                                    Button("选择文件...") {
+                                    Button("选择文件…") {
                                         if let path = chooseSingleFile(title: "选择 GoogleService-Info.plist") {
                                             draftDSYM?.firebaseGoogleServicePlistPath = path
                                             if let extractedBid = DSYMUploadConfig.extractBundleID(fromGoogleServicePlistPath: path) {
@@ -1887,7 +1903,7 @@ struct DistributionAndBotsView: View {
                                     TextField("留空则自动探测 Pods/FirebaseCrashlytics/upload-symbols", text: strBinding(\.firebaseUploadSymbolsPath))
                                         .textFieldStyle(.roundedBorder)
                                         .font(AppFont.mono)
-                                    Button("选择工具...") {
+                                    Button("选择工具…") {
                                         if let path = chooseSingleFile(title: "选择 Firebase upload-symbols 可执行文件") {
                                             draftDSYM?.firebaseUploadSymbolsPath = path
                                         }
@@ -1933,7 +1949,7 @@ struct DistributionAndBotsView: View {
                         }
                         GridRow {
                             Text("服务器 URL（可选）")
-                            TextField("私有化部署地址，例如 https://sentry.example.com（官方云留空）", text: strBinding(\.sentryServerURL))
+                            TextField("私有部署地址（官方云留空）", text: strBinding(\.sentryServerURL))
                                 .textFieldStyle(.roundedBorder)
                                 .font(AppFont.mono)
                         }
@@ -2154,10 +2170,10 @@ struct DistributionAndBotsView: View {
                         case .externalBundle(let extBid):
                             return "未导入本机工程 · \(extBid)"
                         case .unassigned:
-                            return "请选择关联的 iOS 工程..."
+                            return "请选择关联的 iOS 工程…"
                         }
                     },
-                    placeholder: "请选择关联的 iOS 工程..."
+                    placeholder: "请选择关联的 iOS 工程…"
                 )
             }
 

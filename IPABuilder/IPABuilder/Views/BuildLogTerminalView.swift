@@ -26,6 +26,7 @@ struct BuildLogTerminalView: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.clipsToBounds = true
         scrollView.contentInsets = NSEdgeInsets(top: 10, left: 0, bottom: 10, right: 0)
         scrollView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         scrollView.setContentHuggingPriority(.defaultLow, for: .horizontal)

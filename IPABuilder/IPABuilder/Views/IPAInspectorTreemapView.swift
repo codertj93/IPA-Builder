@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// v1.2.0 体积 X 光视图：原生 Canvas 矩形树图（Treemap）+ Assets.car 穿透 + SHA-256 重复资源扫描
+/// 包体构成分析视图：原生 Canvas 矩形树图（Treemap）+ Assets.car 穿透 + SHA-256 重复资源扫描
 struct IPAInspectorTreemapView: View {
     let result: IPAInspectionResult
     @Environment(\.colorScheme) private var colorScheme

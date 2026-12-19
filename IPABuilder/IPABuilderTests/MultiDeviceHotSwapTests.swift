@@ -1,7 +1,7 @@
 import XCTest
 @testable import IPABuilder
 
-final class V13DeviceReplacementAndMultiDeviceTests: XCTestCase {
+final class MultiDeviceHotSwapTests: XCTestCase {
     @MainActor
     func testPrimaryDeviceFallsBackToOnlineDeviceWhenSelectedDeviceIsOffline() {
         let hub = DeviceHubStore()

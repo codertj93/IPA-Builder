@@ -209,7 +209,7 @@ struct SigningAssetsView: View {
                     Spacer(minLength: 8)
 
                     AppGlassSearchField(
-                        placeholder: activeSection == 0 ? "搜索名称、Bundle ID 或 UUID..." : "搜索证书名称或 SHA-1...",
+                        placeholder: activeSection == 0 ? "搜索名称、Bundle ID 或 UUID…" : "搜索证书名称或 SHA-1…",
                         text: $searchText
                     )
                     .frame(minWidth: 180, maxWidth: 270)
@@ -247,7 +247,7 @@ struct SigningAssetsView: View {
             TeamSigningVaultSheet(store: store)
         }
         .confirmationDialog(
-            "一键清理所有已过期描述文件？",
+            "清理所有已过期的描述文件？",
             isPresented: $showCleanupExpiredConfirm
         ) {
             Button("彻底删除 \(store.expiredProvisioningProfiles.count) 个过期文件", role: .destructive) {

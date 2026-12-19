@@ -112,6 +112,20 @@ struct CommandPaletteSheet: View {
 
         // 4. 全局工具与外观
         list.append(PaletteCommand(
+            id: "act-network-debugger",
+            title: "打开真机网络抓包与本地 Mock 工作台",
+            subtitle: store.networkCapture.isRunning
+                ? "本地代理运行中：\(store.networkCapture.activeIPAddress):\(store.networkCapture.listenPort)（已抓 \(store.networkCapture.totalCapturedCount) 条）"
+                : "免 USB 局域网 HTTPS 抓包、JSON 检查、重放请求与接口本地 Mock",
+            icon: "antenna.radiowaves.left.and.right",
+            tint: .purple,
+            keywords: "network proxy capture mock charles抓包 网络 代理 联调 mock",
+            action: {
+                store.openNetworkDebugger()
+            }
+        ))
+
+        list.append(PaletteCommand(
             id: "act-device-hub",
             title: "打开真机工作台",
             subtitle: store.deviceHub.availableDevices.isEmpty

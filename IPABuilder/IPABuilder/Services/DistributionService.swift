@@ -102,7 +102,7 @@ nonisolated enum DistributionService {
         tokenReq.httpBody = formURLEncoded(formPairs).data(using: .utf8)
 
         do {
-            let (tokenData, _) = try await URLSession.shared.data(for: tokenReq)
+            let (tokenData, _) = try await BusinessNetwork.session.data(for: tokenReq)
             guard let json = try JSONSerialization.jsonObject(with: tokenData) as? [String: Any] else {
                 return DistributionOutcome(profileName: profile.name, platform: .pgyer, succeeded: false, message: "无法解析蒲公英凭证响应")
             }
@@ -149,7 +149,7 @@ nonisolated enum DistributionService {
                     URLQueryItem(name: "buildKey", value: uploadKey)
                 ]
                 guard let pollURL = comps.url else { continue }
-                let (infoData, _) = try await URLSession.shared.data(from: pollURL)
+                let (infoData, _) = try await BusinessNetwork.session.data(from: pollURL)
                 if let infoJson = try? JSONSerialization.jsonObject(with: infoData) as? [String: Any],
                    let infoCode = infoJson["code"] as? Int {
                     if infoCode == 0, let buildData = infoJson["data"] as? [String: Any] {
@@ -225,7 +225,7 @@ nonisolated enum DistributionService {
         certReq.httpBody = try? JSONSerialization.data(withJSONObject: certPayload)
 
         do {
-            let (certData, _) = try await URLSession.shared.data(for: certReq)
+            let (certData, _) = try await BusinessNetwork.session.data(for: certReq)
             guard let json = try JSONSerialization.jsonObject(with: certData) as? [String: Any],
                   let cert = json["cert"] as? [String: Any],
                   let binary = cert["binary"] as? [String: Any],
@@ -450,7 +450,7 @@ nonisolated enum DistributionService {
             request.setValue(v, forHTTPHeaderField: k)
         }
 
-        let (data, response) = try await URLSession.shared.upload(for: request, fromFile: tempBodyURL)
+        let (data, response) = try await BusinessNetwork.session.upload(for: request, fromFile: tempBodyURL)
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
         return (statusCode, data)
     }

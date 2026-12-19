@@ -460,7 +460,7 @@ struct DeviceLiveMirrorCard: View {
                             }
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                     }
                 }
             }
@@ -659,7 +659,7 @@ struct DeviceHelperGuide: View {
             }
             Text(updating ? "将替换手机上的旧版操控助手，保留同一个应用。"
                           : "在这台手机上安装助手后，可直接在实况画面里点按或滑动。")
-            Text("保持手机解锁，若提示信任开发者，请先核对身份。操控时 iOS 可能使屏幕变暗，点「退出操控」可保留实况。")
+            Text("保持手机解锁，若提示信任开发者，请先核对身份。操控时 iOS 可能使屏幕变暗，点击「退出操控」可保留实况。")
                 .foregroundStyle(.secondary)
             Divider()
             Text("仅观看、截图和全屏查看无需安装。")
@@ -695,8 +695,8 @@ struct DeviceControlGuide: View {
             }
             Label("用 USB 连接 iOS 17 或更高版本的手机，解锁并信任这台 Mac。", systemImage: "1.circle")
             Label("开启手机的开发者模式。请开发团队在 Mac 上准备包含这台手机的助手开发描述文件。", systemImage: "2.circle")
-            Label("开始实况，点「操控手机」。首次使用时核对设备，再点「安装并操控」。已有兼容助手会直接连接。", systemImage: "3.circle")
-            Label("在画面上点击或拖动，点「退出操控」返回观看。", systemImage: "4.circle")
+            Label("开始实况，点击「操控手机」。首次使用时核对设备，再点击「安装并操控」。已有兼容助手会直接连接。", systemImage: "3.circle")
+            Label("在画面上点击或拖动，点击「退出操控」返回观看。", systemImage: "4.circle")
             Divider()
             HStack {
                 Text("仅观看无需安装。").foregroundStyle(.secondary)
@@ -834,7 +834,7 @@ private struct WiredControlBar: View {
                     }
                     .controlSize(.regular)
                     .disabled(checking)
-                    .help("操控时 iOS 可能使手机屏幕变暗。点「退出操控」可保留实况，闲置 60 秒后自动结束。")
+                    .help("操控时 iOS 可能使手机屏幕变暗。点击「退出操控」可保留实况，闲置 60 秒后自动结束。")
                 }
             }
         }

@@ -259,7 +259,7 @@ nonisolated enum S3OTADistributionService {
                 var headReq = URLRequest(url: checkURL)
                 headReq.httpMethod = "HEAD"
                 headReq.timeoutInterval = 12
-                if let (_, resp) = try? await URLSession.shared.data(for: headReq),
+                if let (_, resp) = try? await BusinessNetwork.session.data(for: headReq),
                    let http = resp as? HTTPURLResponse,
                    !(200...299).contains(http.statusCode) {
                     onLog(.warning, "⚠️ [私有云 OTA] manifest.plist 公网访问检测返回 HTTP \(http.statusCode)，请检查存储桶公网读权限或 HTTPS 域名配置")
@@ -322,7 +322,7 @@ nonisolated enum S3OTADistributionService {
         req.httpMethod = "PUT"
         req.timeoutInterval = 600
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        let (data, resp) = try await URLSession.shared.upload(for: req, fromFile: URL(fileURLWithPath: filePath))
+        let (data, resp) = try await BusinessNetwork.session.upload(for: req, fromFile: URL(fileURLWithPath: filePath))
         let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
         guard (200...299).contains(status) else {
             let body = String(data: data, encoding: .utf8) ?? ""
@@ -350,7 +350,7 @@ nonisolated enum S3OTADistributionService {
         req.httpBody = data
         req.timeoutInterval = 60
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        let (respData, resp) = try await URLSession.shared.data(for: req)
+        let (respData, resp) = try await BusinessNetwork.session.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
         guard (200...299).contains(status) else {
             let body = String(data: respData, encoding: .utf8) ?? ""

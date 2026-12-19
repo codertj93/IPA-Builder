@@ -28,8 +28,10 @@ struct BuildAdvancedOptionsSection: View {
         var badges: [String] = []
         if project.cleanBeforeBuild { badges.append("Clean") }
         if project.autoIncrementBuild { badges.append("自增 Build") }
+        if project.retainLatestXCArchive { badges.append("保留 Archive") }
+        if project.injectDisableUserScriptSandboxing { badges.append("绕过脚本沙盒") }
         if project.selectedPackagingType == .development && project.fastPackForDev {
-            badges.append("极速封装")
+            badges.append("快速封装")
         }
         if !project.preBuildScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !project.postBuildScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -98,7 +100,7 @@ struct BuildAdvancedOptionsSection: View {
             .help(isExpanded ? "收起高级构建选项" : "展开高级构建选项")
 
             if isExpanded {
-                Divider()
+                AppDivider(style: .subtleFade)
                     .padding(.vertical, 10)
 
                 expandedContent
@@ -159,7 +161,7 @@ struct BuildAdvancedOptionsSection: View {
                 if project.selectedPackagingType == .development {
                     SettingsToggleRow(
                         icon: "bolt.fill",
-                        title: "Dev 包极速封装",
+                        title: "开发包快速封装",
                         subtitle: "校验签名后直接封装 Payload，跳过冗长 exportArchive",
                         isOn: Binding(
                             get: { project.fastPackForDev },
@@ -210,6 +212,34 @@ struct BuildAdvancedOptionsSection: View {
                         iconStyle: .quiet
                     )
                 }
+
+                SettingRowDivider()
+
+                SettingsToggleRow(
+                    icon: "archivebox.fill",
+                    title: "保留最近一次归档 (.xcarchive)",
+                    subtitle: "开启后每个工程仅保留最新 1 份归档，可在产物历史中免编译切换分发渠道并重新导出",
+                    isOn: Binding(
+                        get: { project.retainLatestXCArchive },
+                        set: { value in store.updateProject(project.id) { $0.retainLatestXCArchive = value } }
+                    ),
+                    compact: true,
+                    iconStyle: .quiet
+                )
+
+                SettingRowDivider()
+
+                SettingsToggleRow(
+                    icon: "shield.slash.fill",
+                    title: "临时关闭脚本沙盒（不修改源码）",
+                    subtitle: "仅编译传参 ENABLE_USER_SCRIPT_SANDBOXING=NO，规避 Xcode 15+ 沙盒拦截且不脏 Git",
+                    isOn: Binding(
+                        get: { project.injectDisableUserScriptSandboxing },
+                        set: { value in store.updateProject(project.id) { $0.injectDisableUserScriptSandboxing = value } }
+                    ),
+                    compact: true,
+                    iconStyle: .quiet
+                )
             }
 
             advancedGroup(

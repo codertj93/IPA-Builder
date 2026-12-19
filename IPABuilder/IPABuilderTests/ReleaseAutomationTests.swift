@@ -3,7 +3,7 @@ import SwiftUI
 import AppKit
 @testable import IPABuilder
 
-final class V12AutomationTests: XCTestCase {
+final class ReleaseAutomationTests: XCTestCase {
     func testCLIBridgeURLParserAndWrapperInstallation() throws {
         XCTAssertEqual(
             CLIBridgeService.parseURL(URL(string: "ipabuilder://build?project=DemoApp&preset=QA")!),
@@ -82,7 +82,7 @@ final class V12AutomationTests: XCTestCase {
 
     /// Stage 7 Round 2: 双主题 + 窄窗/标准窗 + 主题热切换完整 UI 走查截图渲染（仅在 /tmp/ipabuilder_v12_audit_trigger 存在时执行）
     @MainActor
-    func testRenderV12VisualAuditSnapshots() throws {
+    func testRenderVisualAuditSnapshots() throws {
         guard FileManager.default.fileExists(atPath: "/tmp/ipabuilder_v12_audit_trigger") else { return }
         let outDir = "/tmp/ipabuilder_ui_audit"
         try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
@@ -246,6 +246,19 @@ final class V12AutomationTests: XCTestCase {
             try png.write(to: URL(fileURLWithPath: path))
         }
 
+        if let result = store.ipaInspection {
+            for (label, mode) in [("light", AppThemeMode.light), ("dark", .dark)] {
+                for (width, height) in [(1060, 740), (1280, 820)] {
+                    let size = NSSize(width: width, height: height)
+                    try renderPNG(ScrollView { IPAInspectorBundleExplorerTab(result: result).padding() }
+                        .background(Color(nsColor: .windowBackgroundColor)), size: size, mode: mode,
+                        path: "\(outDir)/window_explorer_\(label)_\(width).png")
+                    try renderPNG(DeviceWorkbenchView(store: store), size: size, mode: mode,
+                                  path: "\(outDir)/window_connected_\(label)_\(width).png")
+                }
+            }
+        }
+
         // 1. DeviceWorkbenchView (Full-Page Dark + Light)
         try renderPNG(DeviceWorkbenchView(store: store), size: NSSize(width: 1080, height: 760), mode: .dark, path: "\(outDir)/device_hub_dark.png")
         try renderPNG(DeviceWorkbenchView(store: store), size: NSSize(width: 1080, height: 760), mode: .light, path: "\(outDir)/device_hub_light.png")
@@ -318,5 +331,23 @@ final class V12AutomationTests: XCTestCase {
 
         store.deviceHub.lastDisconnectedDeviceName = nil
         try renderPNG(SidebarView(store: store).background(Color(nsColor: .windowBackgroundColor)), size: NSSize(width: 266, height: 740), mode: .light, path: "\(outDir)/sidebar_unconnected_light.png")
+    }
+}
+
+extension ReleaseAutomationTests {
+    func testReexportValidatesArchiveAndApplicationIdentifiers() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".xcarchive")
+        let app = root.appendingPathComponent("Products/Applications/Test.app")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = "CFBundleIdentifier"
+        let id = "org.example.test"
+        XCTAssertNotNil(BuildEngine.archiveIssue(at: root.path, expected: id))
+        try PropertyListEncoder().encode(["ApplicationProperties": [key: id]]).write(to: root.appendingPathComponent("Info.plist"))
+        try PropertyListEncoder().encode([key: id]).write(to: app.appendingPathComponent("Info.plist"))
+        XCTAssertNil(BuildEngine.archiveIssue(at: root.path, expected: id))
+        XCTAssertNotNil(BuildEngine.archiveIssue(at: root.path, expected: "org.example.other"))
+        try PropertyListEncoder().encode([key: "org.example.other"]).write(to: app.appendingPathComponent("Info.plist"))
+        XCTAssertNotNil(BuildEngine.archiveIssue(at: root.path, expected: id))
     }
 }

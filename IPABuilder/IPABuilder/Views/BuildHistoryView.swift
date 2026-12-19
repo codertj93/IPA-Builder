@@ -234,8 +234,9 @@ struct BuildHistoryView: View {
     @State private var pendingClearCount = 0
     @State private var pendingClearReclaimBytes: Int64 = 0
     @State private var inspectingLogRecord: BuildRecord?
-    @State private var qrPreviewURL: String?
+    @State private var qrPreviewURL: SheetDraft<String>?
     @State private var installTarget: DeviceInstallTarget?
+    @State private var resendPlan: NotificationResendPlan?
     @State private var redistributingRecord: BuildRecord?
     @State private var selectedRedistID: UUID?
     @State private var selectedRedistBotIDs: Set<UUID> = []
@@ -379,7 +380,7 @@ struct BuildHistoryView: View {
 
                 Spacer(minLength: 6)
 
-                AppGlassSearchField(placeholder: "搜索文件名、版本或分支...", text: $searchText)
+                AppGlassSearchField(placeholder: "搜索文件名、版本或分支…", text: $searchText)
                     .frame(minWidth: 150, maxWidth: 230)
             }
             .padding(.horizontal, 20)
@@ -476,40 +477,46 @@ struct BuildHistoryView: View {
             .environment(\.colorScheme, store.resolvedColorScheme)
             .preferredColorScheme(store.resolvedColorScheme)
         }
-        .sheet(isPresented: Binding(
-            get: { qrPreviewURL != nil },
-            set: { if !$0 { qrPreviewURL = nil } }
-        )) {
-            if let link = qrPreviewURL {
-                VStack(spacing: 14) {
-                    Text("扫码安装测试包")
-                        .font(AppFont.display(16, weight: .bold))
-                    QRCodeImageView(content: link, size: 190)
-                    Text(link)
-                        .font(AppFont.code(11.5))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                    HStack {
-                        Button("复制链接") {
-                            ClipboardHelper.copy(link)
-                            store.showToast("已复制下载链接")
-                        }
-                        Button("浏览器打开") {
-                            if let u = URL(string: link) { NSWorkspace.shared.open(u) }
-                        }
-                        Button("关闭") { qrPreviewURL = nil }
-                            .buttonStyle(.borderedProminent)
-                            .keyboardShortcut(.cancelAction)
+        .sheet(item: $qrPreviewURL) { draft in
+            let link = draft.value
+            VStack(spacing: 14) {
+                Text("扫码安装测试包")
+                    .font(AppFont.display(16, weight: .bold))
+                QRCodeImageView(content: link, size: 190)
+                Text(link)
+                    .font(AppFont.code(11.5))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                HStack {
+                    Button("复制链接") {
+                        ClipboardHelper.copy(link)
+                        store.showToast("已复制下载链接")
                     }
+                    Button("浏览器打开") {
+                        if let u = URL(string: link) { NSWorkspace.shared.open(u) }
+                    }
+                    Button("关闭") { qrPreviewURL = nil }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.cancelAction)
                 }
-                .padding(24)
-                .frame(width: 340)
-                .environment(\.colorScheme, store.resolvedColorScheme)
-                .preferredColorScheme(store.resolvedColorScheme)
             }
+            .padding(24)
+            .frame(width: 340)
+            .environment(\.colorScheme, store.resolvedColorScheme)
+            .preferredColorScheme(store.resolvedColorScheme)
         }
         .sheet(item: $installTarget) { target in
             DeviceInstallSheet(store: store, target: target)
+        }
+        .alert(item: $resendPlan) { plan in
+            Alert(
+                title: Text("重发 \(plan.record.projectName) \(plan.record.version) (\(plan.record.buildNumber)) 的通知？"),
+                message: Text("将发送给该工程当前勾选的对象，可能与上次不同。\n\n" + plan.summary),
+                primaryButton: .default(Text("确认重发")) {
+                    Task { await store.resendBotNotifications(confirmed: plan) }
+                },
+                secondaryButton: .cancel(Text("取消"))
+            )
         }
         .sheet(item: $redistributingRecord) { rec in
             redistributeSheet(record: rec)
@@ -673,6 +680,37 @@ struct BuildHistoryView: View {
                     BuildStageTimelineBar(timings: record.stageTimings, compact: true)
                 }
 
+                let riskAlerts = VersionDeltaReportService.evaluateBuildRiskAlerts(
+                    record: record,
+                    previousRecord: store.previousSucceededMetadataRecord(before: record)
+                )
+                if !riskAlerts.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(riskAlerts) { alert in
+                            let tint: Color = alert.severity == .critical ? .red : .orange
+                            HStack(alignment: .top, spacing: 7) {
+                                Image(systemName: alert.severity == .critical ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(tint)
+                                    .padding(.top, 1.5)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(alert.title)
+                                        .font(AppFont.caption)
+                                        .foregroundStyle(tint)
+                                    Text(alert.detail)
+                                        .font(AppFont.micro)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                        }
+                    }
+                }
+
                 if !record.diagnostics.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(record.diagnostics.prefix(2)) { diag in
@@ -716,7 +754,7 @@ struct BuildHistoryView: View {
                                             }
                                             .buttonStyle(.link)
                                             Button {
-                                                qrPreviewURL = link
+                                                qrPreviewURL = SheetDraft(link)
                                             } label: {
                                                 Image(systemName: "qrcode")
                                             }
@@ -831,6 +869,18 @@ struct BuildHistoryView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
 
+                            NativeSharePickerButton(
+                                title: "隔空投送",
+                                items: [URL(fileURLWithPath: ipa)]
+                            )
+                            .fixedSize()
+                            .help("通过系统隔空投送（AirDrop）或共享面板发送 IPA")
+
+                            if let archivePath = record.retainedArchivePath,
+                               store.fileAvailability.exists(atPath: archivePath) {
+                                archiveReexportMenu(for: record, archivePath: archivePath)
+                            }
+
                             if let dsym = record.dsymZipPath, store.fileAvailability.exists(atPath: dsym) {
                                 Button {
                                     store.exportDSYM(at: dsym)
@@ -910,13 +960,17 @@ struct BuildHistoryView: View {
                         let hasCloudDist = record.primaryDownloadURL != nil
                             || record.distributionOutcomes.contains(where: { $0.platform == .testFlight && $0.succeeded })
                         Button {
-                            Task { await store.resendBotNotifications(for: record) }
+                            if let plan = store.notificationResendPlan(for: record) {
+                                resendPlan = plan
+                            } else {
+                                store.showToast("没有可用的通知对象，请在原工程的打包设置中勾选群机器人或邮件方案", isError: true)
+                            }
                         } label: {
-                            Label("重发通知", systemImage: "paperplane")
+                            Label(store.resendingNotificationRecordIDs.contains(record.id) ? "发送中…" : "重发通知", systemImage: "paperplane")
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(!hasCloudDist)
+                        .disabled(!hasCloudDist || store.isRedistributing || store.resendingNotificationRecordIDs.contains(record.id))
                         .help(hasCloudDist ? "重新推送带在线安装链接的群机器人卡片与发版邮件" : "该历史产物仅本地归档、暂无在线安装链接，请先点击「补传分发」")
 
                         Button {
@@ -950,6 +1004,36 @@ struct BuildHistoryView: View {
         }
     }
 
+    @ViewBuilder
+    private func archiveReexportMenu(for record: BuildRecord, archivePath: String) -> some View {
+        Menu {
+            ForEach(PackagingType.allCases) { targetType in
+                Button {
+                    store.reexportFromArchive(
+                        archivePath: archivePath,
+                        for: record.projectID,
+                        targetPackagingType: targetType
+                    )
+                } label: {
+                    let suffix = targetType == record.packagingType ? "（同渠道）" : ""
+                    Label("导出为 \(targetType.rawValue)\(suffix)", systemImage: targetType.iconName)
+                }
+            }
+        } label: {
+            Label("换渠道重导（免编译）", systemImage: "bolt.horizontal.circle")
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.control, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: AppStroke.hairline)
+        )
+        .help("直接复用已保留的 .xcarchive 仅重新签名导出 IPA，跳过完整编译")
+    }
+
     private func prepareRedistribution(for record: BuildRecord) {
         redistChangelog = record.changelog
         let compatible = store.distributionProfiles.filter {
@@ -975,7 +1059,7 @@ struct BuildHistoryView: View {
 
         return VStack(alignment: .leading, spacing: 15) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("历史 IPA 一键补传分发")
+                Text("补传历史 IPA")
                     .font(AppFont.pageTitle)
                 Text("直接上传已有产物 \(record.ipaFileName) (\(record.formattedFileSize))，无需重新编译。")
                     .font(AppFont.secondary)
@@ -1146,7 +1230,7 @@ struct BuildHistoryView: View {
                         }
                     }
                 } label: {
-                    Label(store.isRedistributing ? "正在上传..." : "立即上传分发", systemImage: "icloud.and.arrow.up.fill")
+                    Label(store.isRedistributing ? "正在上传…" : "立即上传分发", systemImage: "icloud.and.arrow.up.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(selectedRedistID == nil || store.isRedistributing)
@@ -1295,7 +1379,7 @@ struct BuildHistoryView: View {
             if store.isReuploadingDSYM {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("正在上传 dSYM 符号表，请稍候...")
+                    Text("正在上传 dSYM 符号表，请稍候…")
                         .font(AppFont.secondary)
                         .foregroundStyle(.secondary)
                 }
@@ -1317,7 +1401,7 @@ struct BuildHistoryView: View {
                         }
                     }
                 } label: {
-                    Label(store.isReuploadingDSYM ? "正在上传..." : "立即补传 dSYM", systemImage: "arrow.up.doc.fill")
+                    Label(store.isReuploadingDSYM ? "正在上传…" : "立即补传 dSYM", systemImage: "arrow.up.doc.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(selectedReuploadDSYMIDs.isEmpty || store.isReuploadingDSYM)

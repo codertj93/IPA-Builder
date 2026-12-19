@@ -22,11 +22,11 @@ struct BuildWorkbenchView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var showAllSchemesInPicker = false
-    @State private var showSavePresetSheet = false
-    @State private var newPresetName = ""
+    @State private var presetDraft: SheetDraft<String>?
     @State private var installTarget: DeviceInstallTarget? = nil
-    @State private var qrPreviewURL: String? = nil
+    @State private var qrPreviewURL: SheetDraft<String>? = nil
     @State private var showBranchSwitcher = false
+    @State private var showReleaseNotesComposer = false
 
     private var scan: ProjectScanResult? { project.lastScan }
     private var readiness: BuildReadinessReport { store.readinessReport(for: project) }
@@ -94,8 +94,8 @@ struct BuildWorkbenchView: View {
                 .environment(\.colorScheme, store.resolvedColorScheme)
                 .preferredColorScheme(store.resolvedColorScheme)
         }
-        .sheet(isPresented: $showSavePresetSheet) {
-            savePresetSheet
+        .sheet(item: $presetDraft) { draft in
+            savePresetSheet(draft)
                 .environment(\.colorScheme, store.resolvedColorScheme)
                 .preferredColorScheme(store.resolvedColorScheme)
         }
@@ -104,38 +104,41 @@ struct BuildWorkbenchView: View {
         }
         .sheet(isPresented: $showBranchSwitcher) {
             GitBranchSwitcherSheet(store: store, project: project)
-        }
-        .sheet(isPresented: Binding(
-            get: { qrPreviewURL != nil },
-            set: { if !$0 { qrPreviewURL = nil } }
-        )) {
-            if let link = qrPreviewURL {
-                VStack(spacing: 14) {
-                    Text("扫码安装测试包")
-                        .font(.system(size: 16, weight: .bold))
-                    QRCodeImageView(content: link, size: 190)
-                    Text(link)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                    HStack {
-                        Button("复制链接") {
-                            ClipboardHelper.copy(link)
-                            store.showToast("已复制下载链接")
-                        }
-                        Button("浏览器打开") {
-                            if let u = URL(string: link) { NSWorkspace.shared.open(u) }
-                        }
-                        Button("关闭") { qrPreviewURL = nil }
-                            .buttonStyle(.borderedProminent)
-                            .keyboardShortcut(.cancelAction)
-                    }
-                }
-                .padding(24)
-                .frame(width: 340)
                 .environment(\.colorScheme, store.resolvedColorScheme)
                 .preferredColorScheme(store.resolvedColorScheme)
+        }
+        .sheet(isPresented: $showReleaseNotesComposer) {
+            ReleaseNotesComposerSheet(store: store, project: project)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
+        }
+        .sheet(item: $qrPreviewURL) { draft in
+            let link = draft.value
+            VStack(spacing: 14) {
+                Text("扫码安装测试包")
+                    .font(.system(size: 16, weight: .bold))
+                QRCodeImageView(content: link, size: 190)
+                Text(link)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                HStack {
+                    Button("复制链接") {
+                        ClipboardHelper.copy(link)
+                        store.showToast("已复制下载链接")
+                    }
+                    Button("浏览器打开") {
+                        if let u = URL(string: link) { NSWorkspace.shared.open(u) }
+                    }
+                    Button("关闭") { qrPreviewURL = nil }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.cancelAction)
+                }
             }
+            .padding(24)
+            .frame(width: 340)
+            .environment(\.colorScheme, store.resolvedColorScheme)
+            .preferredColorScheme(store.resolvedColorScheme)
         }
     }
 
@@ -329,8 +332,7 @@ struct BuildWorkbenchView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button {
-                            newPresetName = "\(project.selectedPackagingType.shortTitle) · \(project.selectedConfiguration)"
-                            showSavePresetSheet = true
+                            presetDraft = SheetDraft("\(project.selectedPackagingType.shortTitle) · \(project.selectedConfiguration)")
                         } label: {
                             Label("存为方案", systemImage: "plus")
                                 .font(AppFont.caption)
@@ -381,28 +383,29 @@ struct BuildWorkbenchView: View {
         }
     }
 
-    private var savePresetSheet: some View {
-        VStack(alignment: .leading, spacing: 14) {
+    private func savePresetSheet(_ draft: SheetDraft<String>) -> some View {
+        @Bindable var input = draft
+        return VStack(alignment: .leading, spacing: 14) {
             Text("保存当前配置为快捷方案")
                 .font(AppFont.pageTitle)
             Text("保存当前「\(project.selectedPackagingType.title) · \(project.selectedConfiguration)」的签名、分发与通知配置，下次一键切换。")
                 .font(AppFont.secondary)
                 .foregroundStyle(.secondary)
 
-            TextField("例如：日常测试包 / TestFlight 提审包", text: $newPresetName)
+            TextField("例如：日常测试包 / TestFlight 提审包", text: $input.value)
                 .textFieldStyle(.roundedBorder)
 
             HStack {
                 Spacer()
-                Button("取消") { showSavePresetSheet = false }
+                Button("取消") { presetDraft = nil }
                     .keyboardShortcut(.cancelAction)
                 Button("保存方案") {
-                    store.saveCurrentConfigAsPreset(name: newPresetName, for: project.id)
-                    showSavePresetSheet = false
+                    store.saveCurrentConfigAsPreset(name: input.value, for: project.id)
+                    presetDraft = nil
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(input.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(22)
@@ -573,7 +576,7 @@ struct BuildWorkbenchView: View {
                         if store.isCheckingPreBuildGit {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.mini)
-                                Text("检查代码状态...")
+                                Text("检查代码状态…")
                                     .font(.system(size: 13.5, weight: .semibold))
                             }
                             .padding(.horizontal, 14)
@@ -885,7 +888,7 @@ struct BuildWorkbenchView: View {
                     HStack(spacing: 6) {
                         if store.isRefreshingBuildContext {
                             ProgressView().controlSize(.mini)
-                            Text("正在同步当前 Scheme/配置下的 Bundle ID 与签名上下文...")
+                            Text("正在同步当前 Scheme/配置下的 Bundle ID 与签名上下文…")
                                 .font(AppFont.captionRegular)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -935,7 +938,7 @@ struct BuildWorkbenchView: View {
                                     get: { project.manualSigningIdentityName },
                                     set: { val in store.updateProject(project.id) { $0.manualSigningIdentityName = val } }
                                 )) {
-                                    Text("请选择本地签名证书...").tag("")
+                                    Text("请选择本地签名证书…").tag("")
                                     ForEach(certs) { cert in
                                         let prefix = (cert.isDistribution == needsDistCert) ? "✓ " : "[类型不匹配] "
                                         Text("\(prefix)\(cert.name)").tag(cert.name)
@@ -963,7 +966,7 @@ struct BuildWorkbenchView: View {
                                 get: { project.manualProfileUUID },
                                 set: { val in store.updateProject(project.id) { $0.manualProfileUUID = val } }
                             )) {
-                                Text("请选择 \(targetProfType.rawValue) 描述文件...").tag("")
+                                Text("请选择 \(targetProfType.rawValue) 描述文件…").tag("")
                                 ForEach(profiles) { prof in
                                     let tag: String = {
                                         if prof.isExpired { return "[已过期] " }
@@ -1069,7 +1072,7 @@ struct BuildWorkbenchView: View {
                             }
                         }
                     )) {
-                        Text("未指定扩展描述文件...").tag("")
+                        Text("未指定扩展描述文件…").tag("")
                         ForEach(sortedExtProfiles) { prof in
                             let prefix: String = {
                                 if prof.isExpired { return "[已过期] " }
@@ -1501,6 +1504,17 @@ struct BuildWorkbenchView: View {
                         }
                         if scan?.gitInfo.isGitRepo == true {
                             Button {
+                                showReleaseNotesComposer = true
+                            } label: {
+                                Label("三版日志", systemImage: "doc.text.magnifyingglass")
+                                    .font(AppFont.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize()
+                            .help("从 Git 提交自动降噪并生成工程、测试、商店三套更新日志")
+
+                            Button {
                                 Task { await store.generateSmartChangelog(for: project.id) }
                             } label: {
                                 if store.isGeneratingChangelog {
@@ -1521,7 +1535,7 @@ struct BuildWorkbenchView: View {
 
                 ZStack(alignment: .topLeading) {
                     if store.changelogDraft.isEmpty {
-                        Text("填写本次发版更新内容，或点击右上角从 Git 提交记录智能提取...")
+                        Text("填写本次发版更新内容，或点击右上角从 Git 提交记录智能提取…")
                             .font(AppFont.secondary)
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 10)
@@ -1667,7 +1681,7 @@ struct BuildWorkbenchView: View {
                             Spacer(minLength: 6)
                             if let link = rec.primaryDownloadURL {
                                 Button {
-                                    qrPreviewURL = link
+                                    qrPreviewURL = SheetDraft(link)
                                 } label: {
                                     QRCodeImageView(content: link, size: 54)
                                 }
@@ -1690,7 +1704,7 @@ struct BuildWorkbenchView: View {
                                 .controlSize(.small)
 
                                 Button {
-                                    qrPreviewURL = link
+                                    qrPreviewURL = SheetDraft(link)
                                 } label: {
                                     Label("扫码安装", systemImage: "qrcode")
                                         .font(AppFont.caption)
@@ -2272,7 +2286,7 @@ private struct BuildLogConsole: View {
                             Image(systemName: "magnifyingglass")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.tertiary)
-                            TextField("搜索日志...", text: $logSearchQuery)
+                            TextField("搜索日志…", text: $logSearchQuery)
                                 .textFieldStyle(.plain)
                                 .font(AppFont.captionRegular)
                                 .frame(minWidth: 40)

@@ -6,9 +6,13 @@ struct ProjectOverviewView: View {
     let project: IOSProjectRecord
     @Environment(\.colorScheme) private var colorScheme
 
-    @State private var showVersionEditor = false
-    @State private var editVersion = ""
-    @State private var editBuild = ""
+    @State private var versionDraft: SheetDraft<VersionFields>?
+
+    private struct VersionFields {
+        let projectID: UUID
+        var version: String
+        var build: String
+    }
     @State private var showAllQuerySchemes = false
     @State private var inspectingProfile: ProvisioningProfileInfo?
     @State private var showBranchSwitcher = false
@@ -40,8 +44,8 @@ struct ProjectOverviewView: View {
             .padding(22)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .sheet(isPresented: $showVersionEditor) {
-            versionEditorSheet
+        .sheet(item: $versionDraft) { draft in
+            versionEditorSheet(draft)
                 .environment(\.colorScheme, store.resolvedColorScheme)
                 .preferredColorScheme(store.resolvedColorScheme)
         }
@@ -217,9 +221,7 @@ struct ProjectOverviewView: View {
 
                     if scan.xcodeprojPath != nil || !scan.infoPlist.path.isEmpty {
                         Button {
-                            editVersion = scan.marketingVersion
-                            editBuild = scan.buildNumber
-                            showVersionEditor = true
+                            versionDraft = SheetDraft(VersionFields(projectID: project.id, version: scan.marketingVersion, build: scan.buildNumber))
                         } label: {
                             Label("修改版本", systemImage: "pencil")
                                 .font(AppFont.caption)
@@ -233,7 +235,6 @@ struct ProjectOverviewView: View {
                 AppIconAmbientGlow(iconPath: scan.appIconPath, fallbackAccent: store.accentPalette.color)
                     .padding(-20)
             }
-            .clipShape(RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous))
         }
     }
 
@@ -715,6 +716,15 @@ struct ProjectOverviewView: View {
                             FlowChipWrap(items: ent.associatedDomains) { domain in
                                 StatusPill(text: domain, icon: "link", tint: .indigo)
                             }
+                            UniversalLinksInlineVerifierCard(
+                                associatedDomains: ent.associatedDomains,
+                                expectedAppID: {
+                                    if !scan.developmentTeam.isEmpty && !scan.bundleIdentifier.isEmpty {
+                                        return "\(scan.developmentTeam).\(scan.bundleIdentifier)"
+                                    }
+                                    return scan.bundleIdentifier
+                                }()
+                            )
                         }
                         if !ent.appGroups.isEmpty {
                             FlowChipWrap(items: ent.appGroups) { group in
@@ -1055,7 +1065,8 @@ struct ProjectOverviewView: View {
 
     // MARK: - Version Editor Sheet
 
-    private var versionEditorSheet: some View {
+    private func versionEditorSheet(_ draft: SheetDraft<VersionFields>) -> some View {
+        @Bindable var input = draft
         let storageHint = project.lastScan?.versionStorageSource ?? ""
         return VStack(alignment: .leading, spacing: 16) {
             Text("修改应用版本号")
@@ -1069,19 +1080,19 @@ struct ProjectOverviewView: View {
             .foregroundStyle(.secondary)
 
             Form {
-                TextField("Version (如 1.2.0)", text: $editVersion)
-                TextField("Build (如 15)", text: $editBuild)
+                TextField("Version (如 1.2.0)", text: $input.value.version)
+                TextField("Build (如 15)", text: $input.value.build)
             }
             .formStyle(.grouped)
 
             HStack {
                 Spacer()
-                Button("取消") { showVersionEditor = false }
+                Button("取消") { versionDraft = nil }
                     .keyboardShortcut(.cancelAction)
                 Button("保存更新") {
-                    showVersionEditor = false
+                    versionDraft = nil
                     Task {
-                        await store.saveVersionAndBuild(for: project.id, version: editVersion, build: editBuild)
+                        await store.saveVersionAndBuild(for: draft.value.projectID, version: draft.value.version, build: draft.value.build)
                     }
                 }
                 .buttonStyle(.borderedProminent)

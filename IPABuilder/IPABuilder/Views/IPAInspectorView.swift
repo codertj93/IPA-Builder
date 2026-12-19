@@ -92,12 +92,12 @@ struct IPAInspectorView: View {
                     Button {
                         exportInspectionReport(result: result, asHTML: false)
                     } label: {
-                        Label("导出 Markdown 体检报告 (.md)...", systemImage: "doc.plaintext")
+                        Label("导出 Markdown 体检报告 (.md)…", systemImage: "doc.plaintext")
                     }
                     Button {
                         exportInspectionReport(result: result, asHTML: true)
                     } label: {
-                        Label("导出独立 HTML 验收报告 (.html)...", systemImage: "globe")
+                        Label("导出独立 HTML 验收报告 (.html)…", systemImage: "globe")
                     }
                     Divider()
                     Button {
@@ -366,7 +366,7 @@ struct IPAInspectorView: View {
             SurfaceCard(padding: 36) {
                 HStack(spacing: 12) {
                     ProgressView().controlSize(.small)
-                    Text("正在解包对比两个 IPA 的包体分布、权限与签名差异...")
+                    Text("正在解包对比两个 IPA 的包体分布、权限与签名差异…")
                         .font(AppFont.bodyMedium)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -397,7 +397,7 @@ struct IPAInspectorView: View {
                     }
                     if !comparableHistory.isEmpty {
                         Divider()
-                        Text("或从沙盒历史产物一键选择基线：")
+                        Text("从历史产物选择对比基线")
                             .font(AppFont.caption)
                             .foregroundStyle(.secondary)
                         FlowLayout(spacing: 8) {
@@ -589,7 +589,7 @@ struct IPAInspectorView: View {
                             Button {
                                 store.presentCompareIPAPanel()
                             } label: {
-                                Label("选择本地 .ipa 文件作为基线...", systemImage: "doc.badge.plus")
+                                Label("选择本地 .ipa 文件作为基线…", systemImage: "doc.badge.plus")
                             }
                             if !comparableHistory.isEmpty {
                                 Divider()
@@ -663,17 +663,46 @@ struct IPAInspectorView: View {
                     subtitle: "基线 v\(diff.baseline.version) → 当前 v\(diff.current.version)，逐项对比体积与权限",
                     icon: "arrow.left.arrow.right.circle.fill"
                 ) {
-                    Button {
-                        store.clearIPADiff()
-                    } label: {
-                        Label("关闭对比", systemImage: "xmark")
-                            .font(AppFont.caption)
+                    HStack(spacing: 6) {
+                        Button {
+                            let report = VersionDeltaReportService.buildAttributionReport(old: diff.baseline, new: diff.current)
+                            ClipboardHelper.copy(VersionDeltaReportService.exportMarkdownReport(report))
+                            store.showToast("已复制 Markdown 双版本归因报告")
+                        } label: {
+                            Label("复制 Markdown", systemImage: "doc.on.doc")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            let report = VersionDeltaReportService.buildAttributionReport(old: diff.baseline, new: diff.current)
+                            let html = VersionDeltaReportService.exportHTMLReport(report)
+                            let panel = NSSavePanel()
+                            panel.nameFieldStringValue = "\(diff.current.appName)-v\(diff.baseline.version)-to-v\(diff.current.version)-diff.html"
+                            if panel.runModal() == .OK, let url = panel.url {
+                                try? html.write(to: url, atomically: true, encoding: .utf8)
+                                store.showToast("已导出离线 HTML 归因报告")
+                            }
+                        } label: {
+                            Label("导出 HTML 报告", systemImage: "doc.richtext")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            store.clearIPADiff()
+                        } label: {
+                            Label("关闭对比", systemImage: "xmark")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
 
-                Divider()
+                AppDivider()
 
                 // 体积变化总览卡片
                 HStack(spacing: 12) {
@@ -815,7 +844,7 @@ struct IPAInspectorView: View {
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 9) {
                     if let auth = result.signingAuthority, !auth.isEmpty {
                         GridRow {
-                            Text("签名证书").foregroundStyle(.secondary).frame(width: 90, alignment: .leading)
+                            Text("签名证书").foregroundStyle(.secondary).frame(width: AppSpacing.compactFormLabelWidth, alignment: .leading)
                             Text(auth).font(AppFont.bodyMedium).textSelection(.enabled)
                         }
                     }
@@ -1001,7 +1030,7 @@ struct IPAInspectorView: View {
                 }
 
                 HStack(spacing: 10) {
-                    TextField("输入或粘贴测试设备的 UDID 检索...", text: $udidSearchText)
+                    TextField("输入或粘贴测试设备的 UDID 检索…", text: $udidSearchText)
                         .textFieldStyle(.roundedBorder)
                         .frame(maxWidth: 360)
 
@@ -1054,7 +1083,7 @@ struct IPAInspectorView: View {
                                     store.showToast("已复制「\(dev.name)」的 UDID")
                                 }
                                 .buttonStyle(.bordered)
-                                .controlSize(.mini)
+                                .controlSize(.small)
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
@@ -1072,7 +1101,7 @@ struct IPAInspectorView: View {
                         Image(systemName: (exactMatched || !filtered.isEmpty) ? "checkmark.circle.fill" : "xmark.octagon.fill")
                             .foregroundStyle((exactMatched || !filtered.isEmpty) ? .green : .red)
                         Text(exactMatched
-                             ? "完全匹配！该设备 UDID 已包含在此 IPA 的描述文件白名单中，可直接安装。"
+                             ? "设备 UDID 已包含在该 IPA 的描述文件白名单中，可直接安装。"
                              : (!filtered.isEmpty
                                 ? "找到 \(filtered.count) 条匹配的设备 UDID。"
                                 : "未在当前描述文件中找到「\(query)」，该设备无法直接安装此包。"))
@@ -1155,6 +1184,16 @@ struct IPAInspectorView: View {
                         }
                     }
                 }
+
+                UniversalLinksInlineVerifierCard(
+                    associatedDomains: result.deepAnalysis.associatedDomains,
+                    expectedAppID: {
+                        if let team = result.teamID, !team.isEmpty, !result.bundleIdentifier.isEmpty {
+                            return "\(team).\(result.bundleIdentifier)"
+                        }
+                        return result.bundleIdentifier
+                    }()
+                )
             }
         }
     }

@@ -4,17 +4,70 @@ import AppKit
 /// 统一大厂同心圆角层级规范（全站严格使用 style: .continuous 苹果超椭圆平滑曲线）
 enum AppRadius {
     static let floatingBar: CGFloat = 18  // 全局悬浮迷你构建条 / 拖放弹层
+    static let sheet: CGFloat = 16        // 弹窗 Sheet 主容器
     static let card: CGFloat = 15         // 主卡片容器 (SurfaceCard)
     static let innerCard: CGFloat = 11    // 嵌套子卡片（打包类型卡、指标卡、结果卡、主题卡、队列行）
     static let control: CGFloat = 9       // 侧边栏项、分发/通知芯片、分段底槽
     static let input: CGFloat = 8         // 输入框、搜索框、代码日志框、缩略图内框
     static let badge: CGFloat = 6         // 微型标签与图标底框
+
+    /// 苹果同心圆角几何公式：R_inner = max(badge, R_outer - padding)
+    static func concentric(outer: CGFloat, padding: CGFloat) -> CGFloat {
+        max(badge, outer - padding)
+    }
 }
 
 /// 统一大厂精细描边规范（彻底告别粗糙过粗的 1.5~2pt 灰框，采用 Retina 精细高光描边）
 enum AppStroke {
     static let hairline: CGFloat = 0.75   // 常态高光玻璃细边
     static let selected: CGFloat = 1.25   // 选中态主题渐变细边
+
+    static func physicalPixel(displayScale: CGFloat) -> CGFloat {
+        1.0 / max(displayScale, 1.0)
+    }
+}
+
+/// 统一双模式光学描边令牌（杜绝业务视图散写 Color.white/black.opacity）
+enum AppBorder {
+    static func innerWell(for scheme: ColorScheme) -> Color {
+        scheme == .light
+            ? Color(red: 0.08, green: 0.14, blue: 0.26).opacity(0.09)
+            : Color.white.opacity(0.10)
+    }
+
+    static func controlIdle(for scheme: ColorScheme) -> Color {
+        scheme == .light
+            ? Color(red: 0.08, green: 0.14, blue: 0.26).opacity(0.12)
+            : Color.white.opacity(0.13)
+    }
+
+    static func controlHover(for scheme: ColorScheme) -> Color {
+        scheme == .light
+            ? Color(red: 0.08, green: 0.14, blue: 0.26).opacity(0.22)
+            : Color.white.opacity(0.24)
+    }
+
+    static func controlSelected(_ accent: Color, for scheme: ColorScheme) -> Color {
+        accent.opacity(scheme == .light ? 0.62 : 0.72)
+    }
+
+    static func semantic(_ color: Color, for scheme: ColorScheme) -> Color {
+        color.opacity(scheme == .light ? 0.32 : 0.36)
+    }
+}
+
+
+/// 统一 4pt 空间栅格与表单列宽规范
+enum AppSpacing {
+    static let pagePadding: CGFloat = 20
+    static let sectionGap: CGFloat = 14
+    static let cardPadding: CGFloat = 16
+    static let compactCardPadding: CGFloat = 14
+    static let innerGap: CGFloat = 10
+    static let controlGap: CGFloat = 8
+    static let iconTextGap: CGFloat = 6
+    static let formLabelWidth: CGFloat = 116
+    static let compactFormLabelWidth: CGFloat = 96
 }
 
 /// 统一大厂字体层级规范（Google Fonts Plus Jakarta Sans + Inter + JetBrains Mono，按字重精准级联系统苹方）：
@@ -34,6 +87,7 @@ enum AppFont {
     static var secondary: Font { AppTypography.font(role: .ui, size: 12.5, weight: .regular) }
     static var caption: Font { AppTypography.font(role: .ui, size: 12, weight: .medium) }
     static var captionRegular: Font { AppTypography.font(role: .ui, size: 12, weight: .regular) }
+    static var micro: Font { AppTypography.font(role: .ui, size: 11, weight: .medium) }
     static var mono: Font { AppTypography.font(role: .mono, size: 12.5, weight: .regular) }
     static var monoMedium: Font { AppTypography.font(role: .mono, size: 12.5, weight: .medium) }
     static var monoSmall: Font { AppTypography.font(role: .mono, size: 11.8, weight: .regular) }
@@ -98,15 +152,6 @@ extension View {
     }
 }
 
-/// 侧边栏极速按压反馈按钮样式：鼠标按下瞬间（mouseDown）即给干脆的轻压反馈，消除普通 plain 按钮在抬起前无响应的迟钝感
-struct SidebarPressButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
-            .opacity(configuration.isPressed ? 0.84 : 1.0)
-            .animation(.easeOut(duration: 0.07), value: configuration.isPressed)
-    }
-}
 
 /// 统一的大厂级 macOS 卡片容器（v1.1.0 V2：Obsidian Glass Studio / Warm Ceramic Liquid Glass 光学材质升级）：
 /// - 夜间模式：烟熏炭黑通透 Liquid Glass + 顶向微光光泽层 + 左上 0.75pt 折射高光描边；
@@ -122,6 +167,7 @@ struct SurfaceCard<Content: View>: View {
     var body: some View {
         content
             .padding(padding)
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous))
             .background {
                 if isGlassEnabled {
                     // 关键图形学约束：绝不在包含 .ultraThinMaterial 的容器外层叠加 .shadow()！
@@ -199,41 +245,38 @@ struct SurfaceCard<Content: View>: View {
     }
 }
 
-/// 旗舰级物理触感主操作按钮样式（顶部 1pt 内高光 + 极微上下明度梯度 + 零离屏阴影 + 干脆按压回弹）
+/// 旗舰级物理触感主操作按钮样式（统一 8pt 规整几何圆角 + 精确同形裁剪 + 对称极细高光轮廓 + 零离屏阴影）
 struct TactilePrimaryButtonStyle: ButtonStyle {
     var accent: Color = .accentColor
-    var cornerRadius: CGFloat = 10
+    var cornerRadius: CGFloat = AppRadius.input
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         configuration.label
             .foregroundStyle(.white)
             .background {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                accent.opacity(isEnabled ? (configuration.isPressed ? 0.90 : 1.0) : 0.45),
-                                accent.opacity(isEnabled ? (configuration.isPressed ? 0.78 : 0.84) : 0.36)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
+                shape.fill(
+                    LinearGradient(
+                        colors: [
+                            accent.opacity(isEnabled ? (configuration.isPressed ? 0.90 : 1.0) : 0.45),
+                            accent.opacity(isEnabled ? (configuration.isPressed ? 0.80 : 0.88) : 0.36)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
                     )
+                )
             }
+            .clipShape(shape)
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.38), Color.white.opacity(0.08), Color.black.opacity(0.18)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.85
-                    )
+                shape.strokeBorder(
+                    Color.white.opacity(isEnabled ? 0.20 : 0.10),
+                    lineWidth: 0.5
+                )
             )
-            .scaleEffect(configuration.isPressed ? 0.982 : 1.0)
-            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+            .contentShape(shape)
+            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
+            .animation(.easeOut(duration: 0.09), value: configuration.isPressed)
     }
 }
 
@@ -1158,6 +1201,7 @@ struct ListRowSurface<Content: View>: View {
     var body: some View {
         content
             .padding(padding)
+            .clipShape(RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous))
             .background {
                 if isGlassEnabled {
                     RoundedRectangle(cornerRadius: AppRadius.card, style: .continuous)
@@ -1222,12 +1266,171 @@ struct AppGlassSearchField: View {
         }
         .overlay(
             RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
-                .strokeBorder(
-                    colorScheme == .light
-                        ? Color(red: 0.08, green: 0.15, blue: 0.30).opacity(0.14)
-                        : Color.white.opacity(0.15),
-                    lineWidth: AppStroke.hairline
-                )
+                .strokeBorder(AppBorder.controlIdle(for: colorScheme), lineWidth: AppStroke.hairline)
         )
     }
+}
+
+// MARK: - 精细分割线、自适应流式布局与原生系统共享
+
+/// Retina 物理 1px（0.5pt）精细分割线，彻底替代毛玻璃背景上偏粗偏硬的原生 1pt Divider()
+struct AppDivider: View {
+    enum Style {
+        case full
+        case inset(CGFloat)
+        case subtleFade
+    }
+
+    var style: Style = .full
+    var axis: Axis = .horizontal
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
+
+    private var lineColor: Color {
+        colorScheme == .light
+            ? Color(red: 0.08, green: 0.14, blue: 0.26).opacity(0.09)
+            : Color.white.opacity(0.085)
+    }
+
+    private var thickness: CGFloat {
+        AppStroke.physicalPixel(displayScale: displayScale)
+    }
+
+    var body: some View {
+        switch axis {
+        case .horizontal:
+            horizontalBody
+        case .vertical:
+            Rectangle()
+                .fill(lineColor)
+                .frame(width: thickness)
+                .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder
+    private var horizontalBody: some View {
+        switch style {
+        case .full:
+            Rectangle()
+                .fill(lineColor)
+                .frame(height: thickness)
+                .accessibilityHidden(true)
+        case .inset(let leading):
+            Rectangle()
+                .fill(lineColor)
+                .frame(height: thickness)
+                .padding(.leading, leading)
+                .accessibilityHidden(true)
+        case .subtleFade:
+            LinearGradient(
+                colors: [lineColor.opacity(0), lineColor, lineColor, lineColor.opacity(0)],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(height: thickness)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+/// 统一自适应流式换行布局：用于徽章、操作按钮、域名标签，在 1060pt 窄窗下自动折行绝不溢出或竖排折字
+struct AppFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = AppSpacing.controlGap
+    var verticalSpacing: CGFloat = AppSpacing.iconTextGap
+
+    init(horizontalSpacing: CGFloat = AppSpacing.controlGap, verticalSpacing: CGFloat = AppSpacing.iconTextGap) {
+        self.horizontalSpacing = horizontalSpacing
+        self.verticalSpacing = verticalSpacing
+    }
+
+    init(spacing: CGFloat) {
+        self.horizontalSpacing = spacing
+        self.verticalSpacing = spacing
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var maxLineWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                maxLineWidth = max(maxLineWidth, currentX - horizontalSpacing)
+                currentX = 0
+                currentY += lineHeight + verticalSpacing
+                lineHeight = 0
+            }
+            currentX += size.width + horizontalSpacing
+            lineHeight = max(lineHeight, size.height)
+        }
+        maxLineWidth = max(maxLineWidth, max(0, currentX - horizontalSpacing))
+        return CGSize(width: proposal.width ?? maxLineWidth, height: currentY + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX + 0.5 {
+                currentX = bounds.minX
+                currentY += lineHeight + verticalSpacing
+                lineHeight = 0
+            }
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
+            currentX += size.width + horizontalSpacing
+            lineHeight = max(lineHeight, size.height)
+        }
+    }
+}
+
+/// macOS 原生系统共享 / AirDrop 触发按钮（零第三方服务，传给身旁同事 Mac 最直观）
+struct NativeSharePickerButton: NSViewRepresentable {
+    var title: String = "分享 / AirDrop"
+    var items: [Any]
+
+    func makeNSView(context: Context) -> NSButton {
+        let btn = NSButton(title: title, target: context.coordinator, action: #selector(Coordinator.showPicker(_:)))
+        btn.bezelStyle = .rounded
+        btn.controlSize = .small
+        btn.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: title)
+        btn.imagePosition = .imageLeading
+        btn.font = AppTypography.nsFont(role: .ui, size: 12, weight: .medium)
+        return btn
+    }
+
+    func updateNSView(_ nsView: NSButton, context: Context) {
+        context.coordinator.items = items
+        nsView.title = title
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(items: items)
+    }
+
+    final class Coordinator: NSObject {
+        var items: [Any]
+        init(items: [Any]) { self.items = items }
+
+        @MainActor @objc func showPicker(_ sender: NSButton) {
+            guard !items.isEmpty else { return }
+            let picker = NSSharingServicePicker(items: items)
+            picker.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+        }
+    }
+}
+
+/// 弹窗身份与本次输入一起发布，避免首次展示时读取上一轮的草稿。
+@Observable
+final class SheetDraft<Value>: Identifiable {
+    let id = UUID()
+    var value: Value
+    init(_ value: Value) { self.value = value }
 }

@@ -3,7 +3,7 @@ import SwiftUI
 import AppKit
 @testable import IPABuilder
 
-final class V12CloudAndVaultTests: XCTestCase {
+final class CloudDistributionAndVaultTests: XCTestCase {
     func testAppStoreConnectAPIParsersHandleAppBuildStatesAndDuplicateUDID() {
         let appJSON = #"{"data":[{"id":"6449999999","type":"apps"}]}"#.data(using: .utf8)!
         XCTAssertEqual(AppStoreConnectAPIService.parseAppIDJSON(appJSON), "6449999999")

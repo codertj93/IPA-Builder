@@ -1,8 +1,16 @@
 import SwiftUI
 import AppKit
 
+final class IPABuilderAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillTerminate(_ notification: Notification) {
+        // 退出时同步安全还原可能开启的 macOS 系统代理托管，绝不残留断网配置
+        SystemProxyManager.restoreSynchronouslyOnTerminateIfNeeded()
+    }
+}
+
 @main
 struct IPABuilderApp: App {
+    @NSApplicationDelegateAdaptor(IPABuilderAppDelegate.self) private var appDelegate
     #if DEBUG
     // 宿主测试与界面自动化不能读取用户工程或启动真实设备扫描。
     @State private var store = AppStore(inMemoryOnly:
@@ -68,6 +76,9 @@ struct IPABuilderApp: App {
 
                 Button("真机工作台") { store.openDeviceHub() }
                     .keyboardShortcut("d", modifiers: [.command, .shift])
+
+                Button("网络抓包工作台") { store.navigate(to: .networkDebugger) }
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
 
                 Button(store.presentationPrivacyMode ? "关闭演示隐私模式" : "开启演示隐私模式") {
                     store.presentationPrivacyMode.toggle()
@@ -146,7 +157,7 @@ struct IPABuilderApp: App {
             }
         }
 
-        // v1.2.0 多态感知菜单栏图标：实时透传打包进度 / TestFlight 云端处理 / 队列 / 过期提醒
+        // 多态感知菜单栏图标：实时透传打包进度 / TestFlight 云端处理 / 队列 / 过期提醒
         MenuBarExtra(isInserted: $store.showMenuBarExtra) {
             MenuBarConsoleView(store: store)
                 .environment(\.colorScheme, store.resolvedColorScheme)

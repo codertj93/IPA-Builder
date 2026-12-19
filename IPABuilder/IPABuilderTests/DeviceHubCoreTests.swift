@@ -4,7 +4,7 @@ import CryptoKit
 import AppKit
 @testable import IPABuilder
 
-final class V12DeviceHubTests: XCTestCase {
+final class DeviceHubCoreTests: XCTestCase {
     func testDeviceHubJSONParsersFilterSystemNoiseAndSortProperly() {
         let lockJSON = #"{"result":{"passcodeRequired":true}}"#.data(using: .utf8)!
         XCTAssertEqual(DeviceHubService.parseLockStateJSON(lockJSON), true)

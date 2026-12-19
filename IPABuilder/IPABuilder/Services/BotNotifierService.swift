@@ -475,7 +475,7 @@ nonisolated enum BotNotifierService {
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 30
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await BusinessNetwork.session.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
         return (status, data)
     }

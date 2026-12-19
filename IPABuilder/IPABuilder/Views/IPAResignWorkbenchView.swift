@@ -480,7 +480,7 @@ struct IPAResignWorkbenchView: View {
                                         .font(AppFont.caption)
                                 }
                                 .buttonStyle(.bordered)
-                                .controlSize(.mini)
+                                .controlSize(.small)
                             }
                         }
                     }

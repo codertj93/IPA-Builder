@@ -3,7 +3,7 @@ import SwiftUI
 import AppKit
 @testable import IPABuilder
 
-final class V12InspectorResignTests: XCTestCase {
+final class IPAInspectorAndResignTests: XCTestCase {
     func testDeepAnalyzerCryptIDLinkedLibsAssetUtilAndDuplicates() throws {
         let encOut = """
         Load command 12

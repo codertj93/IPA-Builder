@@ -28,7 +28,7 @@ struct SettingsView: View {
                             .controlSize(.small)
                             .disabled(!store.hasCustomAppearanceSettings)
                             .fixedSize()
-                            .help("一键重置为默认外观（跟随系统 · 深海蓝 · 曜石暖瓷）")
+                            .help("恢复默认外观（跟随系统 · 深海蓝 · 曜石暖瓷）")
                         }
                         Divider()
                         HStack(spacing: 12) {
@@ -75,9 +75,10 @@ struct SettingsView: View {
                                     } label: {
                                         Label(store.customBackdropPath == nil ? "上传自定义背景" : "更换背景图", systemImage: "photo.badge.plus")
                                             .font(AppFont.caption)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
+                                    .buttonStyle(TactilePrimaryButtonStyle())
                                     .fixedSize()
                                 }
                             }
@@ -313,7 +314,7 @@ struct SettingsView: View {
                                 StatusPill(text: appVersionLabel, tint: store.accentPalette.readableForeground(for: colorScheme))
                                 if let latest = store.latestAvailableRelease {
                                     Button {
-                                        store.showUpdateSheet = true
+                                        store.presentedRelease = latest
                                     } label: {
                                         StatusPill(text: "发现新版 v\(latest.version)", icon: "arrow.down.circle.fill", tint: .green)
                                     }
@@ -619,7 +620,7 @@ struct SettingsView: View {
     }
 
     private var appVersionLabel: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "12"
         return "v\(short) (\(build))"
     }

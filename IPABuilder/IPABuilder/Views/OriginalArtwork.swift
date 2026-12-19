@@ -154,6 +154,8 @@ struct StudioModuleIcon: View {
             return [Color(red: 0.12, green: 0.72, blue: 0.98), Color(red: 0.06, green: 0.42, blue: 0.76)]
         case .devices:
             return [Color(red: 0.16, green: 0.80, blue: 0.48), Color(red: 0.04, green: 0.52, blue: 0.32)]
+        case .networkDebugger:
+            return [Color(red: 0.56, green: 0.36, blue: 0.98), Color(red: 0.34, green: 0.18, blue: 0.80)]
         case .signingAssets:
             return [Color(red: 0.98, green: 0.68, blue: 0.20), Color(red: 0.78, green: 0.40, blue: 0.08)]
         case .distribute:
@@ -183,6 +185,13 @@ struct StudioModuleIcon: View {
                     .padding(1)
             case .devices:
                 Image(systemName: "iphone")
+                    .resizable()
+                    .scaledToFit()
+                    .fontWeight(.semibold)
+                    .foregroundStyle(.white)
+                    .padding(1)
+            case .networkDebugger:
+                Image(systemName: "antenna.radiowaves.left.and.right")
                     .resizable()
                     .scaledToFit()
                     .fontWeight(.semibold)
@@ -735,53 +744,6 @@ struct DSYMPlatformBadge: View {
     }
 }
 
-struct TechStackBadge: View {
-    let stack: ProjectTechStack
-    var size: CGFloat = 24
-
-    var body: some View {
-        switch stack {
-        case .nativeIOS:
-            OriginalVectorBadge(
-                gradientColors: [Color(red: 0.24, green: 0.50, blue: 0.96), Color(red: 0.14, green: 0.30, blue: 0.78)],
-                size: size
-            ) {
-                Image(systemName: "apple.logo")
-                    .resizable()
-                    .scaledToFit()
-                    .foregroundStyle(.white)
-            }
-        case .flutter:
-            OriginalVectorBadge(
-                gradientColors: [Color(red: 0.22, green: 0.76, blue: 1.0), Color(red: 0.06, green: 0.42, blue: 0.88)],
-                size: size
-            ) {
-                LayeredChevronShape()
-                    .fill(.white)
-            }
-        case .reactNative:
-            OriginalVectorBadge(
-                gradientColors: [Color(red: 0.10, green: 0.76, blue: 0.86), Color(red: 0.08, green: 0.48, blue: 0.74)],
-                size: size
-            ) {
-                Image(systemName: "atom")
-                    .resizable()
-                    .scaledToFit()
-                    .foregroundStyle(.white)
-            }
-        case .hybridOther:
-            OriginalVectorBadge(
-                gradientColors: [Color(red: 0.56, green: 0.36, blue: 0.96), Color(red: 0.34, green: 0.24, blue: 0.82)],
-                size: size
-            ) {
-                Image(systemName: "square.stack.3d.up.fill")
-                    .resizable()
-                    .scaledToFit()
-                    .foregroundStyle(.white)
-            }
-        }
-    }
-}
 
 // MARK: - 100% 原创 3D 光学玻璃主视觉与空状态插画（v1.1.0 Direction A）
 

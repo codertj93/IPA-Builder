@@ -84,7 +84,7 @@ struct BuildWizardView: View {
                             .font(AppFont.caption)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .controlSize(.small)
                     .popover(isPresented: $showGlossaryPopover) {
                         microGlossaryPopover
                             .environment(\.colorScheme, store.resolvedColorScheme)
@@ -152,7 +152,7 @@ struct BuildWizardView: View {
                             || (scan?.dependencyStatus.nodeModulesReady == false)
                         FlowLayout(spacing: 8) {
                             if depNeedsRepair {
-                                Button("一键修复工程依赖") {
+                                Button("修复工程依赖") {
                                     Task {
                                         if scan?.dependencyStatus.flutterGeneratedReady == false {
                                             await store.runFlutterPubGet(for: project.id)
@@ -196,7 +196,7 @@ struct BuildWizardView: View {
                                 store.showToast("已复制完整设备 UDID")
                             }
                             .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .controlSize(.small)
                         }
                     } else {
                         HStack(spacing: 8) {
@@ -210,7 +210,7 @@ struct BuildWizardView: View {
                                 Task { await store.deviceHub.refreshDevices(force: true) }
                             }
                             .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .controlSize(.small)
                         }
                     }
                 }
@@ -253,7 +253,7 @@ struct BuildWizardView: View {
                             store.navigateToConfigureDistribution(for: project.selectedPackagingType)
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                     } else {
                         Picker("", selection: Binding<UUID?>(
                             get: { store.effectiveSelectedDistribution(for: project)?.id },
@@ -296,7 +296,7 @@ struct BuildWizardView: View {
                         store.changelogDraft = formatted
                         store.showToast("已按「\(selectedAudience.title)」润色更新说明")
                     } label: {
-                        Label("一键润色文案", systemImage: "wand.and.stars")
+                        Label("润色更新说明", systemImage: "wand.and.stars")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

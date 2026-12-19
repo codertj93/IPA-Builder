@@ -167,7 +167,7 @@ struct DeviceWorkbenchView: View {
     @State private var revealSerialNumber: Bool = false
     @State private var isWorkingAction: Bool = false
     @State private var isCapturingScreenshot: Bool = false
-    @State private var showLivePreviewFullscreen: Bool = false
+    @State private var fullscreenDevice: ConnectedIOSDevice?
     @State private var actionFeedback: (succeeded: Bool, text: String)? = nil
     @State private var blockedInstallIPAPath: String? = nil
     @State private var isDropTargeted: Bool = false
@@ -176,6 +176,17 @@ struct DeviceWorkbenchView: View {
     // 截屏选中与全屏 Lightbox 预览
     @State private var selectedScreenshotID: UUID? = nil
     @State private var lightboxScreenshot: DeviceScreenshotItem? = nil
+
+    // 一键真机 UDID 授权目标
+    private struct DeviceAuthorizeTarget: Identifiable {
+        let id = UUID()
+        let device: ConnectedIOSDevice
+        let projectID: UUID
+        let projectName: String
+        let bundleID: String
+        let localIPAPath: String?
+    }
+    @State private var authorizeTarget: DeviceAuthorizeTarget? = nil
 
     // 开发包沙盒双向文件直通浏览器目标应用
     @State private var sandboxBrowserTarget: DeviceInstalledApp? = nil
@@ -382,18 +393,28 @@ struct DeviceWorkbenchView: View {
                 onSaveAs: { path in saveScreenshotFile(from: path) }
             )
         }
-        .sheet(isPresented: $showLivePreviewFullscreen) {
-            if let device = activeOnlineDevice {
-                DeviceLiveMirrorFullscreenSheet(
-                    device: device,
-                    displayName: DeviceHubService.displayName(for: device, privacyMode: store.presentationPrivacyMode),
-                    privacyMode: store.presentationPrivacyMode,
-                    previewStore: livePreview
-                )
-                .environment(store)
-                .environment(\.colorScheme, store.resolvedColorScheme)
-                .preferredColorScheme(store.resolvedColorScheme)
-            }
+        .sheet(item: $authorizeTarget) { target in
+            DeviceUDIDAuthorizeSheet(
+                store: store,
+                device: target.device,
+                projectID: target.projectID,
+                projectName: target.projectName,
+                bundleID: target.bundleID,
+                localIPAPath: target.localIPAPath
+            )
+            .environment(\.colorScheme, store.resolvedColorScheme)
+            .preferredColorScheme(store.resolvedColorScheme)
+        }
+        .sheet(item: $fullscreenDevice) { device in
+            DeviceLiveMirrorFullscreenSheet(
+                device: device,
+                displayName: DeviceHubService.displayName(for: device, privacyMode: store.presentationPrivacyMode),
+                privacyMode: store.presentationPrivacyMode,
+                previewStore: livePreview
+            )
+            .environment(store)
+            .environment(\.colorScheme, store.resolvedColorScheme)
+            .preferredColorScheme(store.resolvedColorScheme)
         }
         .alert(
             pendingDeviceAction?.title ?? "确认设备操作？",
@@ -462,7 +483,7 @@ struct DeviceWorkbenchView: View {
             Task { await hub.refreshDevices(silent: true, minInterval: 0) }
         }
         .onChange(of: hub.selectedDeviceID) { _, _ in
-            showLivePreviewFullscreen = false
+            fullscreenDevice = nil
             revealSerialNumber = false
             lightboxScreenshot = nil
             actionFeedback = nil
@@ -571,12 +592,12 @@ struct DeviceWorkbenchView: View {
                     Button {
                         chooseAndBatchInstallLocalIPA()
                     } label: {
-                        Label("选择本地 .ipa 安装到全部 \(batchInstallableDevices.count) 台可直装真机...", systemImage: "doc.badge.plus")
+                        Label("选择本地 .ipa 安装到全部 \(batchInstallableDevices.count) 台可直装真机…", systemImage: "doc.badge.plus")
                     }
                 } label: {
                     Label(
                         hub.isBatchInstalling
-                            ? "正在并发安装..."
+                            ? "正在并发安装…"
                             : "批量装机 (\(batchInstallableDevices.count) 台可直装)",
                         systemImage: "square.stack.3d.down.forward.fill"
                     )
@@ -671,7 +692,7 @@ struct DeviceWorkbenchView: View {
                             hub.batchInstallStatuses.removeAll()
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                     }
                 }
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 8) {
@@ -761,7 +782,7 @@ struct DeviceWorkbenchView: View {
                                 .font(AppFont.caption)
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                         .fixedSize()
 
                         Button {
@@ -773,7 +794,7 @@ struct DeviceWorkbenchView: View {
                                 .font(AppFont.caption)
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                         .fixedSize()
                         .help("一键复制设备名、型号、iOS 版本与 UDID，方便直接发送给管理员登记白名单")
                     }
@@ -837,7 +858,7 @@ struct DeviceWorkbenchView: View {
                             exportAppleDevicesTSV(devices: onlineDevices)
                         } label: {
                             Label(
-                                onlineDevices.count > 1 ? "导出全部 \(onlineDevices.count) 台 Apple 设备登记表 (.txt)..." : "导出 Apple 设备登记表 (.txt)...",
+                                onlineDevices.count > 1 ? "导出全部 \(onlineDevices.count) 台 Apple 设备登记表 (.txt)…" : "导出 Apple 设备登记表 (.txt)…",
                                 systemImage: "square.and.arrow.up"
                             )
                         }
@@ -849,7 +870,7 @@ struct DeviceWorkbenchView: View {
                         Button {
                             gatherDeviceSysdiagnose(device: device)
                         } label: {
-                            Label("拉取 Sysdiagnose 诊断包...", systemImage: "stethoscope")
+                            Label("拉取 Sysdiagnose 诊断包…", systemImage: "stethoscope")
                         }
                         .disabled(isWorkingAction || !device.supportsCoreDeviceCommands)
                         Divider()
@@ -859,7 +880,7 @@ struct DeviceWorkbenchView: View {
                                 kind: .reboot
                             )
                         } label: {
-                            Label("重启此真机...", systemImage: "power")
+                            Label("重启此真机…", systemImage: "power")
                         }.disabled(isWorkingAction || !device.supportsCoreDeviceCommands)
                     } label: {
                         Image(systemName: "ellipsis.circle")
@@ -1086,12 +1107,12 @@ struct DeviceWorkbenchView: View {
                     selectedSection = .apps
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .controlSize(.small)
                 Button("截屏与排障") {
                     selectedSection = .captureDiagnostics
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .controlSize(.small)
                 Spacer(minLength: 8)
                 Text("会话数据仅本次运行保留")
                     .font(AppFont.captionRegular)
@@ -1251,7 +1272,7 @@ struct DeviceWorkbenchView: View {
                                 lightboxScreenshot = shot
                             },
                             onOpenFullscreen: {
-                                showLivePreviewFullscreen = true
+                                fullscreenDevice = device
                             },
                             compactHeight: compactHeight
                         ).environment(store)
@@ -1345,59 +1366,61 @@ struct DeviceWorkbenchView: View {
             // Card 2: 本机工程装机准入与快捷直装（核心闭环：UDID 白名单交叉核验 + 真机/产物版本对比 + 一键安装/升级/冷重启/沙盒直通）
             projectEligibilityAndInstallCard(device: device)
 
-            // Card 3: 本次会话装机记录（仅发生装机后按需显示，零空态噪音）
-            if !hub.sessionInstallLogs.isEmpty {
-                SurfaceCard(padding: 16) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        SectionHeaderRow(
-                            title: "本次会话装机记录（\(hub.sessionInstallLogs.count)）",
-                            subtitle: "记录本次启动以来的真机安装结果与耗时，便于多包连续联调核对",
-                            icon: "clock.arrow.circlepath"
-                        ) {
-                            Button("清空记录") {
-                                hub.sessionInstallLogs.removeAll()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+            sessionInstallHistory
+        }
+    }
+
+    // MARK: - Device Overview 2.0 Ledger & Remote Appearance QA Helpers
+
+    @ViewBuilder
+    private var sessionInstallHistory: some View {
+        if !hub.sessionInstallLogs.isEmpty {
+            SurfaceCard(padding: 16) {
+                VStack(alignment: .leading, spacing: 10) {
+                    SectionHeaderRow(
+                        title: "本次会话装机记录（\(hub.sessionInstallLogs.count)）",
+                        subtitle: "记录本次启动以来的真机安装结果与耗时，便于多包连续联调核对",
+                        icon: "clock.arrow.circlepath"
+                    ) {
+                        Button("清空记录") {
+                            hub.sessionInstallLogs.removeAll()
                         }
-
-                        Divider()
-
-                        VStack(spacing: 6) {
-                            ForEach(hub.sessionInstallLogs.prefix(6)) { log in
-                                HStack(spacing: 10) {
-                                    Image(systemName: log.succeeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                                        .foregroundStyle(log.succeeded ? .green : .red)
-                                    VStack(alignment: .leading, spacing: 1.5) {
-                                        HStack(spacing: 6) {
-                                            Text(log.ipaFileName)
-                                                .font(AppFont.bodyMedium)
-                                                .lineLimit(1)
-                                            StatusPill(text: log.deviceName, tint: .secondary)
-                                        }
-                                        Text(log.message)
-                                            .font(AppFont.captionRegular)
-                                            .foregroundStyle(.secondary)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    Divider()
+                    VStack(spacing: 6) {
+                        ForEach(hub.sessionInstallLogs.prefix(6)) { log in
+                            HStack(spacing: 10) {
+                                Image(systemName: log.succeeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                                    .foregroundStyle(log.succeeded ? .green : .red)
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    HStack(spacing: 6) {
+                                        Text(log.ipaFileName)
+                                            .font(AppFont.bodyMedium)
                                             .lineLimit(1)
-                                            .truncationMode(.tail)
+                                        StatusPill(text: log.deviceName, tint: .secondary)
                                     }
-                                    Spacer(minLength: 8)
-                                    Text(String(format: "%.1fs · %@", log.durationSeconds, AppDateFormat.formatTime(log.timestamp)))
-                                        .font(AppFont.code(10.5))
-                                        .foregroundStyle(.tertiary)
+                                    Text(log.message)
+                                        .font(AppFont.captionRegular)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                                Spacer(minLength: 8)
+                                Text(String(format: "%.1fs · %@", log.durationSeconds, AppDateFormat.formatTime(log.timestamp)))
+                                    .font(AppFont.code(10.5))
+                                    .foregroundStyle(.tertiary)
                             }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
                         }
                     }
                 }
             }
         }
     }
-
-    // MARK: - Device Overview 2.0 Ledger & Remote Appearance QA Helpers
 
     private func specLedgerDoubleRow(
         leftLabel: String,
@@ -1807,6 +1830,23 @@ struct DeviceWorkbenchView: View {
                         }
                     } else {
                         Button {
+                            authorizeTarget = DeviceAuthorizeTarget(
+                                device: device,
+                                projectID: row.id,
+                                projectName: row.projectName,
+                                bundleID: row.bundleIdentifier,
+                                localIPAPath: ipaPath
+                            )
+                        } label: {
+                            Label("一键授权", systemImage: "checkmark.seal")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("通过 Apple 官方 API 一键登记此设备 UDID 并安全同步新描述文件")
+
+                        Button {
                             ClipboardHelper.copy(device.udid)
                             store.showToast("已复制 UDID，请前往 Apple 后台添加白名单")
                         } label: {
@@ -1828,6 +1868,23 @@ struct DeviceWorkbenchView: View {
                         .fixedSize()
                     }
                 } else if !row.whitelistState.isInstallAllowed {
+                    Button {
+                        authorizeTarget = DeviceAuthorizeTarget(
+                            device: device,
+                            projectID: row.id,
+                            projectName: row.projectName,
+                            bundleID: row.bundleIdentifier,
+                            localIPAPath: row.latestInstallableRecord?.ipaPath
+                        )
+                    } label: {
+                        Label("一键授权", systemImage: "checkmark.seal")
+                            .font(AppFont.caption)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("通过 Apple 官方 API 一键登记此设备 UDID 并安全同步新描述文件")
+
                     Button {
                         ClipboardHelper.copy(device.udid)
                         store.showToast("已复制 UDID，方便添加到此工程白名单")
@@ -1959,7 +2016,7 @@ struct DeviceWorkbenchView: View {
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let dir = panel.url else { return }
         isWorkingAction = true
-        actionFeedback = (true, "正在从「\(DeviceHubService.displayName(for: device, privacyMode: store.presentationPrivacyMode))」抓取 Apple 官方 Sysdiagnose 诊断包（约需 1～2 分钟，请保持连接）...")
+        actionFeedback = (true, "正在从「\(DeviceHubService.displayName(for: device, privacyMode: store.presentationPrivacyMode))」抓取 Apple 官方 Sysdiagnose 诊断包（约需 1～2 分钟，请保持连接）…")
         Task {
             let res = await DeviceHubService.gatherSysdiagnose(device: device, destinationDir: dir.path)
             actionFeedback = res
@@ -1996,7 +2053,7 @@ struct DeviceWorkbenchView: View {
                     .pickerStyle(.segmented)
                     .fixedSize()
 
-                    AppGlassSearchField(placeholder: "搜索应用名或 Bundle ID...", text: $appSearchQuery)
+                    AppGlassSearchField(placeholder: "搜索应用名或 Bundle ID…", text: $appSearchQuery)
                         .frame(maxWidth: 260)
 
                     Spacer()
@@ -2057,7 +2114,7 @@ struct DeviceWorkbenchView: View {
                     VStack(spacing: 10) {
                         if hub.isLoadingDeviceDetails {
                             ProgressView()
-                            Text("正在读取真机应用列表...")
+                            Text("正在读取真机应用列表…")
                                 .font(AppFont.secondary)
                                 .foregroundStyle(.secondary)
                         } else if let diagnostic = hub.appInventoryDiagnostic,
@@ -2196,7 +2253,7 @@ struct DeviceWorkbenchView: View {
                                 HStack(spacing: 5) {
                                     if isWorkingAction { ProgressView().controlSize(.mini) }
                                     else { Image(systemName: device.supportsCoreDeviceCommands ? "camera.fill" : "arrow.left") }
-                                    Text(device.supportsCoreDeviceCommands ? (isCapturingScreenshot ? "截屏中..." : "立即截屏") : "返回概览")
+                                    Text(device.supportsCoreDeviceCommands ? (isCapturingScreenshot ? "截屏中…" : "立即截屏") : "返回概览")
                                 }
                             }
                             .buttonStyle(.borderedProminent)
@@ -2283,7 +2340,7 @@ struct DeviceWorkbenchView: View {
                                     Button {
                                         saveScreenshotFile(from: shot.filePath)
                                     } label: {
-                                        Label("另存为 PNG...", systemImage: "square.and.arrow.down")
+                                        Label("另存为 PNG…", systemImage: "square.and.arrow.down")
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.regular)
@@ -2349,7 +2406,7 @@ struct DeviceWorkbenchView: View {
                             Image(systemName: "photo.on.rectangle.angled")
                                 .font(.system(size: 34))
                                 .foregroundStyle(.tertiary)
-                            Text(device.supportsCoreDeviceCommands ? "点击右上角「立即截屏」获取当前真机无损 PNG 画面" : "在设备概览中开启实况，点「保存画面」即可在这里查看。")
+                            Text(device.supportsCoreDeviceCommands ? "点击右上角「立即截屏」获取当前真机无损 PNG 画面" : "在设备概览中开启实况后，点击「保存画面」即可在此查看。")
                                 .font(AppFont.secondary)
                                 .foregroundStyle(.secondary)
                             Text("支持连续拍摄、点击全屏原图缩放查看、用系统「预览」打开与一键复制")
@@ -2373,55 +2430,7 @@ struct DeviceWorkbenchView: View {
                 deepLinkCard(device: device)
             }
 
-            // Card 3: 本次会话装机记录（仅发生装机后按需显示，零空态噪音）
-            if !hub.sessionInstallLogs.isEmpty {
-                SurfaceCard(padding: 16) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        SectionHeaderRow(
-                            title: "本次会话装机记录（\(hub.sessionInstallLogs.count)）",
-                            subtitle: "记录本次启动以来的真机安装结果与耗时，便于多包连续联调核对",
-                            icon: "clock.arrow.circlepath"
-                        ) {
-                            Button("清空记录") {
-                                hub.sessionInstallLogs.removeAll()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                        }
-
-                        Divider()
-
-                        VStack(spacing: 6) {
-                            ForEach(hub.sessionInstallLogs.prefix(6)) { log in
-                                HStack(spacing: 10) {
-                                    Image(systemName: log.succeeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                                        .foregroundStyle(log.succeeded ? .green : .red)
-                                    VStack(alignment: .leading, spacing: 1.5) {
-                                        HStack(spacing: 6) {
-                                            Text(log.ipaFileName)
-                                                .font(AppFont.bodyMedium)
-                                                .lineLimit(1)
-                                            StatusPill(text: log.deviceName, tint: .secondary)
-                                        }
-                                        Text(log.message)
-                                            .font(AppFont.captionRegular)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                    }
-                                    Spacer(minLength: 8)
-                                    Text(String(format: "%.1fs · %@", log.durationSeconds, AppDateFormat.formatTime(log.timestamp)))
-                                        .font(AppFont.code(10.5))
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
-                            }
-                        }
-                    }
-                }
-            }
+            sessionInstallHistory
 
         }
     }
@@ -2432,7 +2441,7 @@ struct DeviceWorkbenchView: View {
                 SectionHeaderRow(
                     title: "URL Scheme / Universal Link 真机唤起",
                     subtitle: device.supportsRemoteProcessControl
-                        ? "用一条命令直达任意页面，免去在手机上逐层点击"
+                        ? "直接向真机发送 URL Scheme 或 Universal Link，快速验证目标页面跳转"
                         : remoteControlUnavailableReason,
                     icon: "arrow.up.forward.app.fill"
                 )
@@ -2480,7 +2489,7 @@ struct DeviceWorkbenchView: View {
                                         deepLinkInput = tpl.materialize(with: [:])
                                     }
                                     .buttonStyle(.bordered)
-                                    .controlSize(.mini)
+                                    .controlSize(.small)
                                     Button {
                                         store.updateProject(proj.id) { p in
                                             p.deepLinkTemplates.removeAll { $0.id == tpl.id }
@@ -2489,7 +2498,7 @@ struct DeviceWorkbenchView: View {
                                         Image(systemName: "trash")
                                     }
                                     .buttonStyle(.bordered)
-                                    .controlSize(.mini)
+                                    .controlSize(.small)
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
@@ -2535,7 +2544,7 @@ struct DeviceWorkbenchView: View {
                     ) {
                         HStack(spacing: 8) {
                             if !hub.crashLogFiles.isEmpty {
-                                AppGlassSearchField(placeholder: "按应用名搜索崩溃日志...", text: $crashSearchQuery)
+                                AppGlassSearchField(placeholder: "按应用名搜索崩溃日志…", text: $crashSearchQuery)
                                     .frame(width: 200)
                             }
                             Button {
@@ -2562,7 +2571,7 @@ struct DeviceWorkbenchView: View {
                     Divider()
 
                     if hub.crashLogFiles.isEmpty {
-                        Text(hub.isLoadingDeviceDetails ? "正在读取崩溃日志..." : "当前未发现新的 .ips / .crash 应用崩溃记录。")
+                        Text(hub.isLoadingDeviceDetails ? "正在读取崩溃日志…" : "当前未发现新的 .ips / .crash 应用崩溃记录。")
                             .font(AppFont.secondary)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 8)
@@ -2636,7 +2645,7 @@ struct DeviceWorkbenchView: View {
                                 Button {
                                     chooseAndInstallProfile(to: device)
                                 } label: {
-                                    Label("选择本地 .mobileprovision 文件...", systemImage: "doc.badge.plus")
+                                    Label("选择本地 .mobileprovision 文件…", systemImage: "doc.badge.plus")
                                 }
                                 let localValid = store.localProvisioningProfiles.filter { !$0.isExpired }
                                 if !localValid.isEmpty {
@@ -2707,7 +2716,7 @@ struct DeviceWorkbenchView: View {
                                         )
                                     }
                                     .buttonStyle(.bordered)
-                                    .controlSize(.mini)
+                                    .controlSize(.small)
                                     .fixedSize()
                                     .disabled(isWorkingAction)
                                 }
@@ -2758,11 +2767,11 @@ struct DeviceWorkbenchView: View {
                     } else {
                         Text("连接物理 iPhone / iPad，开启真机交付与排障")
                             .font(AppFont.display(20, weight: .bold))
-                        Text("插上 USB 数据线将通过底层硬件事件自动感应上线（零后台轮询耗电），支持硬件信息概览、IPA 直装、高清截屏原图预览与崩溃符号化。")
+                        Text("通过 USB 连接物理 iPhone 或 iPad，自动识别设备状态；\n支持硬件信息概览、IPA 安装、高清截屏原图预览与崩溃符号化。")
                             .font(AppFont.body)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                            .frame(maxWidth: 540)
+                            .frame(maxWidth: 580)
                     }
                 }
 
@@ -2798,11 +2807,12 @@ struct DeviceWorkbenchView: View {
                             await hub.loadDetailsForSelectedDevice()
                         }
                     } label: {
-                        Label(hub.isScanning ? "正在检测..." : "立即检测真机", systemImage: "arrow.clockwise")
-                            .padding(.horizontal, 8)
+                        Label(hub.isScanning ? "正在检测…" : "立即检测真机", systemImage: "arrow.clockwise")
+                            .font(AppFont.bodySemibold)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
+                    .buttonStyle(TactilePrimaryButtonStyle())
                     .disabled(hub.isScanning)
 
                     if let firstShot = hub.capturedScreenshots.first {
@@ -2820,12 +2830,13 @@ struct DeviceWorkbenchView: View {
                     .frame(maxWidth: 560)
                     .padding(.top, 4)
 
-                HStack(spacing: 16) {
+                HStack(alignment: .top, spacing: 14) {
                     guideStep(number: "1", title: "连接 USB 数据线", detail: "支持有线与同局域网已配对无线真机")
                     guideStep(number: "2", title: "信任此电脑", detail: "在当前设备弹窗点按「信任」并输入锁屏密码")
                     guideStep(number: "3", title: "开启开发者模式", detail: "iOS 16+ 在「设置 → 隐私与安全性」开启")
                 }
-                .frame(maxWidth: 680)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 700)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 20)
@@ -2833,7 +2844,7 @@ struct DeviceWorkbenchView: View {
     }
 
     private func guideStep(number: String, title: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(number)
                     .font(AppFont.code(11, weight: .bold))
@@ -2848,9 +2859,13 @@ struct DeviceWorkbenchView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(14)
         .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.07), lineWidth: AppStroke.hairline)
+        )
     }
 
     // MARK: - Actions & Helpers
@@ -3184,6 +3199,9 @@ private struct DeviceScreenshotLightboxSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var currentID: UUID
     @State private var actualPixelZoom: Bool = false
+    @State private var activeTool: ScreenshotAnnotationTool? = nil
+    @State private var strokesByScreenshotID: [UUID: [ScreenshotAnnotationStroke]] = [:]
+    @State private var draftStroke: ScreenshotAnnotationStroke? = nil
 
     init(
         initialItem: DeviceScreenshotItem,
@@ -3209,10 +3227,14 @@ private struct DeviceScreenshotLightboxSheet: View {
         return allItems[currentIndex]
     }
 
+    private var currentStrokes: [ScreenshotAnnotationStroke] {
+        strokesByScreenshotID[currentItem.id] ?? []
+    }
+
     var body: some View {
         let img = MediaCacheService.shared.deviceScreenshotImage(atPath: currentItem.filePath)
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(URL(fileURLWithPath: currentItem.filePath).lastPathComponent)
                         .font(AppFont.bodySemibold)
@@ -3222,7 +3244,56 @@ private struct DeviceScreenshotLightboxSheet: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Spacer()
+                Spacer(minLength: 6)
+
+                // 轻量矢量标注工具栏（红框 / 箭头 / 马赛克）
+                HStack(spacing: 4) {
+                    Button {
+                        activeTool = nil
+                    } label: {
+                        Label("浏览", systemImage: "hand.point.up.left")
+                            .font(AppFont.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(activeTool == nil ? .accentColor : nil)
+                    .controlSize(.small)
+
+                    ForEach(ScreenshotAnnotationTool.allCases) { tool in
+                        Button {
+                            activeTool = (activeTool == tool) ? nil : tool
+                            if activeTool != nil { actualPixelZoom = false }
+                        } label: {
+                            Label(tool.title, systemImage: tool.iconName)
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(activeTool == tool ? .red : nil)
+                        .controlSize(.small)
+                    }
+
+                    if !currentStrokes.isEmpty {
+                        Button {
+                            var list = currentStrokes
+                            list.removeLast()
+                            strokesByScreenshotID[currentItem.id] = list
+                        } label: {
+                            Image(systemName: "arrow.uturn.backward")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .keyboardShortcut("z", modifiers: .command)
+                        .help("撤销上一笔标注 (⌘Z)")
+
+                        Button {
+                            strokesByScreenshotID[currentItem.id] = []
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("清空当前图片全部标注")
+                    }
+                }
 
                 if allItems.count > 1 {
                     HStack(spacing: 4) {
@@ -3235,10 +3306,11 @@ private struct DeviceScreenshotLightboxSheet: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
-                        Text("\(currentIndex + 1) / \(allItems.count)")
+                        Text("\(currentIndex + 1)/\(allItems.count)")
                             .font(AppFont.code(11))
+                            .monospacedDigit()
                             .foregroundStyle(.secondary)
-                            .frame(minWidth: 42)
+                            .frame(minWidth: 36)
 
                         Button {
                             let next = (currentIndex + 1) % allItems.count
@@ -3251,39 +3323,47 @@ private struct DeviceScreenshotLightboxSheet: View {
                     }
                 }
 
-                Button {
-                    actualPixelZoom.toggle()
-                } label: {
-                    Label(actualPixelZoom ? "适应窗口" : "1:1 原尺寸", systemImage: actualPixelZoom ? "arrow.down.right.and.arrow.up.left" : "plus.magnifyingglass")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                if let img {
+                if activeTool == nil {
                     Button {
-                        onCopy(img)
+                        actualPixelZoom.toggle()
                     } label: {
-                        Label("复制", systemImage: "doc.on.doc")
+                        Label(actualPixelZoom ? "适应" : "1:1", systemImage: actualPixelZoom ? "arrow.down.right.and.arrow.up.left" : "plus.magnifyingglass")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
 
-                Button {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: currentItem.filePath))
-                } label: {
-                    Label("系统预览", systemImage: "eye")
+                if let img {
+                    Button {
+                        let rendered = currentStrokes.isEmpty ? img : Self.composeAnnotatedImage(base: img, strokes: currentStrokes)
+                        onCopy(rendered)
+                    } label: {
+                        Label(currentStrokes.isEmpty ? "复制" : "复制标注图", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .keyboardShortcut("c", modifiers: .command)
+                    .help("将当前画面（含标注）复制到剪贴板 (⌘C)")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
 
-                Button {
-                    onSaveAs(currentItem.filePath)
-                } label: {
-                    Label("另存为", systemImage: "square.and.arrow.down")
+                if let img, !currentStrokes.isEmpty {
+                    Button {
+                        saveAnnotatedCopy(base: img, strokes: currentStrokes)
+                    } label: {
+                        Label("存标注副本", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("另存为带标注的新 PNG 副本，保留原始无损截屏")
+                } else {
+                    Button {
+                        onSaveAs(currentItem.filePath)
+                    } label: {
+                        Label("另存为", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
 
                 Button("关闭") {
                     dismiss()
@@ -3292,26 +3372,23 @@ private struct DeviceScreenshotLightboxSheet: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
 
-            Divider()
+            AppDivider()
 
             ZStack {
                 (resolvedColorScheme == .dark ? Color.black.opacity(0.86) : Color(nsColor: .underPageBackgroundColor))
 
                 if let img {
-                    if actualPixelZoom {
+                    if actualPixelZoom && activeTool == nil {
                         ScrollView([.horizontal, .vertical]) {
                             Image(nsImage: img)
                                 .padding(20)
                         }
                     } else {
-                        Image(nsImage: img)
-                            .resizable()
-                            .scaledToFit()
+                        annotatableImageStage(image: img)
                             .padding(20)
-                            .shadow(color: .black.opacity(0.24), radius: 16, x: 0, y: 6)
                     }
                 } else {
                     Text("无法加载图片文件")
@@ -3320,9 +3397,199 @@ private struct DeviceScreenshotLightboxSheet: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 820, height: 700)
+        .frame(width: 920, height: 740)
         .environment(\.colorScheme, resolvedColorScheme)
         .preferredColorScheme(resolvedColorScheme)
+    }
+
+    private func annotatableImageStage(image: NSImage) -> some View {
+        let aspect = max(0.1, image.size.width / max(1, image.size.height))
+        let allStrokes = currentStrokes + (draftStroke.map { [$0] } ?? [])
+
+        return Image(nsImage: image)
+            .resizable()
+            .aspectRatio(aspect, contentMode: .fit)
+            .overlay {
+                GeometryReader { geo in
+                    Canvas { ctx, size in
+                        for stroke in allStrokes {
+                            let sx = stroke.startNormalizedX * size.width
+                            let sy = stroke.startNormalizedY * size.height
+                            let ex = stroke.endNormalizedX * size.width
+                            let ey = stroke.endNormalizedY * size.height
+                            let rect = CGRect(
+                                x: min(sx, ex),
+                                y: min(sy, ey),
+                                width: abs(ex - sx),
+                                height: abs(ey - sy)
+                            )
+                            switch stroke.tool {
+                            case .rectangle:
+                                ctx.stroke(
+                                    Path(roundedRect: rect, cornerRadius: 3),
+                                    with: .color(.red),
+                                    lineWidth: 2.5
+                                )
+                            case .arrow:
+                                var path = Path()
+                                path.move(to: CGPoint(x: sx, y: sy))
+                                path.addLine(to: CGPoint(x: ex, y: ey))
+                                let angle = atan2(ey - sy, ex - sx)
+                                let headLen: CGFloat = 13
+                                let spread: CGFloat = .pi / 6
+                                let p1 = CGPoint(x: ex - headLen * cos(angle - spread), y: ey - headLen * sin(angle - spread))
+                                let p2 = CGPoint(x: ex - headLen * cos(angle + spread), y: ey - headLen * sin(angle + spread))
+                                path.move(to: CGPoint(x: ex, y: ey))
+                                path.addLine(to: p1)
+                                path.move(to: CGPoint(x: ex, y: ey))
+                                path.addLine(to: p2)
+                                ctx.stroke(path, with: .color(.red), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                            case .mosaic:
+                                let block: CGFloat = 8
+                                let cols = max(1, Int(ceil(rect.width / block)))
+                                let rows = max(1, Int(ceil(rect.height / block)))
+                                for r in 0..<rows {
+                                    for c in 0..<cols {
+                                        let cell = CGRect(
+                                            x: rect.minX + CGFloat(c) * block,
+                                            y: rect.minY + CGFloat(r) * block,
+                                            width: min(block, rect.maxX - (rect.minX + CGFloat(c) * block)),
+                                            height: min(block, rect.maxY - (rect.minY + CGFloat(r) * block))
+                                        )
+                                        let shade = ((r + c) % 2 == 0) ? 0.36 : 0.56
+                                        ctx.fill(Path(cell), with: .color(Color(white: shade).opacity(0.92)))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 2)
+                            .onChanged { value in
+                                guard let tool = activeTool, geo.size.width > 1, geo.size.height > 1 else { return }
+                                let sx = min(max(value.startLocation.x / geo.size.width, 0), 1)
+                                let sy = min(max(value.startLocation.y / geo.size.height, 0), 1)
+                                let ex = min(max(value.location.x / geo.size.width, 0), 1)
+                                let ey = min(max(value.location.y / geo.size.height, 0), 1)
+                                draftStroke = ScreenshotAnnotationStroke(
+                                    tool: tool,
+                                    startNormalizedX: sx,
+                                    startNormalizedY: sy,
+                                    endNormalizedX: ex,
+                                    endNormalizedY: ey
+                                )
+                            }
+                            .onEnded { _ in
+                                if let finished = draftStroke {
+                                    var list = strokesByScreenshotID[currentItem.id] ?? []
+                                    list.append(finished)
+                                    strokesByScreenshotID[currentItem.id] = list
+                                }
+                                draftStroke = nil
+                            }
+                    )
+                }
+            }
+            .shadow(color: .black.opacity(0.24), radius: 16, x: 0, y: 6)
+    }
+
+    private func saveAnnotatedCopy(base: NSImage, strokes: [ScreenshotAnnotationStroke]) {
+        let rendered = Self.composeAnnotatedImage(base: base, strokes: strokes)
+        let panel = NSSavePanel()
+        let baseName = URL(fileURLWithPath: currentItem.filePath).deletingPathExtension().lastPathComponent
+        panel.nameFieldStringValue = "\(baseName)-annotated.png"
+        if panel.runModal() == .OK, let url = panel.url,
+           let tiff = rendered.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: url, options: .atomic)
+        }
+    }
+
+    /// 将归一化矢量标注按原图真实像素分辨率栅格化叠加（零 Retina 缩水、零废弃 lockFocus，不修改磁盘原图）
+    static func composeAnnotatedImage(base: NSImage, strokes: [ScreenshotAnnotationStroke]) -> NSImage {
+        let cgBase = base.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        let pixelWidth = cgBase?.width ?? max(1, Int(base.size.width))
+        let pixelHeight = cgBase?.height ?? max(1, Int(base.size.height))
+        guard pixelWidth > 0, pixelHeight > 0 else { return base }
+
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelWidth,
+            pixelsHigh: pixelHeight,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ), let nsCtx = NSGraphicsContext(bitmapImageRep: rep) else {
+            return base
+        }
+
+        let size = CGSize(width: CGFloat(pixelWidth), height: CGFloat(pixelHeight))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+        let ctx = nsCtx.cgContext
+        if let cgBase {
+            ctx.draw(cgBase, in: CGRect(origin: .zero, size: size))
+        } else {
+            base.draw(in: NSRect(origin: .zero, size: size))
+        }
+        let lineWidth = max(3.0, min(size.width, size.height) * 0.0055)
+        for stroke in strokes {
+            // SwiftUI 坐标系 Y 向下，CGContext 原点在左下角，需翻转 Y
+            let sx = stroke.startNormalizedX * size.width
+            let sy = (1.0 - stroke.startNormalizedY) * size.height
+            let ex = stroke.endNormalizedX * size.width
+            let ey = (1.0 - stroke.endNormalizedY) * size.height
+            let rect = CGRect(x: min(sx, ex), y: min(sy, ey), width: abs(ex - sx), height: abs(ey - sy))
+            switch stroke.tool {
+            case .rectangle:
+                ctx.setStrokeColor(NSColor.systemRed.cgColor)
+                ctx.setLineWidth(lineWidth)
+                ctx.stroke(rect)
+            case .arrow:
+                ctx.setStrokeColor(NSColor.systemRed.cgColor)
+                ctx.setLineWidth(lineWidth)
+                ctx.setLineCap(.round)
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: sx, y: sy))
+                ctx.addLine(to: CGPoint(x: ex, y: ey))
+                let angle = atan2(ey - sy, ex - sx)
+                let headLen = max(18.0, lineWidth * 4.5)
+                let spread: CGFloat = .pi / 6
+                ctx.move(to: CGPoint(x: ex, y: ey))
+                ctx.addLine(to: CGPoint(x: ex - headLen * cos(angle - spread), y: ey - headLen * sin(angle - spread)))
+                ctx.move(to: CGPoint(x: ex, y: ey))
+                ctx.addLine(to: CGPoint(x: ex - headLen * cos(angle + spread), y: ey - headLen * sin(angle + spread)))
+                ctx.strokePath()
+            case .mosaic:
+                let block = max(12.0, min(size.width, size.height) * 0.018)
+                let cols = max(1, Int(ceil(rect.width / block)))
+                let rows = max(1, Int(ceil(rect.height / block)))
+                for r in 0..<rows {
+                    for c in 0..<cols {
+                        let cell = CGRect(
+                            x: rect.minX + CGFloat(c) * block,
+                            y: rect.minY + CGFloat(r) * block,
+                            width: min(block, rect.maxX - (rect.minX + CGFloat(c) * block)),
+                            height: min(block, rect.maxY - (rect.minY + CGFloat(r) * block))
+                        )
+                        let shade: CGFloat = ((r + c) % 2 == 0) ? 0.34 : 0.54
+                        ctx.setFillColor(NSColor(white: shade, alpha: 0.96).cgColor)
+                        ctx.fill(cell)
+                    }
+                }
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        let output = NSImage(size: base.size)
+        output.addRepresentation(rep)
+        return output
     }
 }
 
@@ -3493,7 +3760,7 @@ struct DeviceSandboxBrowserSheet: View {
                 if isLoading {
                     VStack(spacing: 10) {
                         ProgressView()
-                        Text("正在读取真机沙盒 /\(currentSubdirectory)...")
+                        Text("正在读取真机沙盒 /\(currentSubdirectory)…")
                             .font(AppFont.secondary)
                             .foregroundStyle(.secondary)
                     }
@@ -3557,7 +3824,7 @@ struct DeviceSandboxBrowserSheet: View {
                 Spacer()
                 if isBusyTransfer {
                     ProgressView().controlSize(.mini)
-                    Text("传输中...")
+                    Text("传输中…")
                         .font(AppFont.caption)
                         .foregroundStyle(.secondary)
                 }

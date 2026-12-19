@@ -81,7 +81,7 @@ struct IPAInspectorSecurityTab: View {
 
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 8) {
                     GridRow {
-                        Text("跨 App 跟踪").foregroundStyle(.secondary).frame(width: 110, alignment: .leading)
+                        Text("跨 App 跟踪").foregroundStyle(.secondary).frame(width: AppSpacing.formLabelWidth, alignment: .leading)
                         Text(pm.declaredTracking ? "NSPrivacyTracking = YES" : "NSPrivacyTracking = NO（未开启跨应用跟踪）")
                             .font(AppFont.bodyMedium)
                     }
@@ -473,7 +473,7 @@ struct IPAInspectorBundleExplorerTab: View {
                 Divider()
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
                     GridRow {
-                        Text("主可执行文件").foregroundStyle(.secondary).frame(width: 110, alignment: .leading)
+                        Text("主可执行文件").foregroundStyle(.secondary).frame(width: AppSpacing.formLabelWidth, alignment: .leading)
                         Text("\(result.executableName) (\(result.architectures.joined(separator: " / ")))")
                             .font(AppFont.monoSmall)
                     }
@@ -504,7 +504,7 @@ struct IPAInspectorBundleExplorerTab: View {
                     Text("Info.plist 键值检索（共 \(deep.infoPlistEntries.count) 项）")
                         .font(AppFont.bodySemibold)
                     Spacer()
-                    AppGlassSearchField(placeholder: "搜索键名或值...", text: $plistQuery)
+                    AppGlassSearchField(placeholder: "搜索键名或值…", text: $plistQuery)
                         .frame(width: 240)
                 }
                 Divider()
@@ -550,7 +550,7 @@ struct IPAInspectorBundleExplorerTab: View {
                     Text("包内大文件排行（Top \(deep.bundleFilesTop.count)）")
                         .font(AppFont.bodySemibold)
                     Spacer()
-                    AppGlassSearchField(placeholder: "过滤路径或类别...", text: $fileQuery)
+                    AppGlassSearchField(placeholder: "过滤路径或类别…", text: $fileQuery)
                         .frame(width: 240)
                 }
                 Divider()

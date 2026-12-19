@@ -3,7 +3,7 @@ import SwiftUI
 import AppKit
 @testable import IPABuilder
 
-final class V13PerformanceAndDeviceV2Tests: XCTestCase {
+final class DeviceWorkbenchPerformanceTests: XCTestCase {
 
     func testConnectedIOSDeviceRichHardwareAndIntegrityJSONParsing() throws {
         let jsonStr = """

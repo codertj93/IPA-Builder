@@ -207,6 +207,68 @@ nonisolated struct BuildDiagnosticItem: Identifiable, Codable, Sendable, Hashabl
     var suggestCleanRetry: Bool = false
     var suggestIncrementBuildRetry: Bool = false
     var suggestOpenSigningAssets: Bool = false
+    /// 自愈式修复：临时注入 ENABLE_USER_SCRIPT_SANDBOXING=NO 重试（零源码修改）
+    var suggestDisableUserScriptSandboxingRetry: Bool = false
+    /// 自愈式修复：启用隔离 SwiftPM 包缓存并重试
+    var suggestIsolatedSPMRetry: Bool = false
+    /// 自愈式修复：打开 macOS 钥匙串访问解锁登录钥匙串
+    var suggestUnlockKeychain: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case id, category, title, suggestion, rawDetail, sourceFilePath, sourceLine
+        case quickAction, suggestCleanRetry, suggestIncrementBuildRetry, suggestOpenSigningAssets
+        case suggestDisableUserScriptSandboxingRetry, suggestIsolatedSPMRetry, suggestUnlockKeychain
+    }
+
+    init(
+        id: UUID = UUID(),
+        category: BuildDiagnosticCategory,
+        title: String,
+        suggestion: String,
+        rawDetail: String = "",
+        sourceFilePath: String? = nil,
+        sourceLine: Int? = nil,
+        quickAction: ReadinessQuickAction? = nil,
+        suggestCleanRetry: Bool = false,
+        suggestIncrementBuildRetry: Bool = false,
+        suggestOpenSigningAssets: Bool = false,
+        suggestDisableUserScriptSandboxingRetry: Bool = false,
+        suggestIsolatedSPMRetry: Bool = false,
+        suggestUnlockKeychain: Bool = false
+    ) {
+        self.id = id
+        self.category = category
+        self.title = title
+        self.suggestion = suggestion
+        self.rawDetail = rawDetail
+        self.sourceFilePath = sourceFilePath
+        self.sourceLine = sourceLine
+        self.quickAction = quickAction
+        self.suggestCleanRetry = suggestCleanRetry
+        self.suggestIncrementBuildRetry = suggestIncrementBuildRetry
+        self.suggestOpenSigningAssets = suggestOpenSigningAssets
+        self.suggestDisableUserScriptSandboxingRetry = suggestDisableUserScriptSandboxingRetry
+        self.suggestIsolatedSPMRetry = suggestIsolatedSPMRetry
+        self.suggestUnlockKeychain = suggestUnlockKeychain
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        category = try c.decodeIfPresent(BuildDiagnosticCategory.self, forKey: .category) ?? .general
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        suggestion = try c.decodeIfPresent(String.self, forKey: .suggestion) ?? ""
+        rawDetail = try c.decodeIfPresent(String.self, forKey: .rawDetail) ?? ""
+        sourceFilePath = try c.decodeIfPresent(String.self, forKey: .sourceFilePath)
+        sourceLine = try c.decodeIfPresent(Int.self, forKey: .sourceLine)
+        quickAction = try c.decodeIfPresent(ReadinessQuickAction.self, forKey: .quickAction)
+        suggestCleanRetry = try c.decodeIfPresent(Bool.self, forKey: .suggestCleanRetry) ?? false
+        suggestIncrementBuildRetry = try c.decodeIfPresent(Bool.self, forKey: .suggestIncrementBuildRetry) ?? false
+        suggestOpenSigningAssets = try c.decodeIfPresent(Bool.self, forKey: .suggestOpenSigningAssets) ?? false
+        suggestDisableUserScriptSandboxingRetry = try c.decodeIfPresent(Bool.self, forKey: .suggestDisableUserScriptSandboxingRetry) ?? false
+        suggestIsolatedSPMRetry = try c.decodeIfPresent(Bool.self, forKey: .suggestIsolatedSPMRetry) ?? false
+        suggestUnlockKeychain = try c.decodeIfPresent(Bool.self, forKey: .suggestUnlockKeychain) ?? false
+    }
 
     var sourceLocationLabel: String? {
         guard let path = sourceFilePath, !path.isEmpty else { return nil }
@@ -276,6 +338,11 @@ nonisolated struct BuildRequest: Sendable {
     var flutterObfuscate: Bool = false
     var runUnitTestsBeforeBuild: Bool = false
     var useIsolatedSPMCache: Bool = false
+
+    // 极速再导出与自愈式构建参数
+    var retainLatestXCArchive: Bool = false
+    var existingArchivePath: String? = nil
+    var injectDisableUserScriptSandboxing: Bool = false
 }
 
 nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
@@ -315,6 +382,8 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
     var jsSourceMapPath: String? = nil
     var environmentTag: ReleaseEnvironmentTag = .none
     var iconBadged: Bool = false
+    /// 可选保留的 .xcarchive 路径，支持 15 秒免编译换渠道极速再导出
+    var retainedArchivePath: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, projectID, projectName, bundleIdentifier, scheme, configuration
@@ -324,7 +393,7 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         case distributionOutcomes, botOutcomes, emailOutcomes, logSnippet
         case stageTimings, diagnostics, dsymUUIDs, dsymUploadOutcomes
         case ascProcessingState, ascBuildID, buildTimingTopTasks, sizeDeltaFromPreviousBytes
-        case dartSymbolsPath, jsSourceMapPath, environmentTag, iconBadged
+        case dartSymbolsPath, jsSourceMapPath, environmentTag, iconBadged, retainedArchivePath
     }
 
     init(
@@ -362,7 +431,8 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         dartSymbolsPath: String? = nil,
         jsSourceMapPath: String? = nil,
         environmentTag: ReleaseEnvironmentTag = .none,
-        iconBadged: Bool = false
+        iconBadged: Bool = false,
+        retainedArchivePath: String? = nil
     ) {
         self.id = id
         self.projectID = projectID
@@ -399,6 +469,7 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         self.jsSourceMapPath = jsSourceMapPath
         self.environmentTag = environmentTag
         self.iconBadged = iconBadged
+        self.retainedArchivePath = retainedArchivePath
     }
 
     init(from decoder: Decoder) throws {
@@ -438,6 +509,7 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         jsSourceMapPath = try c.decodeIfPresent(String.self, forKey: .jsSourceMapPath)
         environmentTag = try c.decodeIfPresent(ReleaseEnvironmentTag.self, forKey: .environmentTag) ?? .none
         iconBadged = try c.decodeIfPresent(Bool.self, forKey: .iconBadged) ?? false
+        retainedArchivePath = try c.decodeIfPresent(String.self, forKey: .retainedArchivePath)
     }
 
     var formattedDSYMSize: String {
@@ -500,6 +572,7 @@ nonisolated struct BuildQueueItem: Identifiable, Sendable, Hashable {
     var configuration: String
     var presetID: UUID? = nil
     var presetName: String? = nil
+    var queuedPreset: BuildPreset? = nil
     var status: BuildQueueItemStatus = .queued
     var enqueuedAt: Date = Date()
     var note: String = ""

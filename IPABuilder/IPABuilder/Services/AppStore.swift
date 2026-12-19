@@ -5,12 +5,26 @@ import AppKit
 import UniformTypeIdentifiers
 import OSLog
 
+/// 仅在用户确认期间持有发送目标，不把凭据复制到历史记录或界面文案。
+struct NotificationResendPlan: Identifiable, Equatable {
+    let record: BuildRecord
+    let bots: [BotConfig]
+    let emails: [EmailNotificationConfig]
+    var id: UUID { record.id }
+    var summary: String {
+        let groups = bots.map { "群机器人 · " + $0.name }
+        let lists = emails.map { "邮件 · \($0.name)（收件 \($0.parsedRecipients.count)，抄送 \($0.parsedCCRecipients.count)）" }
+        return (groups + lists).joined(separator: "\n")
+    }
+}
+
 enum WorkspaceTab: String, CaseIterable, Identifiable {
     case overview
     case build
     case history
     case ipaInspector
     case devices
+    case networkDebugger
     case signingAssets
     case distribute
     case settings
@@ -24,6 +38,7 @@ enum WorkspaceTab: String, CaseIterable, Identifiable {
         case .history: return "产物与历史"
         case .ipaInspector: return "IPA 体检仪"
         case .devices: return "真机工作台"
+        case .networkDebugger: return "网络抓包"
         case .signingAssets: return "证书与描述文件"
         case .distribute: return "分发与通知"
         case .settings: return "环境与设置"
@@ -37,6 +52,7 @@ enum WorkspaceTab: String, CaseIterable, Identifiable {
         case .history: return "archivebox.fill"
         case .ipaInspector: return "magnifyingglass.circle.fill"
         case .devices: return "iphone"
+        case .networkDebugger: return "antenna.radiowaves.left.and.right"
         case .signingAssets: return "checkmark.seal.fill"
         case .distribute: return "paperplane.fill"
         case .settings: return "gearshape.fill"
@@ -44,7 +60,9 @@ enum WorkspaceTab: String, CaseIterable, Identifiable {
     }
 
     static var projectTabs: [WorkspaceTab] { [.overview, .build, .history] }
-    static var globalTabs: [WorkspaceTab] { [.ipaInspector, .devices, .signingAssets, .distribute, .settings] }
+    static var toolTabs: [WorkspaceTab] { [.ipaInspector, .devices, .networkDebugger] }
+    static var configTabs: [WorkspaceTab] { [.signingAssets, .distribute, .settings] }
+    static var globalTabs: [WorkspaceTab] { toolTabs + configTabs }
 }
 
 nonisolated struct NavigationRoute: Equatable, Hashable, Sendable {
@@ -66,10 +84,16 @@ nonisolated private struct PersistedState: Codable, Sendable {
     var customBackdropPath: String? = nil
     var animateBackdrop: Bool = true
     var showMenuBarExtra: Bool = true
+    var networkMockRules: [NetworkMockRule] = []
+    var networkMapRemoteRules: [NetworkMapRemoteRule] = []
+    var networkBypassDomains: [String] = []
+    var networkPinnedDomains: [String] = []
+    var networkMutedDomains: [String] = []
 
     enum CodingKeys: String, CodingKey {
         case projects, distributionProfiles, botConfigs, emailConfigs, dsymUploadConfigs, buildHistory, themeMode, accentPalette
         case backdropStyle, glassIntensity, customBackdropPath, animateBackdrop, showMenuBarExtra
+        case networkMockRules, networkMapRemoteRules, networkBypassDomains, networkPinnedDomains, networkMutedDomains
     }
 
     init(
@@ -85,7 +109,12 @@ nonisolated private struct PersistedState: Codable, Sendable {
         glassIntensity: AppGlassIntensity = .airy,
         customBackdropPath: String? = nil,
         animateBackdrop: Bool = true,
-        showMenuBarExtra: Bool = true
+        showMenuBarExtra: Bool = true,
+        networkMockRules: [NetworkMockRule] = [],
+        networkMapRemoteRules: [NetworkMapRemoteRule] = [],
+        networkBypassDomains: [String] = [],
+        networkPinnedDomains: [String] = [],
+        networkMutedDomains: [String] = []
     ) {
         self.projects = projects
         self.distributionProfiles = distributionProfiles
@@ -100,6 +129,11 @@ nonisolated private struct PersistedState: Codable, Sendable {
         self.customBackdropPath = customBackdropPath
         self.animateBackdrop = animateBackdrop
         self.showMenuBarExtra = showMenuBarExtra
+        self.networkMockRules = networkMockRules
+        self.networkMapRemoteRules = networkMapRemoteRules
+        self.networkBypassDomains = networkBypassDomains
+        self.networkPinnedDomains = networkPinnedDomains
+        self.networkMutedDomains = networkMutedDomains
     }
 
     init(from decoder: Decoder) throws {
@@ -117,6 +151,11 @@ nonisolated private struct PersistedState: Codable, Sendable {
         customBackdropPath = try c.decodeIfPresent(String.self, forKey: .customBackdropPath)
         animateBackdrop = try c.decodeIfPresent(Bool.self, forKey: .animateBackdrop) ?? true
         showMenuBarExtra = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarExtra) ?? true
+        networkMockRules = try c.decodeIfPresent([NetworkMockRule].self, forKey: .networkMockRules) ?? []
+        networkMapRemoteRules = try c.decodeIfPresent([NetworkMapRemoteRule].self, forKey: .networkMapRemoteRules) ?? []
+        networkBypassDomains = try c.decodeIfPresent([String].self, forKey: .networkBypassDomains) ?? []
+        networkPinnedDomains = try c.decodeIfPresent([String].self, forKey: .networkPinnedDomains) ?? []
+        networkMutedDomains = try c.decodeIfPresent([String].self, forKey: .networkMutedDomains) ?? []
     }
 }
 
@@ -187,6 +226,19 @@ final class AppStore {
     /// v1.2.0 隔离式领域子 Store（严格与主侧边栏/背景层渲染隔离，保 120Hz 流畅度）
     let deviceHub = DeviceHubStore()
     let ascTracker = ASCTrackerStore()
+    /// 全局活动中心（200 条有界异步事件追踪）
+    let activityCenter = ActivityCenterStore()
+
+    /// 网络抓包 Mock/环境映射规则与用户自定义直连绕过域名（仅存规则元数据，绝不落盘抓包流量）
+    var networkMockRules: [NetworkMockRule] = []
+    var networkMapRemoteRules: [NetworkMapRemoteRule] = []
+    var networkBypassDomains: [String] = []
+    /// 置顶关注的抓包域名（跨会话持久化，按域名快速聚焦）
+    var networkPinnedDomains: [String] = []
+    /// 静音隐藏的抓包噪音域名（跨会话持久化，不影响实际联网）
+    var networkMutedDomains: [String] = []
+    /// 拖入或选中的 .xcarchive 待免编译再导出路径
+    var pendingArchiveReexportPath: String? = nil
 
     @ObservationIgnored private var systemAppearanceObservation: NSKeyValueObservation?
     @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
@@ -230,9 +282,13 @@ final class AppStore {
     // v1.0.7: IPA 工具箱分段切换（0 体检与审计 / 1 双版本 Diff / 2 深度重签）与 dSYM 崩溃符号化/上传弹窗
     var ipaToolboxSection: Int = 0
     var pendingResignIPAPath: String? = nil
-    var showCrashSymbolicatorSheet: Bool = false
-    var pendingCrashSymbolicatorDSYMPath: String? = nil
-    var pendingCrashLogRawText: String? = nil
+    /// 每次打开都生成独立身份，避免后续手动打开沿用上次拖入的日志。
+    struct CrashInput: Identifiable {
+        let id = UUID()
+        let dsymPath: String?
+        let rawText: String?
+    }
+    var crashInput: CrashInput?
     var pendingDSYMFocusID: UUID? = nil
     var isReuploadingDSYM: Bool = false
 
@@ -256,6 +312,7 @@ final class AppStore {
     // 构建进度与日志状态（日志独立托管在 BuildLogStore，80ms 合帧且隔离 SwiftUI 视图重绘）
     let logStore = BuildLogStore()
     let fileAvailability = FileAvailabilityCache()
+    let networkCapture: NetworkCaptureStore
     var activeBuildProjectID: UUID?
     var lastBuildProjectID: UUID?
     var currentBuildStage: BuildStage = .prepare
@@ -318,6 +375,7 @@ final class AppStore {
     var showReadinessBlockerSheet: Bool = false
     var isCheckingPreBuildGit: Bool = false
     var pendingPreBuildGitAlert: PreBuildGitAlertContext? = nil
+    var pendingASCBuildConflictAlert: ASCBuildConflictAlertContext? = nil
     var isOperatingGit: Bool = false
 
     // IPA 静态体检与双版本对比状态
@@ -337,7 +395,8 @@ final class AppStore {
         set { deviceHub.isScanning = newValue }
     }
     var isInstallingToDevice: Bool = false
-    var isRedistributing: Bool = false
+    private var redistributionID: UUID?
+    var isRedistributing: Bool { redistributionID != nil }
     var redistributionProgressMessage: String = ""
 
     // UI 反馈
@@ -349,7 +408,7 @@ final class AppStore {
     // v1.0.5: 软件更新检查、快捷命令面板 (⌘K) 与智能变更说明生成
     var latestAvailableRelease: AppReleaseInfo? = nil
     var isCheckingUpdate: Bool = false
-    var showUpdateSheet: Bool = false
+    var presentedRelease: AppReleaseInfo?
     var showCommandPalette: Bool = false
     var isGeneratingChangelog: Bool = false
 
@@ -369,6 +428,7 @@ final class AppStore {
     init(inMemoryOnly: Bool = false, storageDirectory: URL? = nil) {
         self.inMemoryOnly = inMemoryOnly
         self.isCustomStorageDirectory = (storageDirectory != nil)
+        self.networkCapture = NetworkCaptureStore(inMemoryOnly: inMemoryOnly)
         let dir: URL
         if let storageDirectory {
             dir = storageDirectory
@@ -442,6 +502,8 @@ final class AppStore {
                 self?.deviceHub.stopHotPlugMonitoring()
                 self?.deviceHub.cleanupTempMediaFiles()
                 self?.ascTracker.stopAll()
+                let capture = self?.networkCapture
+                Task { await capture?.stopProxy() }
                 self?.flushPendingPersist()
             }
         }
@@ -510,7 +572,7 @@ final class AppStore {
         if UpdateCheckService.isNewerVersion(latest.version, than: current) {
             latestAvailableRelease = latest
             if userInitiated {
-                showUpdateSheet = true
+                presentedRelease = latest
             }
         } else {
             latestAvailableRelease = nil
@@ -576,11 +638,7 @@ final class AppStore {
 
     /// 一键打开 dSYM 崩溃日志符号化工具弹窗（可选预绑定指定历史 .dSYM.zip 或真机拉取的原始崩溃日志）
     func openCrashSymbolicator(preferredDSYMPath dsymPath: String? = nil, rawCrashText: String? = nil) {
-        pendingCrashSymbolicatorDSYMPath = dsymPath
-        if let rawCrashText, !rawCrashText.isEmpty {
-            pendingCrashLogRawText = rawCrashText
-        }
-        showCrashSymbolicatorSheet = true
+        crashInput = CrashInput(dsymPath: dsymPath, rawText: rawCrashText)
     }
 
     /// 直接切换至完整全屏「真机工作台」并刷新物理真机状态
@@ -592,13 +650,23 @@ final class AppStore {
 
     /// 查找指定构建记录之前最近一次同工程成功且 IPA 仍存在于磁盘的记录（用于一键对比 Diff）
     func previousSucceededRecord(before record: BuildRecord) -> BuildRecord? {
-        let fm = FileManager.default
         guard let idx = buildHistory.firstIndex(where: { $0.id == record.id }) else { return nil }
         let olderSlice = buildHistory.dropFirst(idx + 1)
         return olderSlice.first {
             $0.projectID == record.projectID
                 && $0.status == .succeeded
-                && ($0.ipaPath.map { fm.fileExists(atPath: $0) } ?? false)
+                && fileAvailability.exists(atPath: $0.ipaPath)
+        }
+    }
+
+    /// 查找同工程上一次成功构建（纯内存元数据，不触盘，供历史卡片体积异动预警使用）
+    func previousSucceededMetadataRecord(before record: BuildRecord) -> BuildRecord? {
+        guard let idx = buildHistory.firstIndex(where: { $0.id == record.id }) else { return nil }
+        let olderSlice = buildHistory.dropFirst(idx + 1)
+        return olderSlice.first {
+            $0.projectID == record.projectID
+                && $0.status == .succeeded
+                && ($0.ipaSizeBytes ?? 0) > 0
         }
     }
 
@@ -1147,33 +1215,109 @@ final class AppStore {
     func presentAddProjectPanel() {
         let panel = NSOpenPanel()
         panel.title = "选择 iOS 工程目录（支持原生 / Flutter / React Native）"
-        panel.message = "支持选择仓库根目录、ios 目录、.xcworkspace 或 .xcodeproj"
+        panel.message = "支持按住 ⌘ 一次多选多个仓库根目录、ios 目录、.xcworkspace 或 .xcodeproj"
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.prompt = "导入工程"
-        if panel.runModal() == .OK, let url = panel.url {
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            let paths = panel.urls.map(\.path)
             Task {
-                await addProject(at: url.path)
+                await addProjects(at: paths)
             }
         }
     }
 
     func addProject(at rawPath: String) async {
-        let normalized = ProjectScanner.normalizeProjectRoot(from: rawPath)
-        if let existing = projects.first(where: { $0.rootPath == normalized }) {
-            navigate(to: .overview, projectID: existing.id)
-            showToast("该工程已在列表中，正在刷新扫描...")
-            await rescanProject(id: existing.id)
+        await addProjects(at: [rawPath])
+    }
+
+    /// 支持单工程或批量多工程导入：自动路径归一化、批内与库内去重、单次落盘，并按并发上限（3）受控扫描防止拉爆 CPU
+    func addProjects(at rawPaths: [String], autoScan: Bool = true) async {
+        guard !rawPaths.isEmpty else { return }
+
+        var uniqueNormalized: [String] = []
+        var seenInBatch = Set<String>()
+        for raw in rawPaths {
+            let normalized = ProjectScanner.normalizeProjectRoot(from: raw)
+            guard !normalized.isEmpty, seenInBatch.insert(normalized).inserted else { continue }
+            uniqueNormalized.append(normalized)
+        }
+        guard !uniqueNormalized.isEmpty else { return }
+
+        // 单工程导入保留直观的去重定位与立即重扫体验
+        if uniqueNormalized.count == 1, let singlePath = uniqueNormalized.first {
+            if let existing = projects.first(where: { $0.rootPath == singlePath }) {
+                navigate(to: .overview, projectID: existing.id)
+                showToast("该工程已在列表中，正在刷新扫描...")
+                if autoScan {
+                    await rescanProject(id: existing.id)
+                }
+                return
+            }
+            let newRecord = IOSProjectRecord(rootPath: singlePath)
+            projects.insert(newRecord, at: 0)
+            navigate(to: .overview, projectID: newRecord.id)
+            persist()
+            if autoScan {
+                await rescanProject(id: newRecord.id)
+            }
             return
         }
 
-        let newRecord = IOSProjectRecord(rootPath: normalized)
-        projects.insert(newRecord, at: 0)
-        navigate(to: .overview, projectID: newRecord.id)
+        // 多工程批量导入：批内有序插入顶部、单次持久化、受控并发扫描
+        let existingPathSet = Set(projects.map(\.rootPath))
+        var newlyAdded: [IOSProjectRecord] = []
+        var duplicateCount = 0
+        for path in uniqueNormalized {
+            if existingPathSet.contains(path) {
+                duplicateCount += 1
+            } else {
+                newlyAdded.append(IOSProjectRecord(rootPath: path))
+            }
+        }
+
+        guard !newlyAdded.isEmpty else {
+            if let firstExisting = projects.first(where: { $0.rootPath == uniqueNormalized.first }) {
+                navigate(to: .overview, projectID: firstExisting.id)
+            }
+            showToast("所选 \(duplicateCount) 个工程均已在列表中")
+            return
+        }
+
+        projects.insert(contentsOf: newlyAdded, at: 0)
+        navigate(to: .overview, projectID: newlyAdded[0].id)
         persist()
 
-        await rescanProject(id: newRecord.id)
+        let dupSuffix = duplicateCount > 0 ? "（跳过 \(duplicateCount) 个已存在）" : ""
+        let summary = "已批量导入 \(newlyAdded.count) 个工程\(dupSuffix)" + (autoScan ? "，正在并发扫描..." : "")
+        showToast(summary)
+        activityCenter.record(
+            category: .build,
+            status: .info,
+            title: "批量导入 \(newlyAdded.count) 个 iOS 工程",
+            detail: newlyAdded.map(\.displayTitle).prefix(5).joined(separator: "、") + (newlyAdded.count > 5 ? " 等" : "")
+        )
+
+        guard autoScan else { return }
+        // 限制同时并发扫描数 <= 3，避免一次导入 10-15 个工程时同时拉起过多 xcodebuild / git 子进程
+        let maxConcurrentScans = 3
+        let idsToScan = newlyAdded.map(\.id)
+        var nextIndex = 0
+        await withTaskGroup(of: Void.self) { group in
+            while nextIndex < min(maxConcurrentScans, idsToScan.count) {
+                let pid = idsToScan[nextIndex]
+                nextIndex += 1
+                group.addTask { await self.rescanProject(id: pid) }
+            }
+            while await group.next() != nil {
+                if nextIndex < idsToScan.count {
+                    let pid = idsToScan[nextIndex]
+                    nextIndex += 1
+                    group.addTask { await self.rescanProject(id: pid) }
+                }
+            }
+        }
     }
 
     func removeProject(id: UUID) {
@@ -1191,11 +1335,15 @@ final class AppStore {
         changelogDraftsByProject.removeValue(forKey: id)
         backStack.removeAll { $0.projectID == id }
         forwardStack.removeAll { $0.projectID == id }
+        if pendingASCBuildConflictAlert?.projectID == id {
+            pendingASCBuildConflictAlert = nil
+        }
         if selectedProjectID == id {
             let nextID = projects.first?.id
             isSwitchingProjectDraft = true
             changelogDraft = nextID.flatMap { changelogDraftsByProject[$0] } ?? ""
             isSwitchingProjectDraft = false
+            pendingArchiveReexportPath = nil
             selectedProjectID = nextID
         }
         persist()
@@ -1867,16 +2015,22 @@ final class AppStore {
                         status: liveStatus
                     )
                 } else {
-                    self.startBuild(for: projectID)
+                    self.runASCPreBuildCheckAndStart(for: projectID)
                 }
             }
             return
         }
 
-        startBuild(for: projectID)
+        if !bypassWarnings {
+            runASCPreBuildCheckAndStart(for: projectID)
+        } else {
+            startBuild(for: projectID)
+        }
     }
 
     func startBuild(for projectID: UUID) {
+        let requestedReexportArchivePath = pendingArchiveReexportPath
+        pendingArchiveReexportPath = nil
         guard !isBuilding else { return }
         guard let proj = projects.first(where: { $0.id == projectID }),
               let scan = proj.lastScan else {
@@ -1988,7 +2142,10 @@ final class AppStore {
             flutterDartDefineFile: proj.flutterDartDefineFile,
             flutterObfuscate: proj.flutterObfuscate,
             runUnitTestsBeforeBuild: proj.runUnitTestsBeforeBuild,
-            useIsolatedSPMCache: proj.useIsolatedSPMCache
+            useIsolatedSPMCache: proj.useIsolatedSPMCache,
+            retainLatestXCArchive: proj.retainLatestXCArchive,
+            existingArchivePath: requestedReexportArchivePath,
+            injectDisableUserScriptSandboxing: proj.injectDisableUserScriptSandboxing
         )
 
         let cancelBox = ProcessCancellationBox()
@@ -2069,6 +2226,15 @@ final class AppStore {
             if let dsym = record.dsymZipPath {
                 self.fileAvailability.setKnown(record.status == .succeeded, forPath: dsym)
             }
+            // 若本次全新编译覆盖了该工程的单槽 Latest.xcarchive，清除历史旧记录的同名指针，避免旧版本卡片误导出新版归档
+            if request.existingArchivePath == nil,
+               let newRetained = record.retainedArchivePath,
+               !newRetained.isEmpty {
+                for idx in self.buildHistory.indices where self.buildHistory[idx].retainedArchivePath == newRetained {
+                    self.buildHistory[idx].retainedArchivePath = nil
+                }
+                self.fileAvailability.setKnown(true, forPath: newRetained)
+            }
             self.buildHistory.insert(record, at: 0)
             if self.buildHistory.count > 100 {
                 self.buildHistory = Array(self.buildHistory.prefix(100))
@@ -2077,6 +2243,41 @@ final class AppStore {
 
             await self.refreshManagedVaultSize()
             NotificationService.notifyBuildFinished(record: record)
+
+            // 同步写入全局活动中心，让构建成功/失败动态可追溯、可一键重试
+            switch record.status {
+            case .succeeded:
+                let sizeLabel = record.formattedFileSize
+                self.activityCenter.record(
+                    category: .build,
+                    status: .succeeded,
+                    title: "\(record.projectName) v\(record.version) (\(record.buildNumber)) 打包完成",
+                    detail: "\(record.packagingType.shortTitle) · \(sizeLabel)",
+                    projectID: projectID
+                )
+            case .failed:
+                weak let weakSelf = self
+                self.activityCenter.record(
+                    category: .build,
+                    status: .failed,
+                    title: "\(record.projectName) 打包失败",
+                    detail: record.errorSummary ?? "请查看构建日志与诊断建议",
+                    projectID: projectID,
+                    retryActionKey: "rebuild-\(projectID.uuidString)",
+                    retryHandler: {
+                        weakSelf?.requestStartBuild(for: projectID)
+                    }
+                )
+            case .cancelled:
+                self.activityCenter.record(
+                    category: .build,
+                    status: .warning,
+                    title: "\(record.projectName) 打包已中止",
+                    projectID: projectID
+                )
+            default:
+                break
+            }
 
             switch record.status {
             case .succeeded:
@@ -2153,6 +2354,7 @@ final class AppStore {
             configuration: targetConfig,
             presetID: presetID,
             presetName: presetName,
+            queuedPreset: presetID.flatMap { id in proj.presets.first { $0.id == id } },
             status: .queued
         )
         buildQueue.append(item)
@@ -2167,7 +2369,11 @@ final class AppStore {
 
     @discardableResult
     func enqueuePreset(_ preset: BuildPreset, for projectID: UUID, autoStart: Bool = true) -> BuildQueueItem? {
-        enqueueBuild(
+        guard projects.first(where: { $0.id == projectID })?.presets.contains(preset) == true else {
+            showToast("方案已变更或删除，请重新选择", isError: true)
+            return nil
+        }
+        return enqueueBuild(
             projectID: projectID,
             packagingType: preset.packagingType,
             scheme: preset.scheme,
@@ -2198,19 +2404,35 @@ final class AppStore {
 
     func dequeueAndStartNextBuildIfNeeded() {
         guard !isBuilding else { return }
-        guard let idx = buildQueue.firstIndex(where: { $0.status == .queued }) else { return }
-        let nextItem = buildQueue[idx]
-
-        guard projects.contains(where: { $0.id == nextItem.projectID }) else {
-            buildQueue[idx].status = .failed
-            buildQueue[idx].note = "工程已被移除"
-            dequeueAndStartNextBuildIfNeeded()
-            return
+        var cursor = buildQueue.startIndex
+        while cursor < buildQueue.endIndex {
+            let idx = cursor
+            cursor += 1
+            guard buildQueue[idx].status == .queued else { continue }
+            let nextItem = buildQueue[idx]
+            guard let project = projects.first(where: { $0.id == nextItem.projectID }) else {
+                buildQueue[idx].status = .failed
+                buildQueue[idx].note = "工程已被移除"
+                continue
+            }
+            // 删除或覆盖方案代表原意已经失效，沿用当前工程配置可能把包发给错误的团队。
+            if let id = nextItem.presetID {
+                guard let saved = nextItem.queuedPreset,
+                      project.presets.first(where: { $0.id == id }) == saved else {
+                    buildQueue[idx].status = .failed
+                    buildQueue[idx].note = "方案已变更或删除，请重新入队"
+                    continue
+                }
+            }
+            startQueuedBuild(nextItem, at: idx)
+            if isBuilding { return }
         }
+    }
 
+    private func startQueuedBuild(_ nextItem: BuildQueueItem, at idx: Int) {
         // 将队列项的打包类型、Scheme、Configuration（若来自快捷方案则同步还原其签名/分发渠道/群机器人/邮箱）应用到工程后再启动构建
         updateProject(nextItem.projectID) { proj in
-            if let pid = nextItem.presetID, let preset = proj.presets.first(where: { $0.id == pid }) {
+            if let preset = nextItem.queuedPreset {
                 proj.selectedPackagingType = preset.packagingType
                 if !preset.scheme.isEmpty { proj.selectedScheme = preset.scheme }
                 if !preset.configuration.isEmpty { proj.selectedConfiguration = preset.configuration }
@@ -2219,6 +2441,7 @@ final class AppStore {
                 proj.cleanBeforeBuild = preset.cleanBeforeBuild
                 proj.autoIncrementBuild = preset.autoIncrementBuild
                 proj.namingRule = preset.namingRule
+                proj.selectedDSYMUploadIDs = preset.selectedDSYMUploadIDs
                 proj.selectedDistributionID = preset.selectedDistributionID
                 proj.selectedBotIDs = preset.selectedBotIDs.filter { bid in
                     botConfigs.contains(where: { $0.id == bid })
@@ -2248,7 +2471,6 @@ final class AppStore {
                 buildQueue[freshIdx].note = "未通过打包前就绪度检查"
             }
             activeQueueItemID = nil
-            dequeueAndStartNextBuildIfNeeded()
         }
     }
 
@@ -2736,10 +2958,18 @@ final class AppStore {
         }
 
         let rec = buildHistory[idx]
-        isRedistributing = true
+        guard !isRedistributing, !resendingNotificationRecordIDs.contains(recordID) else {
+            let message = "正在补传或发送通知，请等待当前任务结束"
+            showToast(message, isError: true)
+            return DistributionOutcome(profileName: profile.name, platform: profile.platform, succeeded: false, message: message)
+        }
+        let operationID = UUID()
+        redistributionID = operationID
+        let selectedBots = botConfigs.filter { botIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
+        let selectedEmails = emailConfigs.filter { emailIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
         redistributionProgressMessage = "正在上传 \(rec.ipaFileName) 至 \(profile.name)..."
         defer {
-            isRedistributing = false
+            redistributionID = nil
             redistributionProgressMessage = ""
         }
 
@@ -2754,16 +2984,15 @@ final class AppStore {
         ) { [weak self] _, line in
             let weakStore = self
             Task { @MainActor in
-                weakStore?.redistributionProgressMessage = line
+                guard let weakStore, weakStore.redistributionID == operationID else { return }
+                weakStore.redistributionProgressMessage = line
             }
         }
 
         var botResults: [BotNotificationOutcome] = []
         var emailResults: [EmailNotificationOutcome] = []
         if outcome.succeeded {
-            let targetBots = botConfigs.filter { botIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
-            let targetEmails = emailConfigs.filter { emailIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
-            if !targetBots.isEmpty || !targetEmails.isEmpty {
+            if !selectedBots.isEmpty || !selectedEmails.isEmpty {
                 let ctx = BotMessageContext(
                     appName: rec.projectName,
                     bundleID: rec.bundleIdentifier,
@@ -2779,20 +3008,9 @@ final class AppStore {
                     succeeded: true,
                     errorSummary: nil
                 )
-                if !targetBots.isEmpty {
-                    redistributionProgressMessage = "上传成功，正在推送群机器人通知..."
-                    for bot in targetBots {
-                        let bRes = await BotNotifierService.send(bot: bot, context: ctx)
-                        botResults.append(bRes)
-                    }
-                }
-                if !targetEmails.isEmpty {
-                    redistributionProgressMessage = "上传成功，正在发送发版邮件通知..."
-                    for email in targetEmails {
-                        let eRes = await EmailNotifierService.send(config: email, context: ctx)
-                        emailResults.append(eRes)
-                    }
-                }
+                redistributionProgressMessage = "上传成功，正在发送通知…"
+                let plan = NotificationResendPlan(record: rec, bots: selectedBots, emails: selectedEmails)
+                (botResults, emailResults) = await sendHistoryNotifications(plan, context: ctx, requiresProjectSelection: false)
             }
         }
 
@@ -3203,45 +3421,36 @@ final class AppStore {
         return outcomes
     }
 
-    @ObservationIgnored private var resendingNotificationRecordIDs: Set<UUID> = []
+    private(set) var resendingNotificationRecordIDs: Set<UUID> = []
 
-    func resendBotNotifications(for record: BuildRecord) async {
-        guard !resendingNotificationRecordIDs.contains(record.id) else {
-            showToast("该产物的通知正在重新发送，请稍候", isError: true)
+    /// 历史记录只保存发送结果，不能用同名配置猜测原收件人。
+    /// - Parameter record: 用户在产物库中选中的记录。
+    /// - Returns: 当前所属工程明确勾选且仍可用的通知方案，无法安全发送时返回空值。
+    func notificationResendPlan(for record: BuildRecord) -> NotificationResendPlan? {
+        guard buildHistory.contains(record),
+              record.primaryDownloadURL != nil || record.distributionOutcomes.contains(where: { $0.platform == .testFlight && $0.succeeded }),
+              let project = projects.first(where: { $0.id == record.projectID }) else { return nil }
+        let bots = botConfigs.filter { project.selectedBotIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
+        let emails = emailConfigs.filter { project.selectedEmailIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
+        guard !bots.isEmpty || !emails.isEmpty else { return nil }
+        return NotificationResendPlan(record: record, bots: bots, emails: emails)
+    }
+
+    func resendBotNotifications(confirmed plan: NotificationResendPlan) async {
+        let record = plan.record
+        guard !isRedistributing, !resendingNotificationRecordIDs.contains(record.id) else {
+            showToast("正在补传或重发通知，请稍候", isError: true)
+            return
+        }
+        guard notificationResendPlan(for: record) == plan else {
+            showToast("产物或通知对象已变化，请重新确认", isError: true)
             return
         }
         resendingNotificationRecordIDs.insert(record.id)
         defer { resendingNotificationRecordIDs.remove(record.id) }
-
-        let hasCloudLink = record.primaryDownloadURL != nil
-            || record.distributionOutcomes.contains(where: { $0.platform == .testFlight && $0.succeeded })
-        guard hasCloudLink else {
-            showToast("该历史产物尚未上传至分发平台，暂无可供 iOS 安装的分发链接，请先点击「补传分发」", isError: true)
-            return
-        }
-
-        let targetBots: [BotConfig]
-        let targetEmails: [EmailNotificationConfig]
-        if let proj = projects.first(where: { $0.id == record.projectID }) {
-            let selBots = botConfigs.filter { proj.selectedBotIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
-            let selEmails = emailConfigs.filter { proj.selectedEmailIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
-            if selBots.isEmpty && selEmails.isEmpty {
-                targetBots = botConfigs.filter { $0.isEnabled && $0.isConfigured }
-                targetEmails = emailConfigs.filter { $0.isEnabled && $0.isConfigured }
-            } else {
-                targetBots = selBots
-                targetEmails = selEmails
-            }
-        } else {
-            targetBots = botConfigs.filter { $0.isEnabled && $0.isConfigured }
-            targetEmails = emailConfigs.filter { $0.isEnabled && $0.isConfigured }
-        }
-
+        let targetBots = plan.bots
+        let targetEmails = plan.emails
         let totalTargets = targetBots.count + targetEmails.count
-        guard totalTargets > 0 else {
-            showToast("请先在「分发与通知」中配置至少一个群机器人或邮件通知", isError: true)
-            return
-        }
 
         let context = BotMessageContext(
             appName: record.projectName,
@@ -3259,29 +3468,55 @@ final class AppStore {
             errorSummary: record.errorSummary
         )
 
-        var okCount = 0
-        var firstError: String?
-        for bot in targetBots {
-            let res = await BotNotifierService.send(bot: bot, context: context)
-            if res.succeeded {
-                okCount += 1
-            } else if firstError == nil {
-                firstError = res.message
-            }
+        let (bots, emails) = await sendHistoryNotifications(plan, context: context, requiresProjectSelection: true)
+        if let index = buildHistory.firstIndex(where: { $0.id == record.id }) {
+            buildHistory[index].botOutcomes.append(contentsOf: bots)
+            buildHistory[index].emailOutcomes.append(contentsOf: emails)
+            persist()
         }
-        for email in targetEmails {
-            let res = await EmailNotifierService.send(config: email, context: context)
-            if res.succeeded {
-                okCount += 1
-            } else if firstError == nil {
-                firstError = res.message
-            }
-        }
+        let okCount = bots.filter(\.succeeded).count + emails.filter(\.succeeded).count
+        let firstError = bots.first(where: { !$0.succeeded })?.message ?? emails.first(where: { !$0.succeeded })?.message
         if okCount == 0, let firstError {
             showToast("推送失败：\(firstError)", isError: true)
         } else {
             showToast("已重新发送通知：成功 \(okCount)/\(totalTargets)", isError: okCount < totalTargets)
         }
+    }
+
+    /// 发送期间用户仍可编辑配置，每次异步返回后都要尊重已撤销的目标。
+    /// - Parameters:
+    ///   - plan: 操作开始时确定的目标快照。
+    ///   - context: 当前产物的通知内容。
+    ///   - requiresProjectSelection: 重发依赖原工程勾选，补传则使用弹窗中的独立选择。
+    /// - Returns: 各目标的发送或跳过结果。
+    private func sendHistoryNotifications(
+        _ plan: NotificationResendPlan, context: BotMessageContext, requiresProjectSelection: Bool
+    ) async -> ([BotNotificationOutcome], [EmailNotificationOutcome]) {
+        var bots: [BotNotificationOutcome] = []
+        var emails: [EmailNotificationOutcome] = []
+        let reason = "产物或通知配置已变化，已跳过，请重新确认"
+        func isCurrent() -> Bool {
+            buildHistory.contains(plan.record) && !Task.isCancelled
+        }
+        for bot in plan.bots {
+            let project = projects.first { $0.id == plan.record.projectID }
+            guard isCurrent(), botConfigs.contains(bot),
+                  !requiresProjectSelection || project?.selectedBotIDs.contains(bot.id) == true else {
+                bots.append(.init(botName: bot.name, platform: bot.platform, succeeded: false, message: reason))
+                continue
+            }
+            bots.append(await BotNotifierService.send(bot: bot, context: context))
+        }
+        for email in plan.emails {
+            let project = projects.first { $0.id == plan.record.projectID }
+            guard isCurrent(), emailConfigs.contains(email),
+                  !requiresProjectSelection || project?.selectedEmailIDs.contains(email.id) == true else {
+                emails.append(.init(configName: email.name, recipientCount: 0, succeeded: false, message: reason))
+                continue
+            }
+            emails.append(await EmailNotifierService.send(config: email, context: context))
+        }
+        return (bots, emails)
     }
 
     func deleteHistoryRecord(id: UUID, deleteFile: Bool = false) {
@@ -3750,6 +3985,11 @@ final class AppStore {
         }
         self.projects = state.projects
         self.buildHistory = state.buildHistory
+        self.networkMockRules = state.networkMockRules
+        self.networkMapRemoteRules = state.networkMapRemoteRules
+        self.networkBypassDomains = state.networkBypassDomains
+        self.networkPinnedDomains = state.networkPinnedDomains
+        self.networkMutedDomains = state.networkMutedDomains
         refreshHistoryFileAvailability()
 
         let needsMigration = !isCustomStorageDirectory && KeychainService.needsLegacyKeychainHydration(
@@ -3822,7 +4062,12 @@ final class AppStore {
             glassIntensity: glassIntensity,
             customBackdropPath: customBackdropPath,
             animateBackdrop: animateBackdrop,
-            showMenuBarExtra: showMenuBarExtra
+            showMenuBarExtra: showMenuBarExtra,
+            networkMockRules: networkMockRules,
+            networkMapRemoteRules: networkMapRemoteRules,
+            networkBypassDomains: networkBypassDomains,
+            networkPinnedDomains: networkPinnedDomains,
+            networkMutedDomains: networkMutedDomains
         )
         let targetStorageURL = storageURL
         let targetVaultURL = vaultURL

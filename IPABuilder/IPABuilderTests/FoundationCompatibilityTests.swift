@@ -3,7 +3,7 @@ import SwiftUI
 @testable import IPABuilder
 
 @MainActor
-final class V12FoundationTests: XCTestCase {
+final class FoundationCompatibilityTests: XCTestCase {
     func testSystemAppearanceNotificationDoesNotRewriteWindowOverrides() async throws {
         let app = try XCTUnwrap(NSApp)
         let store = AppStore(inMemoryOnly: true)

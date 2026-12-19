@@ -13,24 +13,35 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [1/3] 静态安全审计（零强制解包 / 零旧式 Pipe / 零未保护 NSApp）..."
+echo "==> [1/3] 静态安全与开源命名审计（零强制解包 / 零旧式 Pipe / 零未保护 NSApp / 零版本号命名）..."
 python3 - "$REPO_ROOT" <<'PY'
-import glob, re, sys
+import glob, os, re, sys
 root = sys.argv[1]
-files = glob.glob(f"{root}/IPABuilder/IPABuilder/**/*.swift", recursive=True)
+app_files = glob.glob(f"{root}/IPABuilder/IPABuilder/**/*.swift", recursive=True)
+test_files = glob.glob(f"{root}/IPABuilder/IPABuilderTests/**/*.swift", recursive=True)
+version_name_re = re.compile(r"(?:^|[+_])V\d+|V\d+(?:Models|Tests|View|Service|Store|Manager|Feature)|DeviceV\d+")
+type_decl_re = re.compile(r"^\s*(?:(?:public|internal|private|fileprivate|final|nonisolated|indirect)\s+)*(?:class|struct|enum|protocol|actor)\s+([A-Za-z_]\w*)")
 issues = []
-for f in sorted(files):
+
+for f in sorted(app_files + test_files):
+    base = os.path.basename(f)
+    if version_name_re.search(base):
+        issues.append(f"[NAMING_FILE] 禁止使用版本号命名 Swift 文件: {os.path.relpath(f, root)}")
     with open(f, encoding="utf-8") as fh:
         for i, line in enumerate(fh, 1):
             s = line.strip()
             if s.startswith("//"):
                 continue
-            if "as!" in s or "try!" in s or "fatalError(" in s:
-                issues.append(f"[UNSAFE] {f}:{i}: {s}")
-            if "readDataToEndOfFile(" in s:
-                issues.append(f"[PIPE] {f}:{i}: {s}")
-            if re.search(r"\bNSApp\.", s):
-                issues.append(f"[NSAPP_IUO] {f}:{i}: {s}")
+            m = type_decl_re.match(line)
+            if m and version_name_re.search(m.group(1)):
+                issues.append(f"[NAMING_TYPE] 禁止使用版本号命名类型 {m.group(1)}: {os.path.relpath(f, root)}:{i}")
+            if f in app_files:
+                if "as!" in s or "try!" in s or "fatalError(" in s:
+                    issues.append(f"[UNSAFE] {f}:{i}: {s}")
+                if "readDataToEndOfFile(" in s:
+                    issues.append(f"[PIPE] {f}:{i}: {s}")
+                if re.search(r"\bNSApp\.", s):
+                    issues.append(f"[NSAPP_IUO] {f}:{i}: {s}")
 if issues:
     print("\n".join(issues))
     sys.exit(1)

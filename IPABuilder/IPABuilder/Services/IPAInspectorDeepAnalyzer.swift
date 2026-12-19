@@ -169,6 +169,7 @@ nonisolated struct IPADeepAnalysisReport: Sendable, Hashable {
     var supportedOrientations: [String] = []
     var backgroundModes: [String] = []
     var lsApplicationQueriesSchemes: [String] = []
+    var associatedDomains: [String] = []
     var atsAllowsArbitraryLoads: Bool = false
 
     var totalDuplicateWastedBytes: Int64 {
@@ -245,6 +246,7 @@ nonisolated enum IPAInspectorDeepAnalyzer {
         report.bundleFilesTop = collectTopBundleFiles(in: appURL, limit: 80)
         report.infoPlistEntries = flattenInfoPlist(infoPlist)
         report.entitlementGlosses = glossEntitlements(entitlementsDict)
+        report.associatedDomains = (entitlementsDict["com.apple.developer.associated-domains"] as? [String]) ?? []
 
         // 8. Additional Info.plist Structured Metadata
         report.supportedOrientations = (infoPlist["UISupportedInterfaceOrientations"] as? [String]) ?? []

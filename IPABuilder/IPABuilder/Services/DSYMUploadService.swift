@@ -357,7 +357,7 @@ nonisolated enum DSYMUploadService {
             tokenReq.httpMethod = "GET"
             tokenReq.timeoutInterval = 30
 
-            let (tokenData, tokenResp) = try await URLSession.shared.data(for: tokenReq)
+            let (tokenData, tokenResp) = try await BusinessNetwork.session.data(for: tokenReq)
             guard let httpResp = tokenResp as? HTTPURLResponse else {
                 return (false, "友盟 OpenAPI 响应异常")
             }
@@ -572,7 +572,7 @@ nonisolated enum DSYMUploadService {
             request.setValue(v, forHTTPHeaderField: k)
         }
 
-        let (data, response) = try await URLSession.shared.upload(for: request, fromFile: bodyFileURL)
+        let (data, response) = try await BusinessNetwork.session.upload(for: request, fromFile: bodyFileURL)
         guard let httpResp = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }

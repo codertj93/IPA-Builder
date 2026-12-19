@@ -3,7 +3,7 @@ import SwiftUI
 import AppKit
 @testable import IPABuilder
 
-final class V14DeviceInventoryAndBuildWorkbenchTests: XCTestCase {
+final class DeviceInventoryAndBuildLayoutTests: XCTestCase {
     func testInstalledAppParserKeepsThirdPartyHiddenInternalAndAppClipEntries() throws {
         let json = """
         {

@@ -50,6 +50,7 @@ struct MainWorkbenchView: View {
                 // 保持 ToolbarItem 结构恒定，仅保留原生 Label 控件，杜绝自定义 HStack 在切换白天/夜间时停留在白色图标；
                 // 真机在线状态徽标位于侧边栏「真机工作台」入口，点击即可查看多设备详情与实况。
                 ToolbarItemGroup(placement: .primaryAction) {
+                    ToolbarActivityButton(store: store)
                     ToolbarQueueButton(store: store)
                     ToolbarOpenXcodeButton(store: store)
                     ToolbarRescanButton(store: store)
@@ -68,7 +69,7 @@ struct MainWorkbenchView: View {
                                 .foregroundStyle(Color.accentColor)
                             Text("松开鼠标立即导入")
                                 .font(.system(size: 17, weight: .bold))
-                            Text("支持 iOS 工程目录、.ipa 安装包或 .mobileprovision 描述文件")
+                            Text("支持工程目录、.ipa、.xcarchive、.ips 崩溃日志、.mobileprovision 与证书文件")
                                 .font(AppFont.body)
                                 .foregroundStyle(.secondary)
                         }
@@ -92,66 +93,171 @@ struct MainWorkbenchView: View {
         .preferredColorScheme(store.resolvedColorScheme)
         .sheet(item: $store.pendingPreBuildGitAlert) { context in
             PreBuildGitAlertSheet(store: store, context: context)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
+        }
+        .sheet(item: $store.pendingASCBuildConflictAlert) { alertCtx in
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    QuietGlyphBadge(icon: "exclamationmark.triangle.fill", tint: .orange, size: 32)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("检测到 TestFlight Build 号冲突")
+                            .font(AppFont.sectionTitle)
+                        Text("\(alertCtx.projectName) · \(alertCtx.bundleID)")
+                            .font(AppFont.captionRegular)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text("App Store Connect 云端最新构建号为 Build \(alertCtx.remoteLatestBuildNumber)，而本地当前为 Build \(alertCtx.localBuildNumber)。若直接上传将被 Apple 拒收。")
+                    .font(AppFont.body)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button("取消") {
+                        store.pendingASCBuildConflictAlert = nil
+                    }
+                    .buttonStyle(.bordered)
+                    Button("忽略并继续") {
+                        let pid = alertCtx.projectID
+                        store.pendingASCBuildConflictAlert = nil
+                        store.startBuild(for: pid)
+                    }
+                    .buttonStyle(.bordered)
+                    Button("自动升至 Build \(alertCtx.suggestedBuildNumber) 并打包") {
+                        store.resolveASCBuildConflictAndStart(alertCtx)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(18)
+            .frame(width: 470)
+            .environment(\.colorScheme, store.resolvedColorScheme)
+            .preferredColorScheme(store.resolvedColorScheme)
         }
         .sheet(isPresented: $store.showCommandPalette) {
             CommandPaletteSheet(store: store)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
         }
         .sheet(isPresented: $store.showBuildQueueSheet) {
             BuildQueueSheet(store: store)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
         }
-        .sheet(isPresented: $store.showCrashSymbolicatorSheet) {
-            CrashSymbolicatorSheet(store: store)
+        .sheet(item: $store.crashInput) { input in
+            CrashSymbolicatorSheet(store: store, input: input)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
         }
-        .sheet(isPresented: $store.showUpdateSheet) {
-            if let release = store.latestAvailableRelease {
-                UpdateAvailableSheet(release: release)
-                    .environment(\.colorScheme, store.resolvedColorScheme)
-                    .preferredColorScheme(store.resolvedColorScheme)
-            }
+        .sheet(item: $store.presentedRelease) { release in
+            UpdateAvailableSheet(release: release)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
         }
     }
 
     private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
-            return false
-        }
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            let url: URL?
-            if let data = item as? Data {
-                url = URL(dataRepresentation: data, relativeTo: nil)
-            } else if let u = item as? URL {
-                url = u
-            } else {
-                url = nil
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !fileProviders.isEmpty else { return false }
+
+        Task { @MainActor in
+            var droppedURLs: [URL] = []
+            for provider in fileProviders {
+                if let url = await Self.loadDroppedFileURL(from: provider) {
+                    droppedURLs.append(url)
+                }
             }
-            if let path = url?.path {
-                Task { @MainActor in
-                    let lower = path.lowercased()
-                    if lower.hasSuffix(".ipa") {
-                        store.inspectIPA(at: path)
-                    } else if lower.hasSuffix(".mobileprovision") {
-                        if let pid = store.selectedProjectID {
-                            if let profile = await ProjectScanner.importProvisioningProfile(from: path) {
-                                store.updateProject(pid) { proj in
-                                    proj.signingMode = .manual
-                                    proj.manualProfileUUID = profile.uuid
-                                    if !profile.teamID.isEmpty { proj.manualTeamID = profile.teamID }
-                                }
-                                await store.rescanProject(id: pid)
-                                store.showToast("已导入描述文件「\(profile.name)」(\(profile.profileType.rawValue))")
-                            } else {
-                                store.showToast("无法解析拖入的描述文件，请确认格式有效", isError: true)
-                            }
-                        } else {
-                            store.showToast("请先导入一个 iOS 工程后再拖入 .mobileprovision", isError: true)
-                        }
+            guard !droppedURLs.isEmpty else { return }
+
+            var projectPaths: [String] = []
+            var provisioningPaths: [String] = []
+
+            for fileURL in droppedURLs {
+                let path = fileURL.path
+                let ext = fileURL.pathExtension.lowercased()
+                if ext == "ipa" {
+                    store.inspectIPA(at: path)
+                } else if ext == "xcarchive" {
+                    if let pid = store.selectedProjectID {
+                        let projType = store.selectedProject?.selectedPackagingType ?? .adHoc
+                        store.reexportFromArchive(archivePath: path, for: pid, targetPackagingType: projType)
                     } else {
-                        await store.addProject(at: path)
+                        store.showToast("请先导入并选中对应工程，再拖入 .xcarchive 执行免编译重导", isError: true)
+                    }
+                } else if ext == "ips" || ext == "crash" {
+                    if let raw = try? String(contentsOfFile: path, encoding: .utf8) {
+                        store.openCrashSymbolicator(rawCrashText: raw)
+                    } else {
+                        store.showToast("无法读取拖入的崩溃日志文件", isError: true)
+                    }
+                } else if ext == "p12" || ext == "cer" || ext == "pem" {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                    store.navigate(to: .signingAssets)
+                    store.showToast("已交由系统钥匙串导入证书，并跳转至签名资产页")
+                } else if ext == "mobileprovision" {
+                    provisioningPaths.append(path)
+                } else {
+                    projectPaths.append(path)
+                }
+            }
+
+            if !provisioningPaths.isEmpty {
+                var importedProfiles: [ProvisioningProfileInfo] = []
+                for path in provisioningPaths {
+                    if let profile = await ProjectScanner.importProvisioningProfile(from: path) {
+                        importedProfiles.append(profile)
                     }
                 }
+                if let lastProfile = importedProfiles.last {
+                    await store.refreshSigningAssets()
+                    if importedProfiles.count == 1, let pid = store.selectedProjectID {
+                        store.updateProject(pid) { proj in
+                            proj.signingMode = .manual
+                            proj.manualProfileUUID = lastProfile.uuid
+                            if !lastProfile.teamID.isEmpty { proj.manualTeamID = lastProfile.teamID }
+                        }
+                        await store.rescanProject(id: pid)
+                    } else {
+                        store.navigate(to: .signingAssets)
+                    }
+                    store.activityCenter.record(
+                        category: .signing,
+                        status: .succeeded,
+                        title: importedProfiles.count == 1
+                            ? "已导入描述文件「\(lastProfile.name)」"
+                            : "已批量导入 \(importedProfiles.count) 份描述文件",
+                        detail: "\(lastProfile.profileType.rawValue) · Team \(lastProfile.teamID)"
+                    )
+                    store.showToast(
+                        importedProfiles.count == 1
+                            ? "已导入描述文件「\(lastProfile.name)」(\(lastProfile.profileType.rawValue))"
+                            : "已批量导入 \(importedProfiles.count) 份描述文件"
+                    )
+                } else {
+                    store.showToast("无法解析拖入的描述文件，请确认格式有效", isError: true)
+                }
+            }
+
+            if !projectPaths.isEmpty {
+                await store.addProjects(at: projectPaths)
             }
         }
         return true
+    }
+
+    private nonisolated static func loadDroppedFileURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data {
+                    continuation.resume(returning: URL(dataRepresentation: data, relativeTo: nil))
+                } else if let url = item as? URL {
+                    continuation.resume(returning: url)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
     }
 }
 
@@ -579,6 +685,28 @@ private struct ToolbarQueueButton: View {
     }
 }
 
+private struct ToolbarActivityButton: View {
+    @Bindable var store: AppStore
+    @State private var isPresented = false
+
+    var body: some View {
+        let unread = store.activityCenter.unreadCount
+        let hasFailure = store.activityCenter.unreadFailureCount > 0
+        let symbol = hasFailure ? "bell.badge.fill" : (unread > 0 ? "bell.badge" : "bell")
+        Button {
+            isPresented.toggle()
+        } label: {
+            Label("活动中心", systemImage: symbol)
+        }
+        .help(unread > 0 ? "活动中心（\(unread) 条新动态）" : "查看构建、分发、真机与抓包活动记录")
+        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            ActivityCenterPopover(store: store)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
+        }
+    }
+}
+
 private struct ToolbarOpenXcodeButton: View {
     @Bindable var store: AppStore
     var body: some View {
@@ -628,19 +756,13 @@ private struct CachedTabRootView: View {
                 if let project = store.selectedProject {
                     ProjectOverviewView(store: store, project: project)
                 } else {
-                    WelcomeEmptyStateView(
-                        store: store,
-                        contextSubtitle: "导入 iOS 工程即可自动完成架构识别、签名体检、Git 记录解析与一键打包分发"
-                    )
+                    WelcomeOnboardingView(store: store)
                 }
             case .build:
                 if let project = store.selectedProject {
                     BuildWorkbenchView(store: store, project: project)
                 } else {
-                    WelcomeEmptyStateView(
-                        store: store,
-                        contextSubtitle: "请先导入一个 iOS 工程，随后即可在此配置签名、打包类型并实时查看构建进度与日志"
-                    )
+                    WelcomeOnboardingView(store: store)
                 }
             case .history:
                 BuildHistoryView(store: store, project: store.selectedProject)
@@ -648,6 +770,8 @@ private struct CachedTabRootView: View {
                 IPAInspectorView(store: store)
             case .devices:
                 DeviceWorkbenchView(store: store)
+            case .networkDebugger:
+                NetworkDebuggerView(store: store)
             case .signingAssets:
                 SigningAssetsView(store: store)
             case .distribute:
@@ -664,110 +788,5 @@ private struct CachedTabRootView: View {
         .accentColor(store.accentPalette.resolvedColor(for: store.resolvedColorScheme))
         .environment(\.colorScheme, store.resolvedColorScheme)
         .preferredColorScheme(store.resolvedColorScheme)
-    }
-}
-
-private struct WelcomeEmptyStateView: View {
-    let store: AppStore
-    let contextSubtitle: String
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 24) {
-                Spacer(minLength: 48)
-
-                WelcomeHeroArtwork(accent: store.accentPalette.color)
-
-                VStack(spacing: 8) {
-                    Text("欢迎使用 IPA Builder")
-                        .font(AppFont.display(26, weight: .bold))
-                    Text(contextSubtitle)
-                        .font(AppFont.ui(14))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 560)
-                }
-
-                Grid(horizontalSpacing: 14, verticalSpacing: 14) {
-                    GridRow {
-                        featureHighlight(
-                            icon: "doc.text.magnifyingglass",
-                            colors: [Color(red: 0.22, green: 0.58, blue: 1.00), Color(red: 0.10, green: 0.36, blue: 0.88)],
-                            title: "原生 & 混编全扫描",
-                            desc: "支持原生 iOS、Flutter、React Native 工程动态体检与打包门禁"
-                        )
-                        featureHighlight(
-                            icon: "checkmark.shield.fill",
-                            colors: [Color(red: 0.98, green: 0.68, blue: 0.20), Color(red: 0.78, green: 0.40, blue: 0.08)],
-                            title: "自动 & 手动签名",
-                            desc: "无 Apple 账号也能直接选用本地证书与 .mobileprovision 打包"
-                        )
-                        featureHighlight(
-                            icon: "paperplane.fill",
-                            colors: [Color(red: 0.12, green: 0.78, blue: 0.58), Color(red: 0.04, green: 0.50, blue: 0.44)],
-                            title: "分发与符号表闭环",
-                            desc: "沙盒归档导出，联动蒲公英、TestFlight、群机器人、邮件与 5 平台 dSYM 自动上传"
-                        )
-                    }
-                }
-                .frame(maxWidth: 760)
-
-                HStack(spacing: 12) {
-                    Button {
-                        store.presentAddProjectPanel()
-                    } label: {
-                        Label("导入 iOS 工程目录", systemImage: "folder.badge.plus")
-                            .font(AppFont.ui(14, weight: .semibold))
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                    }
-                    .buttonStyle(TactilePrimaryButtonStyle(accent: store.accentPalette.color))
-
-                    Button {
-                        store.navigate(to: .distribute)
-                    } label: {
-                        Label("先去配置分发与通知", systemImage: "paperplane")
-                            .font(AppFont.ui(13.5, weight: .medium))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                }
-
-                Text("支持直接拖拽工程根目录、ios 目录、.xcworkspace 或 .xcodeproj 到本窗口任意位置")
-                    .font(AppFont.captionRegular)
-                    .foregroundStyle(.tertiary)
-                    .multilineTextAlignment(.center)
-
-                Spacer(minLength: 48)
-            }
-            .padding(32)
-            .frame(maxWidth: .infinity)
-        }
-    }
-
-    private func featureHighlight(icon: String, colors: [Color], title: String, desc: String) -> some View {
-        SurfaceCard(padding: 16) {
-            VStack(alignment: .leading, spacing: 10) {
-                OriginalVectorBadge(
-                    gradientColors: colors,
-                    size: 36
-                ) {
-                    Image(systemName: icon)
-                        .resizable()
-                        .scaledToFit()
-                        .foregroundStyle(.white)
-                }
-                Text(title)
-                    .font(AppFont.display(14, weight: .semibold))
-                Text(desc)
-                    .font(AppFont.secondary)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        }
     }
 }
