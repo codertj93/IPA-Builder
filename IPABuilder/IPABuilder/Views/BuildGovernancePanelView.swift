@@ -5,6 +5,7 @@ struct BuildGovernancePanelView: View {
     @Bindable var store: AppStore
     let project: IOSProjectRecord
     @State private var derivedDataSizeText: String = ""
+    @State private var showCleanCacheConfirm: Bool = false
 
     private var isTestFlight: Bool { project.selectedPackagingType == .testFlight }
     private var techStack: ProjectTechStack { project.lastScan?.dependencyStatus.techStack ?? .nativeIOS }
@@ -144,13 +145,13 @@ struct BuildGovernancePanelView: View {
                 )
             }
 
-            // 6. 质量门禁与缓存隔离
+            // 6. 质量门禁与持久化隔离构建缓存
             SettingRowDivider()
 
             SettingsToggleRow(
                 icon: "testtube.2",
-                title: "打包前单元测试门禁",
-                subtitle: "归档前执行 build-for-testing 校验，失败即阻断发版",
+                title: "打包前单元测试编译校验",
+                subtitle: "执行 build-for-testing 仅编译测试目标（不执行断言），失败即阻断发版",
                 isOn: Binding(
                     get: { project.runUnitTestsBeforeBuild },
                     set: { val in store.updateProject(project.id) { $0.runUnitTestsBeforeBuild = val } }
@@ -161,41 +162,117 @@ struct BuildGovernancePanelView: View {
 
             SettingRowDivider()
 
+            SettingFormRow(label: "构建隔离缓存") {
+                Picker("", selection: Binding(
+                    get: { project.derivedDataPolicy },
+                    set: { val in store.updateProject(project.id) { $0.derivedDataPolicy = val } }
+                )) {
+                    ForEach(BuildDerivedDataPolicy.allCases) { policy in
+                        Text(policy.title).tag(policy)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+            }
+
+            Text(project.derivedDataPolicy.shortSubtitle + "（绝不清理 Xcode 共享 DerivedData）")
+                .font(AppFont.micro)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+
+            SettingRowDivider()
+
             SettingsToggleRow(
                 icon: "externaldrive.badge.icloud",
-                title: "隔离 SwiftPM 缓存",
-                subtitle: "防止 Xcode 抢占 Package.resolved 导致编译锁死",
+                title: "独立持久化 SwiftPM 缓存",
+                subtitle: "将 SourcePackages 存入隔离目录并持独立租约，Clean 不清除已拉取依赖",
                 isOn: Binding(
-                    get: { project.useIsolatedSPMCache },
+                    get: { project.derivedDataPolicy == .persistentIsolated || project.useIsolatedSPMCache },
                     set: { val in store.updateProject(project.id) { $0.useIsolatedSPMCache = val } }
                 ),
                 compact: true,
                 iconStyle: .quiet
             )
+            .disabled(project.derivedDataPolicy == .persistentIsolated)
 
-            // 7. DerivedData 精准治理与团队配方模板
+            // 6.5 R3.1 编完即装 + 聚焦抓包开发联调快捷流（默认关闭，TestFlight 硬性禁用）
+            SettingRowDivider()
+
+            SettingsToggleRow(
+                icon: "iphone.and.arrow.right.inward",
+                title: "编完即装到指定真机",
+                subtitle: isTestFlight
+                    ? "TestFlight / App Store 签名包不可直接侧载安装，已自动禁用"
+                    : "仅单次打包生效（队列与重导默认关闭），中途拔线绝不改投其他设备",
+                isOn: Binding(
+                    get: { !isTestFlight && project.postBuildAutoInstallEnabled },
+                    set: { val in store.updateProject(project.id) { $0.postBuildAutoInstallEnabled = val } }
+                ),
+                compact: true,
+                iconStyle: .quiet
+            )
+            .disabled(isTestFlight)
+
+            if !isTestFlight && project.postBuildAutoInstallEnabled {
+                SettingFormRow(label: "绑定目标真机") {
+                    Picker("", selection: Binding(
+                        get: { project.postBuildAutoInstallDeviceID },
+                        set: { val in store.updateProject(project.id) { $0.postBuildAutoInstallDeviceID = val } }
+                    )) {
+                        Text("请选择已连接真机…").tag("")
+                        ForEach(store.deviceHub.availableDevices) { dev in
+                            Text("\(dev.name) (iOS \(dev.osVersion))").tag(dev.identifier)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                }
+            }
+
+            SettingsToggleRow(
+                icon: "antenna.radiowaves.left.and.right",
+                title: "完成后聚焦本工程抓包",
+                subtitle: "自动切至网络抓包工作台并按本工程关注域名过滤",
+                isOn: Binding(
+                    get: { project.postBuildFocusNetworkCapture },
+                    set: { val in store.updateProject(project.id) { $0.postBuildFocusNetworkCapture = val } }
+                ),
+                compact: true,
+                iconStyle: .quiet
+            )
+
+            // 7. 本工程专属隔离缓存治理与团队配方模板
             SettingRowDivider()
 
             VStack(spacing: 8) {
                 Button {
-                    let projName = project.lastScan?.projectName ?? project.displayTitle
-                    let res = BuildGovernanceService.cleanProjectDerivedData(forProjectName: projName)
-                    if res.removedCount > 0 {
-                        let freed = ByteCountFormatter.string(fromByteCount: res.reclaimedBytes, countStyle: .file)
-                        store.showToast("已清理本工程 \(res.removedCount) 处 DerivedData，释放 \(freed)")
-                        derivedDataSizeText = "0 KB"
-                    } else {
-                        store.showToast("当前未发现该工程的残留 DerivedData 目录")
-                    }
+                    showCleanCacheConfirm = true
                 } label: {
-                    Label(derivedDataSizeText.isEmpty ? "清理本工程 DerivedData" : "清理 DerivedData (\(derivedDataSizeText))", systemImage: "trash")
+                    Label(derivedDataSizeText.isEmpty ? "清理本工程专属隔离缓存" : "清理专属隔离缓存 (\(derivedDataSizeText))", systemImage: "trash")
                         .font(AppFont.bodyMedium)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
-                .help("只清理该工程对应的 DerivedData 目录，不影响其他工程")
+                .help("仅清理本应用为该工程管理的闲置隔离缓存（~/Library/Caches/IPABuilder），绝不触碰 Xcode 共享 DerivedData")
+                .confirmationDialog(
+                    "清理本工程专属隔离缓存？",
+                    isPresented: $showCleanCacheConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button("仅清理编译产物（保留 SwiftPM 依赖）", role: .destructive) {
+                        cleanProjectManagedCache(includeSPM: false)
+                    }
+                    Button("清理编译产物与 SwiftPM 缓存", role: .destructive) {
+                        cleanProjectManagedCache(includeSPM: true)
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("仅清理本应用受管隔离目录中当前未在编译的闲置缓存，绝不会触碰 Xcode 共享 DerivedData。")
+                }
 
                 HStack(spacing: 8) {
                     Button {
@@ -227,13 +304,37 @@ struct BuildGovernancePanelView: View {
             .padding(.vertical, 10)
         }
         .task(id: project.id) {
-            let projName = project.lastScan?.projectName ?? project.displayTitle
-            let bytes = await Task.detached(priority: .utility) {
-                BuildGovernanceService.derivedDataBytes(forProjectName: projName)
+            await refreshManagedCacheSize()
+        }
+    }
+
+    private func refreshManagedCacheSize() async {
+        let projectID = project.id
+        let bytes = await Task.detached(priority: .utility) {
+            let overview = BuildCacheManager.inspectCacheOverview()
+            return overview.partitions
+                .filter { $0.projectID == projectID }
+                .reduce(Int64(0)) { $0 + $1.sizeBytes }
+        }.value
+        derivedDataSizeText = bytes > 0 ? ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) : ""
+    }
+
+    private func cleanProjectManagedCache(includeSPM: Bool) {
+        let projectID = project.id
+        Task {
+            let res = await Task.detached(priority: .userInitiated) {
+                BuildCacheManager.cleanProjectCache(projectID: projectID, includeSourcePackages: includeSPM)
             }.value
-            if bytes > 0 {
-                derivedDataSizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            if res.removedCount > 0 {
+                let freed = ByteCountFormatter.string(fromByteCount: res.reclaimedBytes, countStyle: .file)
+                let skipNote = res.skippedInUseCount > 0 ? "（跳过 \(res.skippedInUseCount) 个编译中分区）" : ""
+                store.showToast("已清理本工程 \(res.removedCount) 处隔离缓存，释放 \(freed)\(skipNote)")
+            } else if res.skippedInUseCount > 0 {
+                store.showToast("该工程缓存正被编译任务占用，已保护跳过", isError: true)
+            } else {
+                store.showToast("当前未发现该工程的专属隔离缓存")
             }
+            await refreshManagedCacheSize()
         }
     }
 }

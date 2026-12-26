@@ -254,6 +254,29 @@ struct BuildDiagnosticsPanel: View {
                         .controlSize(.small)
                     }
 
+                    if item.suggestCleanIsolatedCacheRetry {
+                        Button {
+                            store.retryAfterCleaningProjectIsolatedCache(for: project.id)
+                        } label: {
+                            Label("清理隔离缓存并重试", systemImage: "internaldrive.fill")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(store.isBuilding)
+                    }
+
+                    if item.suggestCopyXcodeSelectFix {
+                        Button {
+                            store.copyXcodeSelectFixCommand()
+                        } label: {
+                            Label("复制 xcode-select 修复命令", systemImage: "terminal.fill")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+
                     if item.suggestCleanRetry {
                         Button {
                             store.cleanAndRetryBuild(for: project.id)
@@ -286,6 +309,8 @@ struct BuildDiagnosticsPanel: View {
             || item.suggestIncrementBuildRetry
             || item.suggestDisableUserScriptSandboxingRetry
             || item.suggestIsolatedSPMRetry
+            || item.suggestCleanIsolatedCacheRetry
+            || item.suggestCopyXcodeSelectFix
             || item.suggestUnlockKeychain
             || item.quickAction != nil
             || item.suggestOpenSigningAssets

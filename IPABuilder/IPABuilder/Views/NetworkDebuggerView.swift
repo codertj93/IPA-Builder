@@ -32,6 +32,9 @@ struct NetworkDebuggerView: View {
     @State private var editingMockRule: NetworkMockRule? = nil
     @State private var editingMapRemoteRule: NetworkMapRemoteRule? = nil
     @State private var showBypassSheet = false
+    @State private var showConnectivityDiagnosticsSheet = false
+    @State private var showSessionDiffSheet = false
+    @State private var anomalyPushEntry: NetworkCaptureEntry? = nil
     @State private var newBypassHost = ""
     @State private var customPortDraft: SheetDraft<String>?
     @State private var showMarkerPrompt = false
@@ -147,8 +150,16 @@ struct NetworkDebuggerView: View {
         capture.filteredEntries(projectDomains: projectDomains, mutedDomains: store.networkMutedDomains)
     }
 
-    private var domainSummaries: [(host: String, count: Int, errorCount: Int)] {
-        modelPanel.domains ?? capture.domainSummaries()
+    private var domainSummaryMap: [String: (host: String, count: Int, errorCount: Int)] {
+        if let snapshot = modelPanel.domains {
+            var map: [String: (host: String, count: Int, errorCount: Int)] = [:]
+            map.reserveCapacity(snapshot.count)
+            for item in snapshot {
+                map[item.host.lowercased()] = item
+            }
+            return map
+        }
+        return capture.domainSummaryMap()
     }
 
     private var enabledMockRules: [NetworkMockRule] {
@@ -213,6 +224,10 @@ struct NetworkDebuggerView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if !capture.breakpointQueue.pendingItems.isEmpty {
+                    NetworkBreakpointDrawerView(store: store, queue: capture.breakpointQueue)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
             .padding(12)
             .frame(width: viewport.size.width, height: viewport.size.height, alignment: .topLeading)
@@ -249,7 +264,16 @@ struct NetworkDebuggerView: View {
             .opacity(0.001)
             .allowsHitTesting(false)
         }
-        .onDisappear { conversion.cancel() }
+        .onAppear {
+            capture.breakpointQueue.registerDebuggerViewOpened()
+        }
+        .onDisappear {
+            conversion.cancel()
+            let released = capture.breakpointQueue.registerDebuggerViewClosed()
+            if released > 0 {
+                store.showToast("已关闭最后一个抓包窗口，自动原样放行 \(released) 条挂起断点请求")
+            }
+        }
         .sheet(item: $panel.active, onDismiss: modelPanel.resumeList) { draft in
             JSONModelGeneratorSheet(jsonText: draft.text, suggestedRootName: draft.root,
                 onCopyToast: { _ in }, onClose: { modelPanel.active = nil }, workspaceStore: store,
@@ -372,6 +396,51 @@ struct NetworkDebuggerView: View {
                 .environment(\.colorScheme, store.resolvedColorScheme)
                 .preferredColorScheme(store.resolvedColorScheme)
         }
+        .sheet(isPresented: $showConnectivityDiagnosticsSheet) {
+            NetworkConnectivityDiagnosticsSheet(capture: capture)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
+        }
+        .sheet(isPresented: $showSessionDiffSheet) {
+            NetworkSessionDiffSheet(
+                store: store,
+                capture: capture,
+                onClose: { showSessionDiffSheet = false }
+            )
+            .environment(\.colorScheme, store.resolvedColorScheme)
+            .preferredColorScheme(store.resolvedColorScheme)
+        }
+        .sheet(item: $anomalyPushEntry) { target in
+            NetworkAnomalyPushSheet(
+                store: store,
+                entry: target,
+                onClose: { anomalyPushEntry = nil }
+            )
+            .environment(\.colorScheme, store.resolvedColorScheme)
+            .preferredColorScheme(store.resolvedColorScheme)
+        }
+        .onChange(of: capture.pendingOpenDiagnosticsSheet) { _, shouldOpen in
+            if shouldOpen {
+                capture.pendingOpenDiagnosticsSheet = false
+                showConnectivityDiagnosticsSheet = true
+            }
+        }
+        .onChange(of: capture.pendingOpenSessionDiffSheet) { _, shouldOpen in
+            if shouldOpen {
+                capture.pendingOpenSessionDiffSheet = false
+                showSessionDiffSheet = true
+            }
+        }
+        .onAppear {
+            if capture.pendingOpenDiagnosticsSheet {
+                capture.pendingOpenDiagnosticsSheet = false
+                showConnectivityDiagnosticsSheet = true
+            }
+            if capture.pendingOpenSessionDiffSheet {
+                capture.pendingOpenSessionDiffSheet = false
+                showSessionDiffSheet = true
+            }
+        }
         .sheet(isPresented: $showMarkerPrompt) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("插入测试节点标记")
@@ -408,6 +477,7 @@ struct NetworkDebuggerView: View {
     private func changePort(to port: UInt16) async {
         let changed = await capture.switchPort(to: port, mockRules: store.networkMockRules,
                                                mapRemoteRules: store.networkMapRemoteRules,
+                                               breakpointRules: store.networkBreakpointRules,
                                                bypassDomains: store.networkBypassDomains,
                                                pinnedDomains: store.networkPinnedDomains)
         if changed {
@@ -431,6 +501,7 @@ struct NetworkDebuggerView: View {
                                 await capture.startProxy(
                                     mockRules: store.networkMockRules,
                                     mapRemoteRules: store.networkMapRemoteRules,
+                                    breakpointRules: store.networkBreakpointRules,
                                     bypassDomains: store.networkBypassDomains,
                                     pinnedDomains: store.networkPinnedDomains
                                 )
@@ -590,6 +661,7 @@ struct NetworkDebuggerView: View {
                                 await capture.startProxy(
                                     mockRules: store.networkMockRules,
                                     mapRemoteRules: store.networkMapRemoteRules,
+                                    breakpointRules: store.networkBreakpointRules,
                                     bypassDomains: store.networkBypassDomains,
                                     pinnedDomains: store.networkPinnedDomains
                                 )
@@ -657,6 +729,31 @@ struct NetworkDebuggerView: View {
                     .foregroundStyle(capture.throttlingProfile == .disabled ? Color.primary : Color.orange)
                     .fixedSize()
                     .help("弱网与延迟限速模拟（支持 4G / 3G / 2G / 超时演练）")
+
+                    // 常驻实时断点总开关胶囊（防忘关：启用时醒目琥珀色提示规则数与挂起数，一键暂停即原样放行）
+                    let enabledBPRulesCount = store.networkBreakpointRules.filter(\.isEnabled).count
+                    let pendingBPCount = capture.breakpointQueue.pendingItems.count
+                    Button {
+                        capture.breakpointQueue.isEnabled.toggle()
+                        store.showToast(
+                            capture.breakpointQueue.isEnabled
+                                ? "已开启实时断点监听（当前 \(enabledBPRulesCount) 条启用规则）"
+                                : "已暂停断点监听并原样放行全部待处理请求"
+                        )
+                    } label: {
+                        Label(
+                            capture.breakpointQueue.isEnabled
+                                ? (pendingBPCount > 0 ? "断点 · \(pendingBPCount) 挂起" : "断点监听 (\(enabledBPRulesCount))")
+                                : "断点",
+                            systemImage: capture.breakpointQueue.isEnabled ? "pause.circle.fill" : "pause.circle"
+                        )
+                        .font(AppFont.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(capture.breakpointQueue.isEnabled ? .orange : nil)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("开启或一键暂停实时请求/响应断点（右键瀑布流任意接口即可快速添加断点规则）")
 
                 }
                 if !compact { Spacer(minLength: 4) }
@@ -782,6 +879,12 @@ struct NetworkDebuggerView: View {
                         }
                         .disabled(capture.entries.isEmpty)
                         Divider()
+                        Button("会话快照与批量接口 Diff…") {
+                            showSessionDiffSheet = true
+                        }
+                        Button("四步连通性实证诊断…") {
+                            showConnectivityDiagnosticsSheet = true
+                        }
                         Button("一键检测本机代理通道") {
                             setupGuideDraft = SheetDraft(.iPhone)
                             Task { await runSelfTest() }
@@ -867,6 +970,9 @@ struct NetworkDebuggerView: View {
                 AppDivider()
 
                 ScrollView {
+                    let currentSummaries = modelPanel.domains ?? capture.domainSummaries()
+                    let currentSummaryMap = domainSummaryMap
+                    let pinnedLowerSet = Set(store.networkPinnedDomains.map { $0.lowercased() })
                     VStack(alignment: .leading, spacing: 12) {
                         // 1. 快捷视图组
                         VStack(spacing: 3) {
@@ -941,7 +1047,7 @@ struct NetworkDebuggerView: View {
                                     .foregroundStyle(.secondary)
                                     .padding(.horizontal, 6)
                                 ForEach(store.networkPinnedDomains, id: \.self) { host in
-                                    let summary = domainSummaries.first(where: { $0.host.caseInsensitiveCompare(host) == .orderedSame })
+                                    let summary = currentSummaryMap[host.lowercased()]
                                     domainTreeRow(
                                         host: host,
                                         count: summary?.count ?? 0,
@@ -955,7 +1061,7 @@ struct NetworkDebuggerView: View {
 
                         // 3. 捕获到的活跃域名树（自动隐藏已静音噪音域名）
                         let mutedSet = Set(store.networkMutedDomains.map { $0.lowercased() })
-                        let activeDomains = domainSummaries.filter { !mutedSet.contains($0.host.lowercased()) }
+                        let activeDomains = currentSummaries.filter { !mutedSet.contains($0.host.lowercased()) }
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 Text("捕获域名 (\(activeDomains.count))")
@@ -999,9 +1105,7 @@ struct NetworkDebuggerView: View {
                                     .padding(.vertical, 4)
                             } else {
                                 ForEach(visibleDomains, id: \.host) { item in
-                                    let isPinned = store.networkPinnedDomains.contains {
-                                        $0.caseInsensitiveCompare(item.host) == .orderedSame
-                                    }
+                                    let isPinned = pinnedLowerSet.contains(item.host.lowercased())
                                     domainTreeRow(
                                         host: item.host,
                                         count: item.count,
@@ -1035,7 +1139,7 @@ struct NetworkDebuggerView: View {
 
                                 if showMutedDomainsSection {
                                     ForEach(store.networkMutedDomains, id: \.self) { host in
-                                        let summary = domainSummaries.first(where: { $0.host.caseInsensitiveCompare(host) == .orderedSame })
+                                        let summary = currentSummaryMap[host.lowercased()]
                                         domainTreeRow(
                                             host: host,
                                             count: summary?.count ?? 0,
@@ -1710,6 +1814,12 @@ struct NetworkDebuggerView: View {
                             let appName = store.selectedProject?.displayTitle ?? "iOS App"
                             ClipboardHelper.copy(NetworkCaptureStore.generateQABugMarkdown(for: entry, appName: appName, deviceName: entry.clientIP.isEmpty ? "真机" : entry.clientIP))
                             store.showToast("已复制脱敏 QA 缺陷单（Markdown）")
+                        },
+                        onCreateBreakpoint: { entry, req, res in
+                            store.createQuickBreakpointRule(from: entry, interceptRequest: req, interceptResponse: res)
+                        },
+                        onPushAnomalyToBot: { entry in
+                            anomalyPushEntry = entry
                         }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2842,6 +2952,7 @@ struct NetworkDebuggerView: View {
                                             await capture.startProxy(
                                                 mockRules: store.networkMockRules,
                                                 mapRemoteRules: store.networkMapRemoteRules,
+                                                breakpointRules: store.networkBreakpointRules,
                                                 bypassDomains: store.networkBypassDomains,
                                                 pinnedDomains: store.networkPinnedDomains
                                             )
@@ -3115,6 +3226,7 @@ struct NetworkDebuggerView: View {
                             await capture.startProxy(
                                 mockRules: store.networkMockRules,
                                 mapRemoteRules: store.networkMapRemoteRules,
+                                breakpointRules: store.networkBreakpointRules,
                                 bypassDomains: store.networkBypassDomains,
                                 pinnedDomains: store.networkPinnedDomains
                             )
@@ -3401,6 +3513,7 @@ struct NetworkDebuggerView: View {
                 await capture.startProxy(
                     mockRules: store.networkMockRules,
                     mapRemoteRules: store.networkMapRemoteRules,
+                    breakpointRules: store.networkBreakpointRules,
                     bypassDomains: store.networkBypassDomains,
                     pinnedDomains: store.networkPinnedDomains
                 )
@@ -3476,533 +3589,6 @@ struct NetworkDebuggerView: View {
         }
     }
 
-}
-
-// MARK: - 预编译正则 + 轻量 LRU 缓存：确保高并发抓包 60ms 刷新时详情检查器零主线程重复解析
-
-@MainActor
-private final class NetworkJSONPreviewCache {
-    static let shared = NetworkJSONPreviewCache()
-
-    // 抓包列表的增量刷新不应反复格式化当前正文。仅保留上一次预览，避免扩大历史缓存。
-    private var lastHex: (id: UUID, request: Bool, bytes: Int, text: String)?
-    private var lastLines: (text: String, count: Int)?
-
-    func hex(for id: UUID, request: Bool, data: Data) -> String {
-        if let lastHex, lastHex.id == id, lastHex.request == request, lastHex.bytes == data.count {
-            return lastHex.text
-        }
-        let text = NetworkCaptureStore.formatHexDump(data)
-        lastHex = (id, request, data.count, text)
-        return text
-    }
-
-    func lineCount(for text: String) -> Int {
-        if let lastLines, lastLines.text == text { return lastLines.count }
-        let count = text.isEmpty ? 0 : text.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
-        lastLines = (text, count)
-        return count
-    }
-
-    private var decodedCache: [String: NetworkCaptureStore.DecodedBodyPayload] = [:]
-    private var decodedOrder: [String] = []
-    private var treeCache: [String: [JSONTreeNode]] = [:]
-    private var treeOrder: [String] = []
-    private let capacity = 24
-
-    func decodedPayload(for entryID: UUID, slot: String, data: Data, contentType: String) -> NetworkCaptureStore.DecodedBodyPayload {
-        let key = "\(entryID.uuidString)-\(slot)-\(data.count)-\(contentType)"
-        if let cached = decodedCache[key] {
-            return cached
-        }
-        let item = NetworkCaptureStore.decodeBodyPayload(data: data, contentType: contentType)
-        decodedCache[key] = item
-        decodedOrder.append(key)
-        if decodedOrder.count > capacity {
-            let evicted = decodedOrder.removeFirst()
-            decodedCache.removeValue(forKey: evicted)
-        }
-        return item
-    }
-
-    func jsonTree(for entryID: UUID, text: String) -> [JSONTreeNode]? {
-        let key = "\(entryID.uuidString)-\(text.utf8.count)"
-        if let cached = treeCache[key] {
-            return cached
-        }
-        guard let nodes = JSONTreeNode.parse(fromJSONText: text) else { return nil }
-        treeCache[key] = nodes
-        treeOrder.append(key)
-        if treeOrder.count > capacity {
-            let evicted = treeOrder.removeFirst()
-            treeCache.removeValue(forKey: evicted)
-        }
-        return nodes
-    }
-}
-
-private struct CopyableKeyValueRow: View {
-    let key: String
-    let value: String
-    let isStriped: Bool
-    let onCopy: (String, String) -> Void
-
-    @State private var isHovered = false
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text(key)
-                .font(AppFont.code(11, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 124, alignment: .leading)
-                .lineLimit(1)
-            Text(value)
-                .font(AppFont.code(11))
-                .foregroundStyle(.primary)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 4)
-            if isHovered && !value.isEmpty {
-                Button {
-                    onCopy(value, key)
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("复制「\(key)」的值")
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(isHovered ? Color.primary.opacity(0.05) : (isStriped ? Color.primary.opacity(0.025) : Color.clear))
-        .onHover { isHovered = $0 }
-        .contextMenu {
-            Button("复制值") { onCopy(value, key) }
-            Button("复制 Key: Value") { onCopy("\(key): \(value)", "\(key): \(value)") }
-        }
-    }
-}
-
-// MARK: - 60fps AppKit NSTableView 多列虚拟化瀑布流
-
-private final class SubtleSelectionRowView: NSTableRowView {
-    override var isEmphasized: Bool {
-        get { false }
-        set {}
-    }
-
-    override func drawSelection(in dirtyRect: NSRect) {
-        guard selectionHighlightStyle != .none else { return }
-        let inset = bounds.insetBy(dx: 4, dy: 1)
-        let path = NSBezierPath(roundedRect: inset, xRadius: 6, yRadius: 6)
-        NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
-        path.fill()
-        NSColor.controlAccentColor.withAlphaComponent(0.32).setStroke()
-        path.lineWidth = 0.75
-        path.stroke()
-    }
-}
-
-private final class WaterfallEntryCellView: NSTableCellView {
-    let statusLabel = NSTextField(labelWithString: "")
-    let methodLabel = NSTextField(labelWithString: "")
-    let pathLabel = NSTextField(labelWithString: "")
-    let hostLabel = NSTextField(labelWithString: "")
-    let durationLabel = NSTextField(labelWithString: "")
-    let heatTrack = NSView()
-    let heatFill = NSView()
-    let sizeLabel = NSTextField(labelWithString: "")
-
-    init(identifier: NSUserInterfaceItemIdentifier) {
-        super.init(frame: .zero)
-        self.identifier = identifier
-
-        pathLabel.lineBreakMode = .byTruncatingTail
-        hostLabel.lineBreakMode = .byTruncatingMiddle
-        durationLabel.alignment = .right
-        sizeLabel.alignment = .right
-
-        heatTrack.wantsLayer = true
-        heatTrack.layer?.cornerRadius = 1.5
-        heatFill.wantsLayer = true
-        heatFill.layer?.cornerRadius = 1.5
-        heatTrack.addSubview(heatFill)
-
-        for v in [statusLabel, methodLabel, pathLabel, hostLabel, durationLabel, heatTrack, sizeLabel] {
-            v.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(v)
-        }
-
-        let compact = identifier.rawValue == "CompactEntryCell"
-        sizeLabel.isHidden = compact
-        durationLabel.isHidden = compact
-        heatTrack.isHidden = compact
-        NSLayoutConstraint.activate([
-            statusLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            statusLabel.widthAnchor.constraint(equalToConstant: 48),
-            statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-
-            methodLabel.leadingAnchor.constraint(equalTo: statusLabel.trailingAnchor, constant: 8),
-            methodLabel.widthAnchor.constraint(equalToConstant: 44),
-            methodLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-
-            sizeLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            sizeLabel.widthAnchor.constraint(equalToConstant: compact ? 0 : 56),
-            sizeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-
-            durationLabel.trailingAnchor.constraint(equalTo: sizeLabel.leadingAnchor, constant: compact ? 0 : -8),
-            durationLabel.widthAnchor.constraint(equalToConstant: compact ? 0 : 54),
-            durationLabel.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-
-            heatTrack.trailingAnchor.constraint(equalTo: durationLabel.trailingAnchor),
-            heatTrack.widthAnchor.constraint(equalToConstant: 46),
-            heatTrack.heightAnchor.constraint(equalToConstant: 3),
-            heatTrack.topAnchor.constraint(equalTo: durationLabel.bottomAnchor, constant: 4),
-
-            pathLabel.leadingAnchor.constraint(equalTo: methodLabel.trailingAnchor, constant: 8),
-            pathLabel.trailingAnchor.constraint(lessThanOrEqualTo: durationLabel.leadingAnchor, constant: -8),
-            pathLabel.topAnchor.constraint(equalTo: topAnchor, constant: 5),
-
-            hostLabel.leadingAnchor.constraint(equalTo: pathLabel.leadingAnchor),
-            hostLabel.trailingAnchor.constraint(lessThanOrEqualTo: durationLabel.leadingAnchor, constant: -8),
-            hostLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5)
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        return nil
-    }
-}
-
-private struct NetworkWaterfallTableView: NSViewRepresentable {
-    let compact: Bool
-    let suspended: Bool
-    let entries: [NetworkCaptureEntry]
-    let selectedID: UUID?
-    let starredIDs: Set<UUID>
-    let diffBaselineID: UUID?
-    let autoScrollToLatest: Bool
-    let onSelect: (UUID?) -> Void
-    let onDoubleClick: (UUID) -> Void
-    let onToggleStar: (UUID) -> Void
-    let onSetDiffBaseline: (NetworkCaptureEntry) -> Void
-    let onCompareWithBaseline: (NetworkCaptureEntry) -> Void
-    let onCreateMock: (NetworkCaptureEntry) -> Void
-    let onCreateMapRemote: (NetworkCaptureEntry) -> Void
-    let onEditReplay: (NetworkCaptureEntry) -> Void
-    let onPinHost: (String) -> Void
-    let onMuteHost: (String) -> Void
-    let onBypassHost: (String) -> Void
-    let onCopyCurl: (NetworkCaptureEntry) -> Void
-    let onCopyQABug: (NetworkCaptureEntry) -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.drawsBackground = false
-        scroll.automaticallyAdjustsContentInsets = false
-        scroll.clipsToBounds = true
-
-        let table = NSTableView()
-        table.style = .plain
-        table.headerView = nil
-        table.backgroundColor = .clear
-        table.rowHeight = 42
-        table.intercellSpacing = NSSize(width: 0, height: 1)
-        table.selectionHighlightStyle = .regular
-        table.usesAlternatingRowBackgroundColors = false
-        table.allowsEmptySelection = true
-
-        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("request"))
-        col.resizingMask = .autoresizingMask
-        table.addTableColumn(col)
-
-        table.delegate = context.coordinator
-        table.dataSource = context.coordinator
-        table.target = context.coordinator
-        table.doubleAction = #selector(Coordinator.handleDoubleClick)
-        table.menu = context.coordinator.buildContextMenu()
-
-        scroll.documentView = table
-        context.coordinator.tableView = table
-        return scroll
-    }
-
-    func updateNSView(_ nsView: NSScrollView, context: Context) {
-        guard !suspended else { return }
-        let coordinator = context.coordinator
-        let enabledFollowing = !coordinator.parent.autoScrollToLatest && autoScrollToLatest
-        let layoutChanged = coordinator.parent.compact != compact
-        coordinator.parent = self
-        guard let table = coordinator.tableView else { return }
-        let previous = coordinator.entries
-        let atBottom = table.visibleRect.maxY >= table.bounds.maxY - 2
-        let visible = table.rows(in: table.visibleRect)
-        let anchor = previous.indices.contains(visible.location) ? previous[visible.location].id : nil
-        let delta = anchor == nil ? 0 : table.visibleRect.minY - table.rect(ofRow: visible.location).minY
-        let metadataChanged = coordinator.lastStarredIDs != starredIDs || coordinator.lastDiffBaselineID != diffBaselineID
-        let appendOnly = entries.count > previous.count && zip(previous, entries).allSatisfy { $0.id == $1.id }
-        let changed = previous.count != entries.count || !zip(previous, entries).allSatisfy { $0.id == $1.id }
-        let oldMaximum = coordinator.maxDurationMs
-        coordinator.entries = entries
-        coordinator.lastStarredIDs = starredIDs
-        coordinator.lastDiffBaselineID = diffBaselineID
-        coordinator.applyingUpdates = true
-        defer { coordinator.applyingUpdates = false }
-        if appendOnly && !layoutChanged {
-            coordinator.maxDurationMs = entries.dropFirst(previous.count).reduce(oldMaximum) { max($0, $1.durationMs) }
-            table.insertRows(at: IndexSet(integersIn: previous.count..<entries.count), withAnimation: [])
-        } else if changed || layoutChanged {
-            coordinator.maxDurationMs = entries.reduce(500) { max($0, $1.durationMs) }
-            table.reloadData()
-            if !atBottom, let anchor, let index = entries.firstIndex(where: { $0.id == anchor }) {
-                table.scroll(NSPoint(x: 0, y: table.rect(ofRow: index).minY + delta))
-            }
-        }
-        if metadataChanged || coordinator.maxDurationMs != oldMaximum {
-            let rows = table.rows(in: table.visibleRect)
-            if rows.length > 0 {
-                table.reloadData(forRowIndexes: IndexSet(integersIn: rows.location..<NSMaxRange(rows)),
-                                 columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
-            }
-        }
-        if !entries.isEmpty && (enabledFollowing || (autoScrollToLatest && changed && atBottom && selectedID == nil)) {
-            table.scrollRowToVisible(entries.count - 1)
-        }
-        if let selID = selectedID, let idx = entries.firstIndex(where: { $0.id == selID }) {
-            if table.selectedRow != idx {
-                table.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
-            }
-        } else if table.selectedRow != -1 {
-            table.deselectAll(nil)
-        }
-    }
-
-    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuItemValidation {
-        func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-            guard let entry = targetEntry() else { return false }
-            return menuItem.action != #selector(handleEditReplay) || entry.canReplay
-        }
-
-        var parent: NetworkWaterfallTableView
-        var entries: [NetworkCaptureEntry] = []
-        var lastStarredIDs: Set<UUID> = []
-        var lastDiffBaselineID: UUID? = nil
-        var applyingUpdates = false
-        var maxDurationMs: Int = 500
-        weak var tableView: NSTableView?
-
-        init(parent: NetworkWaterfallTableView) {
-            self.parent = parent
-            self.entries = parent.entries
-            self.maxDurationMs = parent.entries.reduce(500) { max($0, $1.durationMs) }
-            self.lastStarredIDs = parent.starredIDs
-            self.lastDiffBaselineID = parent.diffBaselineID
-        }
-
-        func numberOfRows(in tableView: NSTableView) -> Int {
-            entries.count
-        }
-
-        func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-            let id = NSUserInterfaceItemIdentifier("SubtleRow")
-            if let existing = tableView.makeView(withIdentifier: id, owner: self) as? SubtleSelectionRowView {
-                return existing
-            }
-            let v = SubtleSelectionRowView()
-            v.identifier = id
-            return v
-        }
-
-        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-            guard row < entries.count else { return 42 }
-            return entries[row].isMarker ? 26 : 42
-        }
-
-        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-            guard row < entries.count else { return nil }
-            let item = entries[row]
-            let cellID = NSUserInterfaceItemIdentifier(item.isMarker ? "MarkerCell" : (parent.compact ? "CompactEntryCell" : "MultiColumnEntryCell"))
-
-            if item.isMarker {
-                let cell = (tableView.makeView(withIdentifier: cellID, owner: self) as? NSTableCellView) ?? {
-                    let c = NSTableCellView()
-                    c.identifier = cellID
-                    let label = NSTextField(labelWithString: "")
-                    label.translatesAutoresizingMaskIntoConstraints = false
-                    label.tag = 10
-                    c.addSubview(label)
-                    NSLayoutConstraint.activate([
-                        label.leadingAnchor.constraint(equalTo: c.leadingAnchor, constant: 12),
-                        label.trailingAnchor.constraint(equalTo: c.trailingAnchor, constant: -12),
-                        label.centerYAnchor.constraint(equalTo: c.centerYAnchor)
-                    ])
-                    return c
-                }()
-                let label = cell.viewWithTag(10) as? NSTextField
-                label?.stringValue = "⚑  \(item.markerLabel ?? "")"
-                label?.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-                label?.textColor = .systemIndigo
-                return cell
-            }
-
-            let cell = (tableView.makeView(withIdentifier: cellID, owner: self) as? WaterfallEntryCellView)
-                ?? WaterfallEntryCellView(identifier: cellID)
-
-            let kindBadge = item.kind.badgeText
-            let statusText: String = {
-                if item.kind == .mocked { return "MOCK" }
-                if item.kind == .mappedRemote { return item.statusCode.map { "\($0)" } ?? "MAP" }
-                if let code = item.statusCode { return "\(code)" }
-                return kindBadge
-            }()
-            cell.statusLabel.stringValue = statusText
-            cell.statusLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold)
-            let statusNSColor: NSColor = {
-                if item.kind == .mocked || item.kind == .mappedRemote { return NSColor.systemPurple }
-                if item.kind == .websocket { return NSColor.systemTeal }
-                if item.isError { return NSColor.systemRed }
-                if let code = item.statusCode, (200..<300).contains(code) { return NSColor.systemGreen }
-                return NSColor.secondaryLabelColor
-            }()
-            cell.statusLabel.textColor = statusNSColor
-
-            cell.methodLabel.stringValue = item.method
-            cell.methodLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
-            let methodNSColor: NSColor = {
-                switch item.method.uppercased() {
-                case "GET": return NSColor.systemBlue
-                case "POST": return NSColor.systemGreen
-                case "PUT", "PATCH": return NSColor.systemOrange
-                case "DELETE": return NSColor.systemRed
-                case "WS": return NSColor.systemTeal
-                default: return NSColor.secondaryLabelColor
-                }
-            }()
-            cell.methodLabel.textColor = methodNSColor
-
-            let isStarred = parent.starredIDs.contains(item.id)
-            let isDiffBase = parent.diffBaselineID == item.id
-            let prefixMarks = (isStarred ? "★ " : "") + (isDiffBase ? "⇄ " : "")
-            let fullPath = item.query.isEmpty ? item.path : "\(item.path)?\(item.query)"
-            cell.toolTip = fullPath + " · \(item.durationMs) ms · " + item.formattedSize
-            cell.pathLabel.stringValue = prefixMarks + fullPath
-            cell.pathLabel.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .medium)
-            cell.pathLabel.textColor = item.isError ? NSColor.systemRed : (isStarred ? NSColor.systemOrange : NSColor.labelColor)
-
-            let subtitleSuffix = item.mappedRemoteRuleName.map { "映射→\($0)" } ?? kindBadge
-            cell.hostLabel.stringValue = "\(item.host) · \(subtitleSuffix)"
-            cell.hostLabel.font = NSFont.systemFont(ofSize: 10.5)
-            cell.hostLabel.textColor = item.kind == .mappedRemote ? NSColor.systemPurple : NSColor.secondaryLabelColor
-
-            cell.durationLabel.stringValue = item.durationMs >= 1000
-                ? String(format: "%.2fs", Double(item.durationMs) / 1000.0)
-                : "\(item.durationMs)ms"
-            cell.durationLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: item.durationMs >= 1000 ? .semibold : .regular)
-            cell.durationLabel.textColor = item.durationMs >= 3000 ? NSColor.systemRed : (item.durationMs >= 1000 ? NSColor.systemOrange : NSColor.secondaryLabelColor)
-
-            let ratio = max(0.08, min(1.0, CGFloat(item.durationMs) / CGFloat(max(maxDurationMs, 1))))
-            let heatColor: NSColor = item.durationMs >= 3000
-                ? NSColor.systemRed
-                : (item.durationMs >= 1000 ? NSColor.systemOrange : NSColor.systemTeal)
-            cell.heatTrack.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
-            cell.heatFill.layer?.backgroundColor = heatColor.withAlphaComponent(0.75).cgColor
-            cell.heatFill.frame = NSRect(x: 0, y: 0, width: max(3, floor(46.0 * ratio)), height: 3)
-
-            cell.sizeLabel.stringValue = item.formattedSize
-            cell.sizeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-            cell.sizeLabel.textColor = NSColor.tertiaryLabelColor
-
-            return cell
-        }
-
-        func tableViewSelectionDidChange(_ notification: Notification) {
-            guard !applyingUpdates, let table = tableView else { return }
-            let row = table.selectedRow
-            if row >= 0 && row < entries.count {
-                parent.onSelect(entries[row].id)
-            } else {
-                parent.onSelect(nil)
-            }
-        }
-
-        func buildContextMenu() -> NSMenu {
-            let menu = NSMenu()
-            menu.addItem(NSMenuItem(title: "标星 / 取消收藏", action: #selector(handleToggleStar), keyEquivalent: ""))
-            menu.addItem(NSMenuItem(title: "设为 Diff 对比基准", action: #selector(handleSetDiffBase), keyEquivalent: ""))
-            menu.addItem(NSMenuItem(title: "与基准执行 Diff 对比…", action: #selector(handleCompareDiff), keyEquivalent: ""))
-            menu.addItem(.separator())
-            menu.addItem(NSMenuItem(title: "Mock 此接口响应…", action: #selector(handleCreateMock), keyEquivalent: ""))
-            menu.addItem(NSMenuItem(title: "Map Remote 环境映射…", action: #selector(handleCreateMapRemote), keyEquivalent: ""))
-            menu.addItem(NSMenuItem(title: "修改参数并重发…", action: #selector(handleEditReplay), keyEquivalent: ""))
-            menu.addItem(.separator())
-            menu.addItem(NSMenuItem(title: "复制为 cURL 命令", action: #selector(handleCopyCurl), keyEquivalent: ""))
-            menu.addItem(NSMenuItem(title: "复制 QA 缺陷单（自动脱敏）", action: #selector(handleCopyQABug), keyEquivalent: ""))
-            menu.addItem(.separator())
-            menu.addItem(NSMenuItem(title: "置顶关注此域名", action: #selector(handlePinHost), keyEquivalent: ""))
-            menu.addItem(NSMenuItem(title: "静音隐藏此域名（过滤噪音）", action: #selector(handleMuteHost), keyEquivalent: ""))
-            menu.addItem(NSMenuItem(title: "将此域名设为「直连放行」", action: #selector(handleBypassHost), keyEquivalent: ""))
-            for item in menu.items {
-                item.target = self
-            }
-            return menu
-        }
-
-        @objc func handleDoubleClick() {
-            guard let table = tableView else { return }
-            let row = table.clickedRow
-            guard row >= 0, row < entries.count, !entries[row].isMarker else { return }
-            parent.onDoubleClick(entries[row].id)
-        }
-
-        private func targetEntry() -> NetworkCaptureEntry? {
-            guard let table = tableView else { return nil }
-            let row = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
-            guard row >= 0, row < entries.count, !entries[row].isMarker else { return nil }
-            return entries[row]
-        }
-
-        @objc private func handleToggleStar() {
-            if let entry = targetEntry() { parent.onToggleStar(entry.id) }
-        }
-        @objc private func handleSetDiffBase() {
-            if let entry = targetEntry() { parent.onSetDiffBaseline(entry) }
-        }
-        @objc private func handleCompareDiff() {
-            if let entry = targetEntry() { parent.onCompareWithBaseline(entry) }
-        }
-        @objc private func handleCreateMock() {
-            if let entry = targetEntry() { parent.onCreateMock(entry) }
-        }
-        @objc private func handleCreateMapRemote() {
-            if let entry = targetEntry() { parent.onCreateMapRemote(entry) }
-        }
-        @objc private func handleEditReplay() {
-            if let entry = targetEntry() { parent.onEditReplay(entry) }
-        }
-        @objc private func handleCopyCurl() {
-            if let entry = targetEntry() { parent.onCopyCurl(entry) }
-        }
-        @objc private func handleCopyQABug() {
-            if let entry = targetEntry() { parent.onCopyQABug(entry) }
-        }
-        @objc private func handlePinHost() {
-            if let entry = targetEntry() { parent.onPinHost(entry.host) }
-        }
-        @objc private func handleMuteHost() {
-            if let entry = targetEntry() { parent.onMuteHost(entry.host) }
-        }
-        @objc private func handleBypassHost() {
-            if let entry = targetEntry() { parent.onBypassHost(entry.host) }
-        }
-    }
 }
 
 // MARK: - 修改参数并重发弹窗（Edit & Replay）

@@ -221,7 +221,39 @@ fileprivate final class CodeEditorContainerView: NSView {
     }
 }
 
+/// 纯值语法高亮令牌类型（绝不跨线程构造或传递 `NSAttributedString` / `NSColor`）。
+nonisolated enum HighlightTokenKind: UInt8, Sendable {
+    case jsonKey
+    case jsonString
+    case jsonNumber
+    case jsonBool
+    case codeKeyword
+    case codeType
+    case codeAttr
+    case codeString
+    case codeComment
+}
+
+nonisolated struct HighlightTokenSpan: Sendable, Equatable {
+    let location: Int
+    let length: Int
+    let kind: HighlightTokenKind
+}
+
+nonisolated struct HighlightRangeSpan: Sendable, Equatable {
+    let location: Int
+    let length: Int
+}
+
+nonisolated struct HighlightComputationResult: Sendable {
+    let tokens: [HighlightTokenSpan]
+    let matchRanges: [HighlightRangeSpan]
+    let utf16Length: Int
+}
+
 struct SelectableCodeTextView: NSViewRepresentable {
+    nonisolated static let asyncHighlightThresholdBytes = 8 * 1024
+    nonisolated static let maxSyntaxHighlightBytes = 200_000
     let contentID: String
     let text: String
     let isJSON: Bool
@@ -307,6 +339,12 @@ struct SelectableCodeTextView: NSViewRepresentable {
         return host
     }
 
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.highlightTask?.cancel()
+        coordinator.highlightTask = nil
+        coordinator.renderGeneration &+= 1
+    }
+
     func updateNSView(_ nsView: NSView, context: Context) {
         guard let host = nsView as? CodeEditorContainerView,
               let textView = context.coordinator.textView else { return }
@@ -333,57 +371,164 @@ struct SelectableCodeTextView: NSViewRepresentable {
             needsRelayout = true
         }
 
-        // 2. 仅当条目 / 正文 / 字号 / 配色 / 换行 / 搜索词变化时才重建富文本，避免 60ms 抓包刷帧时重置用户鼠标选中区域！
+        // 2. 轻量内容变化判定，避免 60ms 抓包刷帧时重置用户鼠标选中区域或反复 O(N) 比大字符串
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveFontSize = max(10, min(22, fontSize))
         let isDifferentEntry = coord.lastContentID != contentID
-        let signature = "\(contentID)-\(isJSON)-\(isHex)-\(isSourceCode)-\(wrapLines)-\(effectiveFontSize)-\(colorScheme == .dark ? 1 : 0)-\(trimmedQuery)"
-        let contentChanged = coord.lastSignature != signature || coord.lastText != text
+        let byteCount = text.utf8.count
+        let signature = "\(contentID)-\(isJSON)-\(isHex)-\(isSourceCode)-\(wrapLines)-\(effectiveFontSize)-\(colorScheme == .dark ? 1 : 0)-\(trimmedQuery)-\(byteCount)"
+        let contentChanged: Bool = {
+            if coord.lastSignature != signature { return true }
+            if coord.lastTextByteCount != byteCount { return true }
+            if byteCount <= 1024 {
+                return coord.lastText != text
+            }
+            return coord.lastTextPrefix != String(text.prefix(128)) || coord.lastTextSuffix != String(text.suffix(128))
+        }()
 
         if contentChanged {
             coord.lastSignature = signature
-            coord.lastText = text
+            coord.lastText = byteCount <= 1024 ? text : ""
+            coord.lastTextByteCount = byteCount
+            coord.lastTextPrefix = byteCount <= 1024 ? "" : String(text.prefix(128))
+            coord.lastTextSuffix = byteCount <= 1024 ? "" : String(text.suffix(128))
             coord.lastContentID = contentID
-            let (attributed, ranges) = Self.buildAttributedText(
-                text: text,
-                isJSON: isJSON,
-                isHex: isHex,
-                isSourceCode: isSourceCode,
-                wrapLines: wrapLines,
-                fontSize: effectiveFontSize,
-                colorScheme: colorScheme,
-                searchQuery: trimmedQuery,
-                activeMatchIndex: activeMatchIndex
-            )
-            coord.matchRanges = ranges
-            coord.lastActiveMatchIndex = activeMatchIndex
+            coord.highlightTask?.cancel()
+            coord.highlightTask = nil
+            coord.renderGeneration &+= 1
+            let generation = coord.renderGeneration
+
+            let shouldUseTwoStageAsync = byteCount > Self.asyncHighlightThresholdBytes
+                && (isJSON || isSourceCode || !trimmedQuery.isEmpty)
 
             let savedScroll = isDifferentEntry ? NSPoint.zero : scroll.contentView.bounds.origin
-            textView.textStorage?.setAttributedString(attributed)
-            let lineCount = knownLineCount ?? text.utf8.reduce(1) { $1 == 0x0A ? $0 + 1 : $0 }
-            let digits = max(2, String(lineCount).count)
-            host.gutterWidth = CGFloat(digits) * 7.5 + 18
-            scroll.syncTextViewGeometry()
-            gutter.needsDisplay = true
-            if scroll.contentSize.width <= 10 {
-                DispatchQueue.main.async { [weak scroll, weak gutter] in
-                    scroll?.syncTextViewGeometry()
-                    gutter?.needsDisplay = true
-                }
-            }
+            let savedSelection = isDifferentEntry ? [] : textView.selectedRanges
 
-            if trimmedQuery.isEmpty {
+            if shouldUseTwoStageAsync {
+                // 阶段一（主线程同步提交）：零正则纯等宽文本立即上屏，稳定保 120Hz 帧预算（≤ 8ms）
+                let plainAttr = Self.buildPlainAttributedText(
+                    text: text,
+                    isHex: isHex,
+                    wrapLines: wrapLines,
+                    fontSize: effectiveFontSize,
+                    colorScheme: colorScheme
+                )
+                coord.matchRanges = []
+                coord.lastActiveMatchIndex = activeMatchIndex
+                textView.textStorage?.setAttributedString(plainAttr)
+                let lineCount = knownLineCount ?? text.utf8.reduce(1) { $1 == 0x0A ? $0 + 1 : $0 }
+                let digits = max(2, String(lineCount).count)
+                host.gutterWidth = CGFloat(digits) * 7.5 + 18
+                scroll.syncTextViewGeometry()
+                gutter.needsDisplay = true
+                if scroll.contentSize.width <= 10 {
+                    DispatchQueue.main.async { [weak scroll, weak gutter] in
+                        scroll?.syncTextViewGeometry()
+                        gutter?.needsDisplay = true
+                    }
+                }
                 scroll.contentView.scroll(to: savedScroll)
                 scroll.reflectScrolledClipView(scroll.contentView)
-            } else if !ranges.isEmpty {
-                let safeIdx = ((activeMatchIndex % ranges.count) + ranges.count) % ranges.count
-                textView.scrollRangeToVisible(ranges[safeIdx])
-            }
+                if !savedSelection.isEmpty, let storageLen = textView.textStorage?.length {
+                    let safeSelection = savedSelection.filter { NSMaxRange($0.rangeValue) <= storageLen }
+                    if !safeSelection.isEmpty { textView.selectedRanges = safeSelection }
+                }
 
-            let count = ranges.count
-            if let onMatchCountChange {
-                DispatchQueue.main.async {
-                    onMatchCountChange(count)
+                // 阶段二（后台计算纯值令牌 → 主线程按代次合并属性并保持选区与滚动偏移）
+                let snapshotText = text
+                let snapshotIsJSON = isJSON
+                let snapshotIsSource = isSourceCode
+                let snapshotQuery = trimmedQuery
+                let snapshotScheme = colorScheme
+                let snapshotActiveIdx = activeMatchIndex
+                let matchCallback = onMatchCountChange
+
+                coord.highlightTask = Task.detached(priority: .userInitiated) {
+                    let computed = Self.computeHighlightTokens(
+                        text: snapshotText,
+                        isJSON: snapshotIsJSON,
+                        isSourceCode: snapshotIsSource,
+                        searchQuery: snapshotQuery
+                    )
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run { [weak coord, weak textView, weak scroll] in
+                        guard let coord,
+                              let textView,
+                              let scroll,
+                              coord.renderGeneration == generation,
+                              let storage = textView.textStorage,
+                              storage.length == computed.utf16Length else {
+                            return
+                        }
+                        let currentScroll = scroll.contentView.bounds.origin
+                        let currentSelection = textView.selectedRanges
+
+                        Self.applyHighlightTokens(
+                            computed,
+                            to: storage,
+                            colorScheme: snapshotScheme,
+                            activeMatchIndex: snapshotActiveIdx
+                        )
+                        let ranges = computed.matchRanges.map { NSRange(location: $0.location, length: $0.length) }
+                        coord.matchRanges = ranges
+                        coord.lastActiveMatchIndex = snapshotActiveIdx
+
+                        if !currentSelection.isEmpty {
+                            let safeSelection = currentSelection.filter { NSMaxRange($0.rangeValue) <= storage.length }
+                            if !safeSelection.isEmpty { textView.selectedRanges = safeSelection }
+                        }
+                        if snapshotQuery.isEmpty {
+                            scroll.contentView.scroll(to: currentScroll)
+                            scroll.reflectScrolledClipView(scroll.contentView)
+                        } else if !ranges.isEmpty {
+                            let safeIdx = ((snapshotActiveIdx % ranges.count) + ranges.count) % ranges.count
+                            textView.scrollRangeToVisible(ranges[safeIdx])
+                        }
+                        matchCallback?(ranges.count)
+                    }
+                }
+            } else {
+                // 小文本（≤ 8 KiB）直接同步渲染（< 0.3ms，无闪屏）
+                let (attributed, ranges) = Self.buildAttributedText(
+                    text: text,
+                    isJSON: isJSON,
+                    isHex: isHex,
+                    isSourceCode: isSourceCode,
+                    wrapLines: wrapLines,
+                    fontSize: effectiveFontSize,
+                    colorScheme: colorScheme,
+                    searchQuery: trimmedQuery,
+                    activeMatchIndex: activeMatchIndex
+                )
+                coord.matchRanges = ranges
+                coord.lastActiveMatchIndex = activeMatchIndex
+                textView.textStorage?.setAttributedString(attributed)
+                let lineCount = knownLineCount ?? text.utf8.reduce(1) { $1 == 0x0A ? $0 + 1 : $0 }
+                let digits = max(2, String(lineCount).count)
+                host.gutterWidth = CGFloat(digits) * 7.5 + 18
+                scroll.syncTextViewGeometry()
+                gutter.needsDisplay = true
+                if scroll.contentSize.width <= 10 {
+                    DispatchQueue.main.async { [weak scroll, weak gutter] in
+                        scroll?.syncTextViewGeometry()
+                        gutter?.needsDisplay = true
+                    }
+                }
+
+                if trimmedQuery.isEmpty {
+                    scroll.contentView.scroll(to: savedScroll)
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                } else if !ranges.isEmpty {
+                    let safeIdx = ((activeMatchIndex % ranges.count) + ranges.count) % ranges.count
+                    textView.scrollRangeToVisible(ranges[safeIdx])
+                }
+
+                let count = ranges.count
+                if let onMatchCountChange {
+                    DispatchQueue.main.async { [weak coord] in
+                        guard coord?.renderGeneration == generation else { return }
+                        onMatchCountChange(count)
+                    }
                 }
             }
         } else {
@@ -423,48 +568,112 @@ struct SelectableCodeTextView: NSViewRepresentable {
         var lastContentID: String = ""
         var lastSignature: String = ""
         var lastText = ""
+        var lastTextByteCount: Int = -1
+        var lastTextPrefix = ""
+        var lastTextSuffix = ""
         var lastWrapLines: Bool?
         var lastActiveMatchIndex: Int = 0
         var matchRanges: [NSRange] = []
+        var renderGeneration: UInt64 = 0
+        var highlightTask: Task<Void, Never>?
 
         deinit {
+            highlightTask?.cancel()
             if let obs = boundsObserver {
                 NotificationCenter.default.removeObserver(obs)
             }
         }
     }
 
-    // MARK: - 静态预编译高亮与搜索着色引擎
+    // MARK: - 静态预编译高亮与搜索着色引擎（纯值后台令牌计算 + 主线程原子合并）
 
-    private static let stringRegex = try? NSRegularExpression(pattern: #":\s*("(?:\\.|[^"\\])*")"#)
-    private static let keyRegex = try? NSRegularExpression(pattern: #"("(?:\\.|[^"\\])*")\s*:"#)
-    private static let numberRegex = try? NSRegularExpression(pattern: #"(?<=[:,\[\s])(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"#)
-    private static let boolRegex = try? NSRegularExpression(pattern: #"\b(true|false|null)\b"#)
+    private nonisolated static let stringRegex = try? NSRegularExpression(pattern: #":\s*("(?:\\.|[^"\\])*")"#)
+    private nonisolated static let keyRegex = try? NSRegularExpression(pattern: #"("(?:\\.|[^"\\])*")\s*:"#)
+    private nonisolated static let numberRegex = try? NSRegularExpression(pattern: #"(?<=[:,\[\s])(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"#)
+    private nonisolated static let boolRegex = try? NSRegularExpression(pattern: #"\b(true|false|null)\b"#)
 
     // 多语言源码高亮正则（覆盖 17 种语言与 40 种框架/协议）
-    private static let codeKeywordRegex = try? NSRegularExpression(
+    private nonisolated static let codeKeywordRegex = try? NSRegularExpression(
         pattern: #"\b(import|from|package|use|using|namespace|export|public|private|protected|internal|final|static|const|let|var|val|struct|class|interface|type|enum|typealias|data|record|implements|extends|factory|required|return|if|else|for|in|case|pub|fn|def|end|pass|self|this|super|new|nil|null|None|true|false|True|False|YES|NO|part|void|constructor|mutating|readonly|partial|inline|virtual|override|function|array|strict_types|declare|require_relative|attr_reader|module|syntax|message|repeated|optional|with|switch|default)\b"#
     )
-    private static let codeTypeRegex = try? NSRegularExpression(
+    private nonisolated static let codeTypeRegex = try? NSRegularExpression(
         pattern: #"\b(String|Int|Int64|Double|Float|Bool|NSString|NSInteger|NSArray|NSDictionary|NSObject|BOOL|Long|Boolean|List|Map|Any|Object|Optional|Vec|Option|BaseModel|Codable|Sendable|SmartCodable|HandyJSON|Convertible|Mappable|JSON|JSONModel|Serializable|string|number|boolean|unknown|int64|int64_t|float64|bool|int|long|double|str|float|i64|f64|dynamic|mixed|std|nlohmann|Record|Hash|Array|HelpingMapper|Property|ModelPropertyKey)\b"#
     )
-    private static let codeAttrRegex = try? NSRegularExpression(pattern: #"(@[A-Za-z_][A-Za-z0-9_]*|#\[[^\]]+\]|\[JsonProperty(?:Name)?\([^\]]+\)\]|#(?:import|include|pragma|nullable)\b|NS_ASSUME_NONNULL_BEGIN|NS_ASSUME_NONNULL_END)"#)
+    private nonisolated static let codeAttrRegex = try? NSRegularExpression(pattern: #"(@[A-Za-z_][A-Za-z0-9_]*|#\[[^\]]+\]|\[JsonProperty(?:Name)?\([^\]]+\)\]|#(?:import|include|pragma|nullable)\b|NS_ASSUME_NONNULL_BEGIN|NS_ASSUME_NONNULL_END)"#)
     // 先匹配完整字面量，避免 URL 中的双斜杠被当作行注释。
-    private static let sourceTokenRegex = try? NSRegularExpression(
+    private nonisolated static let sourceTokenRegex = try? NSRegularExpression(
         pattern: ##"(@?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`)|(//[^\n]*|/\*[\s\S]*?\*/|(?m)^\s*#(?!(?:import|\[))[^\n]*)"##
     )
 
-    private static func buildAttributedText(
+    /// 后台线程纯值令牌计算（严格按 UTF-16 `NSString` 长度校验边界，响应 `Task.isCancelled`，绝不触碰 AppKit）。
+    nonisolated static func computeHighlightTokens(
         text: String,
         isJSON: Bool,
-        isHex: Bool,
         isSourceCode: Bool,
+        searchQuery: String
+    ) -> HighlightComputationResult {
+        let nsText = text as NSString
+        let utf16Len = nsText.length
+        let fullRange = NSRange(location: 0, length: utf16Len)
+        var tokens: [HighlightTokenSpan] = []
+
+        func collect(_ regex: NSRegularExpression?, kind: HighlightTokenKind, captureGroup: Int = 1) {
+            guard let regex, !Task.isCancelled else { return }
+            let matches = regex.matches(in: text, range: fullRange)
+            tokens.reserveCapacity(tokens.count + matches.count)
+            for match in matches {
+                let r = match.numberOfRanges > captureGroup ? match.range(at: captureGroup) : match.range
+                if r.location != NSNotFound && r.length > 0 && r.location >= 0 && NSMaxRange(r) <= utf16Len {
+                    tokens.append(HighlightTokenSpan(location: r.location, length: r.length, kind: kind))
+                }
+            }
+        }
+
+        if isJSON && text.utf8.count <= maxSyntaxHighlightBytes {
+            collect(stringRegex, kind: .jsonString)
+            collect(keyRegex, kind: .jsonKey)
+            collect(numberRegex, kind: .jsonNumber)
+            collect(boolRegex, kind: .jsonBool)
+        } else if isSourceCode && text.utf8.count <= maxSyntaxHighlightBytes {
+            collect(codeTypeRegex, kind: .codeType)
+            collect(codeKeywordRegex, kind: .codeKeyword)
+            collect(codeAttrRegex, kind: .codeAttr)
+            if !Task.isCancelled, let matches = sourceTokenRegex?.matches(in: text, range: fullRange) {
+                tokens.reserveCapacity(tokens.count + matches.count)
+                for token in matches {
+                    let r = token.range
+                    if r.location != NSNotFound && r.length > 0 && r.location >= 0 && NSMaxRange(r) <= utf16Len {
+                        let kind: HighlightTokenKind = token.range(at: 1).location == NSNotFound ? .codeComment : .codeString
+                        tokens.append(HighlightTokenSpan(location: r.location, length: r.length, kind: kind))
+                    }
+                }
+            }
+        }
+
+        var matchRanges: [HighlightRangeSpan] = []
+        if !searchQuery.isEmpty && !Task.isCancelled {
+            var searchStart = 0
+            while searchStart < utf16Len && matchRanges.count < 500 {
+                let remaining = NSRange(location: searchStart, length: utf16Len - searchStart)
+                let found = nsText.range(of: searchQuery, options: [.caseInsensitive], range: remaining)
+                if found.location == NSNotFound || found.length == 0 { break }
+                if found.location >= 0 && NSMaxRange(found) <= utf16Len {
+                    matchRanges.append(HighlightRangeSpan(location: found.location, length: found.length))
+                }
+                searchStart = NSMaxRange(found)
+            }
+        }
+
+        return HighlightComputationResult(tokens: tokens, matchRanges: matchRanges, utf16Length: utf16Len)
+    }
+
+    static func buildPlainAttributedText(
+        text: String,
+        isHex: Bool,
         wrapLines: Bool,
         fontSize: CGFloat,
-        colorScheme: ColorScheme,
-        searchQuery: String,
-        activeMatchIndex: Int
-    ) -> (NSAttributedString, [NSRange]) {
+        colorScheme: ColorScheme
+    ) -> NSMutableAttributedString {
         let resolvedSize: CGFloat = isHex ? max(11.0, fontSize - 1.5) : fontSize
         let font = NSFont.monospacedSystemFont(ofSize: resolvedSize, weight: .regular)
         let baseColor: NSColor = colorScheme == .dark
@@ -480,85 +689,104 @@ struct SelectableCodeTextView: NSViewRepresentable {
             .foregroundColor: baseColor,
             .paragraphStyle: para
         ]
-        let mutable = NSMutableAttributedString(string: text, attributes: attrs)
-        let nsText = text as NSString
-        let fullRange = NSRange(location: 0, length: nsText.length)
+        return NSMutableAttributedString(string: text, attributes: attrs)
+    }
 
-        func apply(_ regex: NSRegularExpression?, color: NSColor, captureGroup: Int = 1) {
-            guard let regex else { return }
-            for match in regex.matches(in: text, range: fullRange) {
-                let r = match.numberOfRanges > captureGroup ? match.range(at: captureGroup) : match.range
-                if r.location != NSNotFound && NSMaxRange(r) <= fullRange.length {
-                    mutable.addAttribute(.foregroundColor, value: color, range: r)
-                }
+    private static func color(for kind: HighlightTokenKind, colorScheme: ColorScheme) -> NSColor {
+        let isDark = colorScheme == .dark
+        switch kind {
+        case .jsonKey:
+            return isDark ? NSColor(calibratedRed: 0.48, green: 0.76, blue: 1.0, alpha: 1.0) : NSColor(calibratedRed: 0.05, green: 0.36, blue: 0.78, alpha: 1.0)
+        case .jsonString:
+            return isDark ? NSColor(calibratedRed: 0.56, green: 0.88, blue: 0.62, alpha: 1.0) : NSColor(calibratedRed: 0.08, green: 0.50, blue: 0.24, alpha: 1.0)
+        case .jsonNumber:
+            return isDark ? NSColor(calibratedRed: 0.80, green: 0.64, blue: 1.0, alpha: 1.0) : NSColor(calibratedRed: 0.52, green: 0.20, blue: 0.74, alpha: 1.0)
+        case .jsonBool:
+            return isDark ? NSColor(calibratedRed: 1.0, green: 0.66, blue: 0.38, alpha: 1.0) : NSColor(calibratedRed: 0.80, green: 0.32, blue: 0.05, alpha: 1.0)
+        case .codeKeyword:
+            return isDark ? NSColor(calibratedRed: 0.98, green: 0.47, blue: 0.70, alpha: 1.0) : NSColor(calibratedRed: 0.68, green: 0.12, blue: 0.54, alpha: 1.0)
+        case .codeType:
+            return isDark ? NSColor(calibratedRed: 0.44, green: 0.82, blue: 0.98, alpha: 1.0) : NSColor(calibratedRed: 0.04, green: 0.42, blue: 0.68, alpha: 1.0)
+        case .codeAttr:
+            return isDark ? NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.42, alpha: 1.0) : NSColor(calibratedRed: 0.74, green: 0.34, blue: 0.04, alpha: 1.0)
+        case .codeString:
+            return isDark ? NSColor(calibratedRed: 0.58, green: 0.88, blue: 0.58, alpha: 1.0) : NSColor(calibratedRed: 0.10, green: 0.52, blue: 0.22, alpha: 1.0)
+        case .codeComment:
+            return isDark ? NSColor(calibratedWhite: 0.52, alpha: 1.0) : NSColor(calibratedWhite: 0.48, alpha: 1.0)
+        }
+    }
+
+    static func applyHighlightTokens(
+        _ computed: HighlightComputationResult,
+        to storage: NSMutableAttributedString,
+        colorScheme: ColorScheme,
+        activeMatchIndex: Int
+    ) {
+        let len = storage.length
+        guard len == computed.utf16Length else { return }
+        if let textStorage = storage as? NSTextStorage {
+            textStorage.beginEditing()
+        }
+        defer {
+            if let textStorage = storage as? NSTextStorage {
+                textStorage.endEditing()
             }
         }
-
-        if isJSON && text.utf8.count <= 200_000 {
-            let keyColor = colorScheme == .dark
-                ? NSColor(calibratedRed: 0.48, green: 0.76, blue: 1.0, alpha: 1.0)
-                : NSColor(calibratedRed: 0.05, green: 0.36, blue: 0.78, alpha: 1.0)
-            let strColor = colorScheme == .dark
-                ? NSColor(calibratedRed: 0.56, green: 0.88, blue: 0.62, alpha: 1.0)
-                : NSColor(calibratedRed: 0.08, green: 0.50, blue: 0.24, alpha: 1.0)
-            let numColor = colorScheme == .dark
-                ? NSColor(calibratedRed: 0.80, green: 0.64, blue: 1.0, alpha: 1.0)
-                : NSColor(calibratedRed: 0.52, green: 0.20, blue: 0.74, alpha: 1.0)
-            let boolColor = colorScheme == .dark
-                ? NSColor(calibratedRed: 1.0, green: 0.66, blue: 0.38, alpha: 1.0)
-                : NSColor(calibratedRed: 0.80, green: 0.32, blue: 0.05, alpha: 1.0)
-
-            apply(stringRegex, color: strColor)
-            apply(keyRegex, color: keyColor)
-            apply(numberRegex, color: numColor)
-            apply(boolRegex, color: boolColor)
-        } else if isSourceCode && text.utf8.count <= 200_000 {
-            let kwColor = colorScheme == .dark
-                ? NSColor(calibratedRed: 0.98, green: 0.47, blue: 0.70, alpha: 1.0)
-                : NSColor(calibratedRed: 0.68, green: 0.12, blue: 0.54, alpha: 1.0)
-            let typeColor = colorScheme == .dark
-                ? NSColor(calibratedRed: 0.44, green: 0.82, blue: 0.98, alpha: 1.0)
-                : NSColor(calibratedRed: 0.04, green: 0.42, blue: 0.68, alpha: 1.0)
-            let attrColor = colorScheme == .dark
-                ? NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.42, alpha: 1.0)
-                : NSColor(calibratedRed: 0.74, green: 0.34, blue: 0.04, alpha: 1.0)
-            let strColor = colorScheme == .dark
-                ? NSColor(calibratedRed: 0.58, green: 0.88, blue: 0.58, alpha: 1.0)
-                : NSColor(calibratedRed: 0.10, green: 0.52, blue: 0.22, alpha: 1.0)
-            let commentColor = colorScheme == .dark
-                ? NSColor(calibratedWhite: 0.52, alpha: 1.0)
-                : NSColor(calibratedWhite: 0.48, alpha: 1.0)
-
-            apply(codeTypeRegex, color: typeColor)
-            apply(codeKeywordRegex, color: kwColor)
-            apply(codeAttrRegex, color: attrColor)
-            for token in sourceTokenRegex?.matches(in: text, range: fullRange) ?? [] {
-                let color = token.range(at: 1).location == NSNotFound ? commentColor : strColor
-                mutable.addAttribute(.foregroundColor, value: color, range: token.range)
+        for span in computed.tokens {
+            guard span.location >= 0 && span.location + span.length <= len else { continue }
+            storage.addAttribute(
+                .foregroundColor,
+                value: color(for: span.kind, colorScheme: colorScheme),
+                range: NSRange(location: span.location, length: span.length)
+            )
+        }
+        if !computed.matchRanges.isEmpty {
+            let safeIdx = ((activeMatchIndex % computed.matchRanges.count) + computed.matchRanges.count) % computed.matchRanges.count
+            let normalBg = NSColor.systemYellow.withAlphaComponent(colorScheme == .dark ? 0.34 : 0.45)
+            let activeBg = NSColor.systemOrange.withAlphaComponent(colorScheme == .dark ? 0.72 : 0.78)
+            for (i, span) in computed.matchRanges.enumerated() {
+                guard span.location >= 0 && span.location + span.length <= len else { continue }
+                storage.addAttribute(
+                    .backgroundColor,
+                    value: i == safeIdx ? activeBg : normalBg,
+                    range: NSRange(location: span.location, length: span.length)
+                )
             }
         }
+    }
 
-        var matchRanges: [NSRange] = []
-        if !searchQuery.isEmpty {
-            var searchStart = 0
-            while searchStart < nsText.length && matchRanges.count < 500 {
-                let remaining = NSRange(location: searchStart, length: nsText.length - searchStart)
-                let found = nsText.range(of: searchQuery, options: [.caseInsensitive], range: remaining)
-                if found.location == NSNotFound || found.length == 0 { break }
-                matchRanges.append(found)
-                searchStart = NSMaxRange(found)
-            }
-            if !matchRanges.isEmpty {
-                let safeIdx = ((activeMatchIndex % matchRanges.count) + matchRanges.count) % matchRanges.count
-                let normalBg = NSColor.systemYellow.withAlphaComponent(colorScheme == .dark ? 0.34 : 0.45)
-                let activeBg = NSColor.systemOrange.withAlphaComponent(colorScheme == .dark ? 0.72 : 0.78)
-                for (i, r) in matchRanges.enumerated() {
-                    mutable.addAttribute(.backgroundColor, value: i == safeIdx ? activeBg : normalBg, range: r)
-                }
-            }
-        }
-
-        return (mutable, matchRanges)
+    private static func buildAttributedText(
+        text: String,
+        isJSON: Bool,
+        isHex: Bool,
+        isSourceCode: Bool,
+        wrapLines: Bool,
+        fontSize: CGFloat,
+        colorScheme: ColorScheme,
+        searchQuery: String,
+        activeMatchIndex: Int
+    ) -> (NSAttributedString, [NSRange]) {
+        let mutable = buildPlainAttributedText(
+            text: text,
+            isHex: isHex,
+            wrapLines: wrapLines,
+            fontSize: fontSize,
+            colorScheme: colorScheme
+        )
+        let computed = computeHighlightTokens(
+            text: text,
+            isJSON: isJSON,
+            isSourceCode: isSourceCode,
+            searchQuery: searchQuery
+        )
+        applyHighlightTokens(
+            computed,
+            to: mutable,
+            colorScheme: colorScheme,
+            activeMatchIndex: activeMatchIndex
+        )
+        let ranges = computed.matchRanges.map { NSRange(location: $0.location, length: $0.length) }
+        return (mutable, ranges)
     }
 }
 

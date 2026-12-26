@@ -63,7 +63,9 @@ actor NetworkProxyServer {
     private let caManager: LocalDevCAManager
     private let queue = DispatchQueue(label: "com.ipabuilder.networkproxy", qos: .userInitiated)
     private var listener: NWListener?
-    private var relays: [UUID: URLSession] = [:]
+    private var relayPool: SharedUpstreamRelayPool?
+    private var proxyGeneration: UInt64 = 0
+    private var activeUploadTasks: [UUID: Task<UploadResult?, Never>] = [:]
     private var activeConnections: [UUID: NWConnection] = [:]
     private var boundPort: UInt16 = 8888
 
@@ -71,6 +73,8 @@ actor NetworkProxyServer {
     private var decryptionHosts: Set<String>?
     private var mockRules: [NetworkMockRule] = []
     private var mapRemoteRules: [NetworkMapRemoteRule] = []
+    private var breakpointRules: [NetworkBreakpointRule] = []
+    private var breakpointQueue: BreakpointQueueStore? = nil
     private var userBypassDomains: [String] = []
     private var throttlingProfile: NetworkThrottlingProfile = .disabled
     private var throttlingScopedHosts: [String] = []
@@ -130,10 +134,15 @@ actor NetworkProxyServer {
         }
     }
 
+    func setBreakpointQueue(_ queue: BreakpointQueueStore?) {
+        self.breakpointQueue = queue
+    }
+
     func updateConfiguration(
         decryptHTTPS: Bool,
         mockRules: [NetworkMockRule],
         mapRemoteRules: [NetworkMapRemoteRule] = [],
+        breakpointRules: [NetworkBreakpointRule] = [],
         userBypassDomains: [String],
         throttlingProfile: NetworkThrottlingProfile = .disabled,
         throttlingScopedHosts: [String] = [],
@@ -143,6 +152,7 @@ actor NetworkProxyServer {
         self.decryptHTTPS = decryptHTTPS
         self.mockRules = mockRules
         self.mapRemoteRules = mapRemoteRules
+        self.breakpointRules = breakpointRules
         self.userBypassDomains = userBypassDomains
         self.throttlingProfile = throttlingProfile
         self.throttlingScopedHosts = throttlingScopedHosts
@@ -209,6 +219,8 @@ actor NetworkProxyServer {
                 }
                 self.listener = newListener
                 self.boundPort = startedPort
+                self.proxyGeneration &+= 1
+                self.relayPool = SharedUpstreamRelayPool(generation: self.proxyGeneration)
                 let discoveredIPs = Self.discoverLANInterfaces().map(\.ipAddress)
                 self.localIPAddresses = Set(["127.0.0.1", "localhost", "::1"] + discoveredIPs)
                 return startedPort
@@ -220,14 +232,26 @@ actor NetworkProxyServer {
     }
 
     func stop() async {
+        // 严格按序关停：1) 推进代次并拒绝新任务 → 2) 停止监听 → 3) 取消活跃连接与上传流 → 4) 销毁当前代次共享代理池
+        proxyGeneration &+= 1
+        let poolToShutdown = relayPool
+        relayPool = nil
+
         listener?.cancel()
         listener = nil
+
         for (_, conn) in activeConnections {
             conn.cancel()
         }
         activeConnections.removeAll()
-        for session in relays.values { session.invalidateAndCancel() }
-        relays.removeAll()
+
+        for (_, uploadTask) in activeUploadTasks {
+            uploadTask.cancel()
+        }
+        activeUploadTasks.removeAll()
+
+        breakpointQueue?.cancelAllPendingForShutdown()
+        poolToShutdown?.shutdownAndInvalidate()
     }
 
     // MARK: - 局域网物理网卡智能识别（纯函数可单测）
@@ -435,20 +459,28 @@ actor NetworkProxyServer {
     private func handleClientConnection(_ connection: NWConnection) {
         let connID = UUID()
         activeConnections[connID] = connection
+        let bpQueueRef = breakpointQueue
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .failed, .cancelled:
+                bpQueueRef?.cancelAll(forConnectionID: connID)
+            default:
+                break
+            }
+        }
         connection.start(queue: queue)
 
         let clientIP = extractClientIP(from: connection.endpoint)
-        if !clientIP.isEmpty {
-            onClientActivity?(clientIP)
-        }
 
         Task {
             defer {
+                breakpointQueue?.cancelAll(forConnectionID: connID)
                 connection.cancel()
                 self.removeConnection(connID)
             }
             // HTTP/1.1 Keep-Alive 持久连接复用：单条 TCP 连接可连续服务多条请求，显著降低延迟与建连抖动
             var handledCount = 0
+            var reportedClientActivity = false
             var readBuffer = Data()
             while handledCount < 100 && !Task.isCancelled {
                 let idleTimeout: Double = handledCount == 0 ? 12 : 25
@@ -458,8 +490,13 @@ actor NetworkProxyServer {
 
                 if initial.upload != nil && (head.method == "CONNECT" || Self.isWebSocketUpgrade(head: head)) { break }
                 if head.method == "CONNECT" {
+                    if !reportedClientActivity && !clientIP.isEmpty {
+                        reportedClientActivity = true
+                        onClientActivity?(clientIP)
+                    }
                     await handleConnectTunnel(
                         connection: connection,
+                        connectionID: connID,
                         head: head,
                         clientIP: clientIP
                     )
@@ -470,9 +507,18 @@ actor NetworkProxyServer {
                     boundPort: boundPort,
                     localIPs: localIPAddresses
                 ) {
+                    // R2.3：本机 /health 自检绝不计入客户端连接实证统计
+                    if builtinPath != "/health", !reportedClientActivity, !clientIP.isEmpty {
+                        reportedClientActivity = true
+                        onClientActivity?(clientIP)
+                    }
                     await handleBuiltinSetupRequest(connection: connection, path: builtinPath, clientIP: clientIP)
                     break
                 } else if Self.isWebSocketUpgrade(head: head) {
+                    if !reportedClientActivity && !clientIP.isEmpty {
+                        reportedClientActivity = true
+                        onClientActivity?(clientIP)
+                    }
                     let resolved = Self.resolveTargetURL(
                         target: head.target,
                         scheme: "http",
@@ -492,9 +538,14 @@ actor NetworkProxyServer {
                     )
                     break
                 } else {
+                    if !reportedClientActivity && !clientIP.isEmpty {
+                        reportedClientActivity = true
+                        onClientActivity?(clientIP)
+                    }
                     let keepAlive = Self.shouldKeepAlive(head: head)
                     let canContinue = await handlePlainHTTPProxy(
                         connection: connection,
+                        connectionID: connID,
                         head: head,
                         body: initial.body, upload: initial.upload, tail: &readBuffer,
                         scheme: "http",
@@ -671,6 +722,7 @@ actor NetworkProxyServer {
     @discardableResult
     private func handlePlainHTTPProxy(
         connection: NWConnection,
+        connectionID: UUID = UUID(),
         head: ParsedHTTPRequestHead,
         body: Data, upload: UploadFraming?, tail: inout Data,
         scheme: String,
@@ -758,12 +810,96 @@ actor NetworkProxyServer {
             return false
         }
 
-        // 3. 命中 Map Remote 域名/环境映射规则（无需重打包即可无缝切测试/本地后端）
-        var upstreamURLString = resolved.fullURL
+        // 2.5 实时请求断点拦截（执行顺序：本地 Mock > 请求断点 > Map Remote 重评 > 上游转发 > 响应断点）
+        // 严格按一期线级边界：检查原始 Transfer-Encoding 头而非 upload == nil，统一旁路 chunked/压缩/流式/超限体
+        var effectiveMethod = head.method
+        var effectiveHeaders = head.headers
+        var effectiveBody = body
+        var effectiveFullURL = resolved.fullURL
+        var effectiveHost = host
+        var effectivePort = port
+        var effectivePath = path
+        var effectiveQuery = query
+        var effectiveScheme = scheme
+        var didInterceptRequestBreakpoint = false
+
+        if let bpQueue = breakpointQueue,
+           bpQueue.isActivelyIntercepting,
+           let reqRule = breakpointRules.first(where: { $0.matches(method: head.method, host: host, path: path, isResponse: false) }),
+           BreakpointHTTPValidator.isRequestEligible(
+               method: head.method,
+               headers: head.headers,
+               body: body,
+               hasStreamingUpload: upload != nil
+           ) {
+            let bpOutcome = await bpQueue.awaitRequestDecisionWithTelemetry(
+                ruleID: reqRule.id,
+                ruleName: reqRule.name,
+                connectionID: connectionID,
+                method: head.method,
+                scheme: scheme,
+                host: host,
+                port: port,
+                path: path,
+                urlString: resolved.fullURL,
+                headers: head.headers,
+                bodyText: String(data: body, encoding: .utf8) ?? ""
+            )
+            didInterceptRequestBreakpoint = bpOutcome.wasIntercepted
+            switch bpOutcome.decision {
+            case .abort:
+                // 中止请求时直接关闭连接，避免 Keep-Alive 流错位
+                return false
+            case .passThrough:
+                break
+            case .modified(let edit):
+                if let validated = try? BreakpointHTTPValidator.validateAndNormalizeRequestEdit(
+                    edit,
+                    originalHost: host,
+                    originalPort: port,
+                    originalScheme: scheme
+                ) {
+                    effectiveMethod = validated.edit.method
+                    effectiveHeaders = validated.edit.headers
+                    effectiveBody = Data(validated.edit.bodyText.utf8)
+                    preview = effectiveBody
+                    let reResolved = Self.resolveTargetURL(
+                        target: validated.edit.urlString,
+                        scheme: scheme,
+                        fallbackHost: host,
+                        fallbackPort: port
+                    )
+                    effectiveFullURL = reResolved.fullURL
+                    effectiveHost = reResolved.host
+                    effectivePort = reResolved.port
+                    effectivePath = reResolved.path
+                    effectiveQuery = reResolved.query
+                    if let comps = URLComponents(string: effectiveFullURL), let sc = comps.scheme?.lowercased() {
+                        effectiveScheme = sc
+                    }
+                    // 改写目标地址后重新复验自我回环防护
+                    if localIPAddresses.contains(effectiveHost.lowercased()) && effectivePort == Int(boundPort) {
+                        _ = await Self.sendRawHTTPResponse(
+                            connection: connection,
+                            statusCode: 400,
+                            reason: "Bad Request",
+                            contentType: "text/plain; charset=utf-8",
+                            extraHeaders: [],
+                            body: Data("断点改写目标指向本机代理端口，已拦截自我回环请求".utf8),
+                            keepAlive: false
+                        )
+                        return false
+                    }
+                }
+            }
+        }
+
+        // 3. 命中 Map Remote 域名/环境映射规则（若请求断点改写了地址，此处按改写后地址重评一次）
+        var upstreamURLString = effectiveFullURL
         var overrideHostHeader: String? = nil
         var matchedMapRemoteRule: NetworkMapRemoteRule? = nil
-        if let mapRule = mapRemoteRules.first(where: { $0.matches(method: head.method, host: host, path: path) }),
-           let rewritten = mapRule.rewriteURL(path: path, query: query) {
+        if let mapRule = mapRemoteRules.first(where: { $0.matches(method: effectiveMethod, host: effectiveHost, path: effectivePath) }),
+           let rewritten = mapRule.rewriteURL(path: effectivePath, query: effectiveQuery) {
             upstreamURLString = rewritten.urlString
             overrideHostHeader = rewritten.hostHeader
             matchedMapRemoteRule = mapRule
@@ -783,9 +919,13 @@ actor NetworkProxyServer {
             return false
         }
 
+        let matchedResponseBreakpointRule: NetworkBreakpointRule? = (breakpointQueue?.isActivelyIntercepting == true)
+            ? breakpointRules.first(where: { $0.matches(method: effectiveMethod, host: effectiveHost, path: effectivePath, isResponse: true) })
+            : nil
+
         var urlRequest = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
-        urlRequest.httpMethod = head.method
-        for h in head.headers {
+        urlRequest.httpMethod = effectiveMethod
+        for h in effectiveHeaders {
             let lower = h.key.lowercased()
             if lower == "proxy-connection"
                 || lower == "connection"
@@ -805,11 +945,13 @@ actor NetworkProxyServer {
         if let overrideHostHeader, urlRequest.value(forHTTPHeaderField: "Host") == nil {
             urlRequest.setValue(overrideHostHeader, forHTTPHeaderField: "Host")
         }
+        // 命中响应断点时显式要求上游不压缩，避免 URLSession 透明解压导致原始 Content-Encoding/Content-Length 失真
+        if matchedResponseBreakpointRule != nil {
+            urlRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        }
         let pipe: UploadPipe?
-        var producer: Task<UploadResult?, Never>?
-        defer { producer?.cancel() }
         if let upload {
-            guard head.method != "GET", head.method != "HEAD", let stream = UploadPipe() else { return false }
+            guard effectiveMethod != "GET", effectiveMethod != "HEAD", let stream = UploadPipe() else { return false }
             pipe = stream
             urlRequest.httpBodyStream = stream.input
             if case .fixed(let size) = upload {
@@ -819,41 +961,90 @@ actor NetworkProxyServer {
             truncated = true
         } else {
             pipe = nil
-            if !body.isEmpty && head.method != "GET" && head.method != "HEAD" {
-                urlRequest.httpBody = body
+            if !effectiveBody.isEmpty && effectiveMethod != "GET" && effectiveMethod != "HEAD" {
+                urlRequest.httpBody = effectiveBody
             }
         }
 
         do {
-            let id = UUID()
-            defer { relays.removeValue(forKey: id) }
-            let relay: ResponseRelay = try await withCheckedThrowingContinuation { continuation in
-                let delegate = ResponseRelay(connection: connection, keepAlive: keepAlive, headOnly: head.method == "HEAD",
-                                             mapTarget: matchedMapRemoteRule?.targetSummary,
-                                             profile: shouldApplyThrottling(toHost: host) ? throttlingProfile : .disabled,
-                                             completion: continuation)
-                let config = URLSessionConfiguration.ephemeral
-                config.connectionProxyDictionary = [:]
-                config.httpShouldSetCookies = false
-                config.urlCache = nil
-                config.timeoutIntervalForResource = 86400
-                urlRequest.timeoutInterval = 300
-                let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-                relays[id] = session
-                let requestTask = session.dataTask(with: urlRequest)
+            guard let pool = relayPool else {
+                throw CancellationError()
+            }
+            urlRequest.timeoutInterval = 300
+            let uploadTaskID = UUID()
+            let uploadBox = UploadTaskBox()
+            defer {
+                uploadBox.markFinishedAndCancel()
+                activeUploadTasks.removeValue(forKey: uploadTaskID)
+            }
+            let activeProfile = shouldApplyThrottling(toHost: effectiveHost) ? throttlingProfile : .disabled
+            let mapTargetSummary = matchedMapRemoteRule?.targetSummary
+            let bpQueueForResp = breakpointQueue
+            let responseBreakpointEvaluator: (@Sendable (Int, [(key: String, value: String)], Data) async -> BreakpointResponseDecision)?
+            if let bpQueueForResp, let respRule = matchedResponseBreakpointRule {
+                let capMethod = effectiveMethod
+                let capScheme = effectiveScheme
+                let capHost = effectiveHost
+                let capPort = effectivePort
+                let capPath = effectivePath
+                let capURL = effectiveFullURL
+                responseBreakpointEvaluator = { statusCode, respHeaders, respBody in
+                    await bpQueueForResp.awaitResponseDecision(
+                        ruleID: respRule.id,
+                        ruleName: respRule.name,
+                        connectionID: connectionID,
+                        method: capMethod,
+                        scheme: capScheme,
+                        host: capHost,
+                        port: capPort,
+                        path: capPath,
+                        urlString: capURL,
+                        statusCode: statusCode,
+                        headers: respHeaders,
+                        bodyText: String(data: respBody, encoding: .utf8) ?? ""
+                    )
+                }
+            } else {
+                responseBreakpointEvaluator = nil
+            }
+            let uploadBodySnapshot = effectiveBody
+            let relay = try await pool.forward(
+                request: urlRequest,
+                connection: connection,
+                keepAlive: keepAlive,
+                headOnly: effectiveMethod == "HEAD",
+                mapTarget: mapTargetSummary,
+                throttlingProfile: activeProfile,
+                responseBreakpointEvaluator: responseBreakpointEvaluator
+            ) { [weak self] requestTask in
                 if let upload, let pipe {
-                    producer = Task {
-                        await Self.transferUpload(connection, body, upload, sink: pipe, upstream: requestTask)
+                    let task = Task {
+                        await Self.transferUpload(connection, uploadBodySnapshot, upload, sink: pipe, upstream: requestTask)
+                    }
+                    if uploadBox.setIfActive(task) {
+                        Task { await self?.registerUploadTask(task, id: uploadTaskID, box: uploadBox) }
+                    } else {
+                        task.cancel()
                     }
                 }
-                requestTask.resume()
             }
             let elapsed = Int(Date().timeIntervalSince(start) * 1000)
-            if let producer {
-                guard let received = await producer.value else { return false }
-                preview = received.preview
-                truncated = received.truncated
-                tail = received.tail
+            var keepAliveAfterUpload = keepAlive
+            if let uploadProducer = uploadBox.task {
+                if relay.status >= 400 {
+                    uploadProducer.cancel()
+                }
+                if let received = await uploadProducer.value {
+                    preview = received.preview
+                    truncated = received.truncated
+                    tail = received.tail
+                } else if relay.status > 0 {
+                    // 上游提前返回（如 401/413）且未消费完大上传体时，仍保留抓包记录并安全关闭 Keep-Alive
+                    truncated = true
+                    keepAliveAfterUpload = false
+                } else {
+                    return false
+                }
             }
             let statusCode = relay.status
             let reason = Self.standardHTTPReasonPhrase(for: statusCode)
@@ -881,10 +1072,12 @@ actor NetworkProxyServer {
                 kind: effectiveKind,
                 clientIP: clientIP,
                 mappedRemoteRuleName: matchedMapRemoteRule?.name,
-                mappedTargetURL: matchedMapRemoteRule != nil ? upstreamURLString : nil
+                mappedTargetURL: matchedMapRemoteRule != nil ? upstreamURLString : nil,
+                wasBreakpointIntercepted: didInterceptRequestBreakpoint || relay.wasBreakpointIntercepted,
+                wasThrottled: activeProfile != .disabled
             )
             onCapture?(entry)
-            return keepAlive && sentOK
+            return keepAliveAfterUpload && sentOK
         } catch {
             let elapsed = Int(Date().timeIntervalSince(start) * 1000)
             _ = await Self.sendRawHTTPResponse(
@@ -913,6 +1106,8 @@ actor NetworkProxyServer {
                 clientIP: clientIP,
                 mappedRemoteRuleName: matchedMapRemoteRule?.name,
                 mappedTargetURL: matchedMapRemoteRule != nil ? upstreamURLString : nil,
+                wasBreakpointIntercepted: didInterceptRequestBreakpoint,
+                wasThrottled: shouldApplyThrottling(toHost: effectiveHost) && throttlingProfile != .disabled,
                 errorMessage: error.localizedDescription
             )
             onCapture?(entry)
@@ -1023,6 +1218,7 @@ actor NetworkProxyServer {
 
     private func handleConnectTunnel(
         connection: NWConnection,
+        connectionID: UUID = UUID(),
         head: ParsedHTTPRequestHead,
         clientIP: String
     ) async {
@@ -1066,6 +1262,7 @@ actor NetworkProxyServer {
             let identity = try await caManager.identity(forHost: host)
             await runTLSInterceptedHTTPS(
                 clientConn: connection,
+                connectionID: connectionID,
                 host: host,
                 port: port,
                 identity: identity,
@@ -1153,6 +1350,7 @@ actor NetworkProxyServer {
     /// 使用本机环回 NWProtocolTLS 服务端承接客户端 TLS 握手，将明文 HTTP 请求交由代理与 Mock 引擎处理
     private func runTLSInterceptedHTTPS(
         clientConn: NWConnection,
+        connectionID: UUID = UUID(),
         host: String,
         port: Int,
         identity: SecIdentity,
@@ -1291,6 +1489,7 @@ actor NetworkProxyServer {
             let keepAlive = Self.shouldKeepAlive(head: decryptedRequest.head)
             let canContinue = await handlePlainHTTPProxy(
                 connection: decryptedConn,
+                connectionID: connectionID,
                 head: decryptedRequest.head,
                 body: decryptedRequest.body, upload: decryptedRequest.upload, tail: &tlsReadBuffer,
                 scheme: "https",
@@ -1328,9 +1527,43 @@ actor NetworkProxyServer {
         }
     }
 
-    // MARK: - 安全请求重放（Replay）
+    private func registerUploadTask(_ task: Task<UploadResult?, Never>, id: UUID, box: UploadTaskBox) {
+        guard !box.isFinished else {
+            task.cancel()
+            return
+        }
+        activeUploadTasks[id] = task
+    }
 
-    static func replay(entry: NetworkCaptureEntry) async -> NetworkCaptureEntry {
+    private nonisolated final class UploadTaskBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Task<UploadResult?, Never>?
+        private var finished = false
+        var task: Task<UploadResult?, Never>? { lock.withLock { stored } }
+        var isFinished: Bool { lock.withLock { finished } }
+        func setIfActive(_ t: Task<UploadResult?, Never>) -> Bool {
+            lock.withLock {
+                guard !finished else { return false }
+                stored = t
+                return true
+            }
+        }
+        func markFinishedAndCancel() {
+            let t: Task<UploadResult?, Never>? = lock.withLock {
+                finished = true
+                return stored
+            }
+            t?.cancel()
+        }
+    }
+
+    // MARK: - 安全请求重放（Replay：限量 N+1 流式读取 + 总截止时间 + 取消支持）
+
+    static func replay(
+        entry: NetworkCaptureEntry,
+        maxBodyBytes: Int = maxCaptureBodyBytes,
+        timeoutSeconds: TimeInterval = 25
+    ) async -> NetworkCaptureEntry {
         let start = Date()
         guard !entry.requestBodyTruncated, let url = URL(string: entry.fullURL) else {
             var failed = entry
@@ -1340,7 +1573,7 @@ actor NetworkProxyServer {
             failed.errorMessage = entry.requestBodyTruncated ? "请求体不完整，无法重发" : "重放地址无效"
             return failed
         }
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSeconds)
         req.httpMethod = entry.method
         for h in entry.requestHeaders {
             let lower = h.key.lowercased()
@@ -1360,17 +1593,12 @@ actor NetworkProxyServer {
         }
 
         do {
-            let (data, resp) = try await ephemeralSession.data(for: req)
-            let httpResp = resp as? HTTPURLResponse
-            let code = httpResp?.statusCode ?? 200
-            let reason = Self.standardHTTPReasonPhrase(for: code)
-            var headers: [(key: String, value: String)] = []
-            if let fields = httpResp?.allHeaderFields {
-                for (k, v) in fields {
-                    headers.append((key: String(describing: k), value: String(describing: v)))
-                }
-            }
-            let truncated = data.count > maxCaptureBodyBytes
+            let resp = try await BoundedReplayExecutor.execute(
+                request: req,
+                maxBodyBytes: maxBodyBytes,
+                timeoutSeconds: timeoutSeconds
+            )
+            let reason = Self.standardHTTPReasonPhrase(for: resp.statusCode)
             return NetworkCaptureEntry(
                 timestamp: start,
                 method: entry.method,
@@ -1379,15 +1607,15 @@ actor NetworkProxyServer {
                 port: entry.port,
                 path: entry.path,
                 query: entry.query,
-                statusCode: code,
+                statusCode: resp.statusCode,
                 statusReason: reason,
                 durationMs: Int(Date().timeIntervalSince(start) * 1000),
                 requestHeaders: entry.requestHeaders,
                 requestBodyData: entry.requestBodyData,
-                responseHeaders: headers,
-                responseBodyData: truncated ? Data(data.prefix(maxCaptureBodyBytes)) : data,
-                responseBodyTruncated: truncated,
-                totalResponseBytes: Int64(data.count),
+                responseHeaders: resp.headers,
+                responseBodyData: resp.bodyData,
+                responseBodyTruncated: resp.truncated,
+                totalResponseBytes: resp.totalBytes,
                 kind: .replayed,
                 clientIP: "Mac Replay"
             )
@@ -1413,137 +1641,6 @@ actor NetworkProxyServer {
     }
 
     // MARK: - Low-level Network Helpers
-
-    /// 禁止代理层静默吞掉 301/302/307/308 重定向，原样返回给 iPhone 以确保 OAuth/SSO Cookie 与跳转链完整可观测
-    /// 每次转发独占串行委托队列。等待下游确认期间暂停上游，避免慢客户端导致响应无限积压。
-    private nonisolated final class ResponseRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-        let connection: NWConnection
-        let keepAlive: Bool
-        let headOnly: Bool
-        let mapTarget: String?
-        let profile: NetworkThrottlingProfile
-        let completion: CheckedContinuation<ResponseRelay, Error>
-        private(set) var status = 0
-        private(set) var headers: [(key: String, value: String)] = []
-        private(set) var preview = Data()
-        private(set) var total: Int64 = 0
-        private var hasBody = false
-        private var started = false
-        private var writeFailed = false
-
-        init(connection: NWConnection, keepAlive: Bool, headOnly: Bool, mapTarget: String?,
-             profile: NetworkThrottlingProfile, completion: CheckedContinuation<ResponseRelay, Error>) {
-            self.connection = connection
-            self.keepAlive = keepAlive
-            self.headOnly = headOnly
-            self.mapTarget = mapTarget
-            self.profile = profile
-            self.completion = completion
-        }
-
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
-
-        private func write(_ data: Data) -> Bool {
-            // NWConnection 的完成回调使用独立网络队列，不依赖此委托队列。
-            let signal = DispatchSemaphore(value: 0)
-            let success = ByteCounterBox()
-            connection.send(content: data, completion: .contentProcessed { error in
-                if error == nil { success.add(1) }
-                signal.signal()
-            })
-            let ok = signal.wait(timeout: .now() + 30) == .success && success.value == 1
-            if !ok { writeFailed = true }
-            return ok
-        }
-
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-            guard let http = response as? HTTPURLResponse else { completionHandler(.cancel); return }
-            status = http.statusCode
-            hasBody = !headOnly && ![204, 205, 304].contains(status)
-            var raw = "HTTP/1.1 \(status) \(NetworkProxyServer.standardHTTPReasonPhrase(for: status))\r\n"
-            var skip: Set<String> = ["connection", "proxy-connection", "keep-alive", "transfer-encoding", "trailer", "upgrade", "content-length", "content-encoding"]
-            for name in (http.value(forHTTPHeaderField: "Connection") ?? "").split(separator: ",") {
-                skip.insert(name.trimmingCharacters(in: .whitespaces).lowercased())
-            }
-            for (key, value) in http.allHeaderFields {
-                let name = String(describing: key)
-                guard !skip.contains(name.lowercased()) else { continue }
-                headers.append((name, String(describing: value)))
-            }
-            if let mapTarget { headers.append(("X-IPA-Builder-MapRemote", mapTarget)) }
-            for field in headers where !field.value.contains("\r") && !field.value.contains("\n") {
-                raw += "\(field.key): \(field.value)\r\n"
-            }
-            if hasBody { raw += "Transfer-Encoding: chunked\r\n" }
-            else if headOnly, let size = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init), size >= 0 {
-                raw += "Content-Length: \(size)\r\n"
-            } else if status == 205 { raw += "Content-Length: 0\r\n" }
-            raw += keepAlive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n"
-            if profile.addedLatencyMs > 0 { Thread.sleep(forTimeInterval: Double(profile.addedLatencyMs) / 1000) }
-            started = true
-            completionHandler(write(Data(raw.utf8)) ? .allow : .cancel)
-        }
-
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            guard hasBody, !data.isEmpty, !writeFailed else { return }
-            dataTask.suspend()
-            defer { dataTask.resume() }
-            for offset in stride(from: 0, to: data.count, by: 65536) {
-                guard dataTask.state != .canceling else { return }
-                let part = data.dropFirst(offset).prefix(65536)
-                if profile.bandwidthKBps > 0 {
-                    Thread.sleep(forTimeInterval: Double(part.count) / (Double(profile.bandwidthKBps) * 1024))
-                }
-                var frame = Data((String(part.count, radix: 16) + "\r\n").utf8)
-                frame.append(part)
-                frame.append(contentsOf: [13, 10])
-                guard write(frame) else { dataTask.cancel(); return }
-                total += Int64(part.count)
-                preview.append(part.prefix(NetworkProxyServer.maxCaptureBodyBytes - preview.count))
-            }
-        }
-
-        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            if error == nil && !writeFailed && hasBody { _ = write(Data("0\r\n\r\n".utf8)) }
-            if let error, !started { completion.resume(throwing: error) }
-            else {
-                if error != nil { writeFailed = true }
-                completion.resume(returning: self)
-            }
-            session.finishTasksAndInvalidate()
-        }
-
-        var succeeded: Bool { started && !writeFailed }
-    }
-
-    private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        func urlSession(
-            _ session: URLSession,
-            task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse,
-            newRequest request: URLRequest,
-            completionHandler: @escaping (URLRequest?) -> Void
-        ) {
-            completionHandler(nil)
-        }
-    }
-
-    private static let noRedirectDelegate = NoRedirectSessionDelegate()
-
-    private static let ephemeralSession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 60
-        cfg.httpShouldSetCookies = false
-        cfg.urlCache = nil
-        // 关键：显式禁用系统代理继承，防止开启「本机/模拟器系统代理」后上游转发重新打回本机代理端口造成无限死循环
-        cfg.connectionProxyDictionary = [:]
-        return URLSession(configuration: cfg, delegate: noRedirectDelegate, delegateQueue: nil)
-    }()
 
     private static func resolveTargetURL(
         target: String,

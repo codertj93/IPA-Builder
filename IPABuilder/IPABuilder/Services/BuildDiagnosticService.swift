@@ -32,12 +32,13 @@ nonisolated enum BuildDiagnosticService {
         }
 
         // 2. 高频签名、沙盒、依赖、链接器、TestFlight 与环境规则匹配
-        if lower.contains("requires xcode") && lower.contains("commandlinetools") {
+        if (lower.contains("requires xcode") || lower.contains("xcode-select: error")) && lower.contains("commandlinetools") {
             appendUnique(BuildDiagnosticItem(
                 category: .environment,
                 title: "xcode-select 指向 CommandLineTools 而非完整版 Xcode",
                 suggestion: "在终端执行 sudo xcode-select -s /Applications/Xcode.app/Contents/Developer 后重新扫描打包。",
-                rawDetail: firstMatchingLine(in: combined, containingAny: ["requires xcode", "commandlinetools"])
+                rawDetail: firstMatchingLine(in: combined, containingAny: ["requires xcode", "commandlinetools"]),
+                suggestCopyXcodeSelectFix: true
             ))
         }
 
@@ -155,13 +156,14 @@ nonisolated enum BuildDiagnosticService {
             ))
         }
 
-        if lower.contains("database is locked") || lower.contains("invalid reuse after initialization failure") {
+        if BuildCacheManager.isConfirmedDerivedDataLockConflict(output: combined) {
             appendUnique(BuildDiagnosticItem(
                 category: .environment,
                 title: "Xcode 构建缓存（DerivedData）被占用冲突",
-                suggestion: "暂停 Xcode IDE 当前正在执行的构建，或直接点击「Clean 并重试」重新构建。",
-                rawDetail: firstMatchingLine(in: combined, containingAny: ["database is locked", "invalid reuse"]),
-                suggestCleanRetry: true
+                suggestion: "可点击下方「清理隔离缓存并重试」（仅清理本应用专属隔离目录，绝不触碰 Xcode 共享 DerivedData）或开启持久化隔离缓存。",
+                rawDetail: firstMatchingLine(in: combined, containingAny: ["database is locked", "invalid reuse", "unable to attach db", "sqlite_busy"]),
+                suggestCleanRetry: true,
+                suggestCleanIsolatedCacheRetry: true
             ))
         }
 

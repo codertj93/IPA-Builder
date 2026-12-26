@@ -60,6 +60,12 @@ struct IPABuilderApp: App {
                     .keyboardShortcut("r", modifiers: [.command])
                     .disabled(store.scanningProjectIDs.contains(id))
 
+                    Button("深度重扫当前工程（绕过扫描缓存）") {
+                        Task { await store.rescanProject(id: id, afterBranchChange: false, bypassScanCache: true) }
+                    }
+                    .keyboardShortcut("r", modifiers: [.command, .option])
+                    .disabled(store.scanningProjectIDs.contains(id))
+
                     Button("开始一键打包") {
                         store.navigate(to: .build, projectID: id)
                         store.requestStartBuild(for: id)

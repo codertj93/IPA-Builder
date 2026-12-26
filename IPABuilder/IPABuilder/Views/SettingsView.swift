@@ -5,6 +5,9 @@ struct SettingsView: View {
     @Bindable var store: AppStore
     @State private var redactSecretsOnExport = true
     @State private var showPruneSheet = false
+    @State private var cacheOverview: ManagedBuildCacheOverview? = nil
+    @State private var isLoadingCacheOverview = false
+    @State private var showCleanAllCacheConfirm = false
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -126,6 +129,44 @@ struct SettingsView: View {
                                     subtitle: "共享屏幕/录教程时按需开启（⌘⇧P），自动脱敏真机名称与 UDID",
                                     isOn: $store.presentationPrivacyMode
                                 )
+
+                                Divider()
+                                    .padding(.horizontal, 12)
+
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Image(systemName: "sidebar.squares.left")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(.secondary)
+                                        Text("侧边栏辅助工具显示")
+                                            .font(AppFont.bodyMedium)
+                                        Spacer()
+                                        if !store.hiddenSidebarTabs.isEmpty {
+                                            Button("全部恢复") {
+                                                store.restoreAllHiddenSidebarTabs()
+                                            }
+                                            .buttonStyle(.link)
+                                            .font(AppFont.caption)
+                                        }
+                                    }
+                                    Text("隐藏仅精简左侧常驻展示；通过快捷键、⌘K 或前进后退进入时仍将临时高亮显示")
+                                        .font(AppFont.micro)
+                                        .foregroundStyle(.secondary)
+                                    HStack(spacing: 14) {
+                                        ForEach(WorkspaceTab.toolTabs) { tab in
+                                            Toggle(tab.title, isOn: Binding(
+                                                get: { !store.hiddenSidebarTabs.contains(tab) },
+                                                set: { visible in
+                                                    store.setSidebarTabHidden(tab, hidden: !visible)
+                                                }
+                                            ))
+                                            .toggleStyle(.checkbox)
+                                            .controlSize(.small)
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
                             }
                             .background(
                                 ElevatedInnerWellBackground(
@@ -292,6 +333,90 @@ struct SettingsView: View {
                         }
                         .font(AppFont.body)
                     }
+                }
+
+                // 3.4 隔离构建缓存容量治理（仅管理 ~/Library/Caches/IPABuilder，绝不触碰 Xcode 共享 DerivedData）
+                SurfaceCard {
+                    VStack(alignment: .leading, spacing: 12) {
+                        SectionHeaderRow(
+                            title: "隔离构建缓存治理",
+                            subtitle: "管理本应用专属增量编译与 SwiftPM 缓存分区，绝不清理 Xcode 共享 DerivedData",
+                            icon: "internaldrive.fill"
+                        ) {
+                            HStack(spacing: 8) {
+                                Button {
+                                    Task { await refreshBuildCacheOverview() }
+                                } label: {
+                                    Label("刷新容量", systemImage: "arrow.clockwise")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(isLoadingCacheOverview)
+
+                                Button(role: .destructive) {
+                                    showCleanAllCacheConfirm = true
+                                } label: {
+                                    Label("清理闲置缓存", systemImage: "trash")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled((cacheOverview?.totalBytes ?? 0) == 0)
+                            }
+                        }
+
+                        Divider()
+
+                        if let overview = cacheOverview {
+                            HStack(spacing: 12) {
+                                StatusPill(
+                                    text: "当前占用 \(ByteCountFormatter.string(fromByteCount: overview.totalBytes, countStyle: .file))",
+                                    icon: "externaldrive",
+                                    tint: store.accentPalette.readableForeground(for: colorScheme)
+                                )
+                                StatusPill(
+                                    text: "\(overview.partitions.count) 个分区 · LRU 上限 15 GB",
+                                    icon: "square.stack.3d.up",
+                                    tint: .secondary
+                                )
+                                if overview.isLowDiskSpace {
+                                    StatusPill(
+                                        text: "磁盘可用空间低于 5 GB",
+                                        icon: "exclamationmark.triangle.fill",
+                                        tint: .orange
+                                    )
+                                }
+                                Spacer()
+                            }
+
+                            Text("受管目录：\(overview.cacheRootPath)（使用中分区持跨进程租约锁，自动受保护不可删除）")
+                                .font(AppFont.micro)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else {
+                            Text("正在统计本应用隔离构建缓存容量...")
+                                .font(AppFont.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .task {
+                    await refreshBuildCacheOverview()
+                }
+                .confirmationDialog(
+                    "清理全部闲置隔离构建缓存？",
+                    isPresented: $showCleanAllCacheConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button("仅清理编译产物（保留 SwiftPM 依赖）", role: .destructive) {
+                        cleanAllManagedBuildCaches(includeSPM: false)
+                    }
+                    Button("清理全部闲置隔离缓存（含 SwiftPM）", role: .destructive) {
+                        cleanAllManagedBuildCaches(includeSPM: true)
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("将自动跳过正在执行打包的持锁分区，绝不触碰用户 Xcode 共享 DerivedData 目录。")
                 }
 
                 // 3.5 本地命令行 CLI 与 URL Scheme 集成
@@ -620,8 +745,8 @@ struct SettingsView: View {
     }
 
     private var appVersionLabel: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.1"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "14"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.6.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "15"
         return "v\(short) (\(build))"
     }
 
@@ -658,6 +783,33 @@ struct SettingsView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
+        }
+    }
+
+    private func refreshBuildCacheOverview() async {
+        isLoadingCacheOverview = true
+        let overview = await Task.detached(priority: .utility) {
+            BuildCacheManager.inspectCacheOverview()
+        }.value
+        cacheOverview = overview
+        isLoadingCacheOverview = false
+    }
+
+    private func cleanAllManagedBuildCaches(includeSPM: Bool) {
+        Task {
+            let res = await Task.detached(priority: .userInitiated) {
+                BuildCacheManager.cleanAllIdleCaches(includeSourcePackages: includeSPM)
+            }.value
+            if res.removedCount > 0 {
+                let freed = FormatHelper.bytes(res.reclaimedBytes)
+                let skipNote = res.skippedInUseCount > 0 ? "（已跳过 \(res.skippedInUseCount) 个编译中分区）" : ""
+                store.showToast("已清理 \(res.removedCount) 处闲置隔离缓存，释放 \(freed)\(skipNote)")
+            } else if res.skippedInUseCount > 0 {
+                store.showToast("所有缓存分区正被编译任务占用，已自动保护跳过", isError: true)
+            } else {
+                store.showToast("当前暂无可清理的闲置隔离缓存")
+            }
+            await refreshBuildCacheOverview()
         }
     }
 }

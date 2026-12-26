@@ -203,6 +203,8 @@ nonisolated struct NetworkCaptureEntry: Identifiable, Sendable, Hashable {
     var matchedMockRuleName: String? = nil
     var mappedRemoteRuleName: String? = nil
     var mappedTargetURL: String? = nil
+    var wasBreakpointIntercepted: Bool = false
+    var wasThrottled: Bool = false
     var errorMessage: String? = nil
     /// 时间节点标记线：非 nil 时此条在瀑布流中渲染为横向分隔标记行
     var markerLabel: String? = nil
@@ -516,11 +518,115 @@ nonisolated struct NetworkMapRemoteRule: Identifiable, Codable, Sendable, Hashab
     }
 }
 
+nonisolated struct NetworkBreakpointRule: Identifiable, Codable, Sendable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var isEnabled: Bool = true
+    var method: String = "ALL"
+    var hostPattern: String = ""
+    var pathPattern: String = "*"
+    var interceptRequest: Bool = true
+    var interceptResponse: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, isEnabled, method, hostPattern, pathPattern, interceptRequest, interceptResponse
+    }
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        isEnabled: Bool = true,
+        method: String = "ALL",
+        hostPattern: String = "",
+        pathPattern: String = "*",
+        interceptRequest: Bool = true,
+        interceptResponse: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.isEnabled = isEnabled
+        self.method = method
+        self.hostPattern = hostPattern
+        self.pathPattern = pathPattern
+        self.interceptRequest = interceptRequest
+        self.interceptResponse = interceptResponse
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "未命名断点规则"
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        method = try c.decodeIfPresent(String.self, forKey: .method) ?? "ALL"
+        hostPattern = try c.decodeIfPresent(String.self, forKey: .hostPattern) ?? ""
+        pathPattern = try c.decodeIfPresent(String.self, forKey: .pathPattern) ?? "*"
+        interceptRequest = try c.decodeIfPresent(Bool.self, forKey: .interceptRequest) ?? true
+        interceptResponse = try c.decodeIfPresent(Bool.self, forKey: .interceptResponse) ?? true
+    }
+
+    func matches(method reqMethod: String, host reqHost: String, path reqPath: String, isResponse: Bool) -> Bool {
+        guard isEnabled else { return false }
+        if isResponse {
+            guard interceptResponse else { return false }
+        } else {
+            guard interceptRequest else { return false }
+        }
+        let m = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if !m.isEmpty && m != "ALL" && m != reqMethod.uppercased() {
+            return false
+        }
+        let hp = hostPattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !hp.isEmpty && !NetworkMockRule.wildcardMatch(pattern: hp, text: reqHost.lowercased()) {
+            return false
+        }
+        let pp = pathPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        if pp.isEmpty { return true }
+        return NetworkMockRule.wildcardMatch(pattern: pp, text: reqPath)
+    }
+
+    var directionBadge: String {
+        switch (interceptRequest, interceptResponse) {
+        case (true, true): return "请求+响应"
+        case (true, false): return "仅请求"
+        case (false, true): return "仅响应"
+        case (false, false): return "未选阶段"
+        }
+    }
+}
+
 nonisolated struct NetworkRuleBundle: Codable, Sendable {
-    var version: Int = 1
+    var version: Int = 2
     var exportedAt: Date = Date()
     var mockRules: [NetworkMockRule] = []
     var mapRemoteRules: [NetworkMapRemoteRule] = []
+    var breakpointRules: [NetworkBreakpointRule] = []
+
+    enum CodingKeys: String, CodingKey {
+        case version, exportedAt, mockRules, mapRemoteRules, breakpointRules
+    }
+
+    init(
+        version: Int = 2,
+        exportedAt: Date = Date(),
+        mockRules: [NetworkMockRule] = [],
+        mapRemoteRules: [NetworkMapRemoteRule] = [],
+        breakpointRules: [NetworkBreakpointRule] = []
+    ) {
+        self.version = version
+        self.exportedAt = exportedAt
+        self.mockRules = mockRules
+        self.mapRemoteRules = mapRemoteRules
+        self.breakpointRules = breakpointRules
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        exportedAt = try c.decodeIfPresent(Date.self, forKey: .exportedAt) ?? Date()
+        mockRules = try c.decodeIfPresent([NetworkMockRule].self, forKey: .mockRules) ?? []
+        mapRemoteRules = try c.decodeIfPresent([NetworkMapRemoteRule].self, forKey: .mapRemoteRules) ?? []
+        breakpointRules = try c.decodeIfPresent([NetworkBreakpointRule].self, forKey: .breakpointRules) ?? []
+    }
 }
 
 nonisolated struct LANInterfaceOption: Identifiable, Sendable, Hashable {

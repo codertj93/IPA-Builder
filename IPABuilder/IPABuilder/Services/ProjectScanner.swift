@@ -47,13 +47,16 @@ nonisolated enum ProjectScanner {
         return dir.path
     }
 
-    /// 全面扫描 iOS / Flutter 混编 / React Native 混编工程
-    static func scanProject(
+    /// 全面扫描 iOS / Flutter 混编 / React Native 混编工程（携带三态签名资产结果与双层内容摘要热扫描缓存）。
+    static func scanProjectWithSigningSnapshot(
         at inputPath: String,
         preferredScheme: String? = nil,
         preferredConfiguration: String? = nil,
-        preferredContainerPath: String? = nil
-    ) async throws -> ProjectScanResult {
+        preferredContainerPath: String? = nil,
+        developerDir: String = "",
+        bypassScanCache: Bool = false,
+        signingSnapshotLoader: (@Sendable () async -> SigningAssetLoadSnapshot)? = nil
+    ) async throws -> (scan: ProjectScanResult, signingSnapshot: SigningAssetLoadSnapshot) {
         let fm = FileManager.default
         var rootPath = normalizeProjectRoot(from: inputPath)
         var isDir: ObjCBool = false
@@ -78,14 +81,45 @@ nonisolated enum ProjectScanner {
         let iosDir = container.iosDirectory
         let generatorKind = detectProjectGenerator(repoRoot: resolvedRootPath, iosDir: iosDir)
 
-        // 并行扫描工程结构、Git 记录、混编与 Pods 依赖、本地描述文件、钥匙串签名证书
-        async let projListTask = fetchXcodeList(projectPath: container.xcodeproj, workspacePath: nil)
-        async let wsListTask = fetchXcodeList(projectPath: nil, workspacePath: container.workspace)
+        // 先取生效工具链标识，用于构建双层内容摘要缓存键（不依赖 mtime）
+        let trimmedDevDir = developerDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let xcodeEnv: [String: String] = trimmedDevDir.isEmpty ? [:] : ["DEVELOPER_DIR": trimmedDevDir]
+        async let xcodeCheckTask = ShellRunner.run(executable: "/usr/bin/xcodebuild", arguments: ["-version"], extraEnv: xcodeEnv)
         async let gitTask = inspectGitRepository(at: resolvedRootPath)
         async let depTask = inspectDependencies(repoRoot: resolvedRootPath, iosDir: iosDir)
-        async let profilesTask = loadAllProvisioningProfiles()
-        async let identitiesTask = loadSigningIdentities()
-        async let xcodeCheckTask = ShellRunner.run(executable: "/usr/bin/xcodebuild", arguments: ["-version"])
+        async let signingSnapshotTask: SigningAssetLoadSnapshot = {
+            if let customLoader = signingSnapshotLoader {
+                return await customLoader()
+            }
+            async let profiles = loadAllProvisioningProfilesResult()
+            async let identities = loadSigningIdentitiesResult()
+            let teams = loadXcodeDeveloperTeamsResult()
+            return await SigningAssetLoadSnapshot(
+                profiles: profiles,
+                identities: identities,
+                teams: teams
+            )
+        }()
+
+        let xcodeCheckResult = await xcodeCheckTask
+        let xcodeVersionBanner = xcodeCheckResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 第一层热扫描缓存：xcodebuild -list（xcodeproj 与 xcworkspace 各自按真实内容 SHA-256 键缓存）
+        async let projListTask = fetchXcodeList(
+            projectPath: container.xcodeproj,
+            workspacePath: nil,
+            developerDir: trimmedDevDir,
+            xcodeVersionBanner: xcodeVersionBanner,
+            bypassCache: bypassScanCache
+        )
+        async let wsListTask = fetchXcodeList(
+            projectPath: nil,
+            workspacePath: container.workspace,
+            associatedProjectPath: container.xcodeproj,
+            developerDir: trimmedDevDir,
+            xcodeVersionBanner: xcodeVersionBanner,
+            bypassCache: bypassScanCache
+        )
 
         let projList = await projListTask
         let wsList = await wsListTask
@@ -95,9 +129,10 @@ nonisolated enum ProjectScanner {
         }
         let gitInfo = await gitTask
         let depStatus = await depTask
-        let allProfiles = await profilesTask
-        let identities = await identitiesTask
-        let xcodeCheckResult = await xcodeCheckTask
+        let signingSnapshot = await signingSnapshotTask
+        let allProfiles = signingSnapshot.profiles.items
+        let identities = signingSnapshot.identities.items
+        let xcodeTeams = signingSnapshot.teams.items
         let hasXcodebuild = xcodeCheckResult.succeeded
         let xcodeIssueHint: String? = {
             guard !hasXcodebuild else { return nil }
@@ -113,7 +148,6 @@ nonisolated enum ProjectScanner {
             }
             return "未检测到可用的 xcodebuild，请确认已安装 Xcode 并完成 xcode-select 配置"
         }()
-        let xcodeTeams = loadXcodeDeveloperTeams()
 
         let projectName = projList.name
             ?? wsList.name
@@ -153,11 +187,16 @@ nonisolated enum ProjectScanner {
         }()
 
         let parsedSettings = await fetchBuildSettings(
+            repoRootPath: resolvedRootPath,
+            iosDirectory: iosDir,
             workspacePath: container.workspace,
             xcodeprojPath: container.xcodeproj,
             scheme: activeScheme,
             configuration: activeConfig,
-            preferredTargetName: activeScheme
+            preferredTargetName: activeScheme,
+            developerDir: trimmedDevDir,
+            xcodeVersionBanner: xcodeVersionBanner,
+            bypassCache: bypassScanCache
         )
         try Task.checkCancellation()
         if parsedSettings.timedOut { throw ProjectScannerError.inspectionTimedOut }
@@ -289,21 +328,48 @@ nonisolated enum ProjectScanner {
             .filter { $0.severity != .passed }
             .map { "\($0.title)：\($0.detail)" }
 
-        return scan
+        return (scan, signingSnapshot)
     }
 
-    /// 轻量热刷新：仅针对切换后的 Scheme 与 Configuration 重新拉取 BuildSettings、扩展 Target、Info.plist、Entitlements 与匹配描述文件
+    /// 兼容入口：全面扫描 iOS / Flutter 混编 / React Native 混编工程。
+    static func scanProject(
+        at inputPath: String,
+        preferredScheme: String? = nil,
+        preferredConfiguration: String? = nil,
+        preferredContainerPath: String? = nil
+    ) async throws -> ProjectScanResult {
+        try await scanProjectWithSigningSnapshot(
+            at: inputPath,
+            preferredScheme: preferredScheme,
+            preferredConfiguration: preferredConfiguration,
+            preferredContainerPath: preferredContainerPath
+        ).scan
+    }
+
+    /// 轻量热刷新：仅针对切换后的 Scheme 与 Configuration 重新拉取 BuildSettings（命中双层内容摘要缓存时免子进程，同时始终实时重读 Info.plist 与 Entitlements）
     static func refreshBuildContext(
         for existing: ProjectScanResult,
         scheme: String,
-        configuration: String
+        configuration: String,
+        developerDir: String = "",
+        bypassScanCache: Bool = false
     ) async -> ProjectScanResult? {
+        let trimmedDevDir = developerDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let xcodeEnv: [String: String] = trimmedDevDir.isEmpty ? [:] : ["DEVELOPER_DIR": trimmedDevDir]
+        let verRes = await ShellRunner.run(executable: "/usr/bin/xcodebuild", arguments: ["-version"], extraEnv: xcodeEnv)
+        let xcodeVersionBanner = verRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
         let parsedSettings = await fetchBuildSettings(
+            repoRootPath: existing.projectRootPath,
+            iosDirectory: existing.iosProjectDirectory,
             workspacePath: existing.workspacePath,
             xcodeprojPath: existing.xcodeprojPath,
             scheme: scheme,
             configuration: configuration,
-            preferredTargetName: scheme
+            preferredTargetName: scheme,
+            developerDir: trimmedDevDir,
+            xcodeVersionBanner: xcodeVersionBanner,
+            bypassCache: bypassScanCache
         )
         let buildSettings = parsedSettings.appSettings
         // 新配置不可读时不能给旧签名信息换上新 Scheme 标签。
@@ -1422,7 +1488,7 @@ nonisolated enum ProjectScanner {
         return "xcconfig / 外部配置"
     }
 
-    private static func matchProfiles(
+    static func matchProfiles(
         _ allProfiles: [ProvisioningProfileInfo],
         bundleID: String,
         developmentTeam: String
@@ -1527,7 +1593,31 @@ nonisolated enum ProjectScanner {
         var targets: [String] = []
     }
 
-    private static func fetchXcodeList(projectPath: String?, workspacePath: String?) async -> XcodeListOutput {
+    private static func fetchXcodeList(
+        projectPath: String?,
+        workspacePath: String?,
+        associatedProjectPath: String? = nil,
+        developerDir: String = "",
+        xcodeVersionBanner: String = "",
+        bypassCache: Bool = false
+    ) async -> XcodeListOutput {
+        guard projectPath != nil || workspacePath != nil else { return XcodeListOutput() }
+
+        let cacheKey = ProjectScanCache.computeListDigest(
+            projectPath: projectPath ?? associatedProjectPath,
+            workspacePath: workspacePath,
+            developerDir: developerDir,
+            xcodeVersionBanner: xcodeVersionBanner
+        )
+        if !bypassCache, let cached = ProjectScanCache.shared.cachedList(forDigest: cacheKey) {
+            return XcodeListOutput(
+                name: cached.name,
+                schemes: cached.schemes,
+                configurations: cached.configurations,
+                targets: cached.targets
+            )
+        }
+
         var args = ["-list", "-json"]
         if let ws = workspacePath {
             args += ["-workspace", ws]
@@ -1539,28 +1629,43 @@ nonisolated enum ProjectScanner {
 
         // 工程列表尚无可用的 Scheme，Xcode 不接受 -derivedDataPath 与无 Scheme 的 -list 组合。
         args += ["-skipPackageUpdates", "-disableAutomaticPackageResolution"]
-        let res = await ShellRunner.inspect(executable: "/usr/bin/xcodebuild", arguments: args, timeout: .seconds(15))
+        let extraEnv: [String: String] = developerDir.isEmpty ? [:] : ["DEVELOPER_DIR": developerDir]
+        let res = await ShellRunner.inspect(executable: "/usr/bin/xcodebuild", arguments: args, extraEnv: extraEnv, timeout: .seconds(15))
         guard res.succeeded else { return XcodeListOutput(timedOut: res.exitCode == 124) }
         guard let data = res.stdout.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return XcodeListOutput()
         }
 
+        let output: XcodeListOutput
         if let wsDict = json["workspace"] as? [String: Any] {
-            return XcodeListOutput(
+            output = XcodeListOutput(
                 name: wsDict["name"] as? String,
                 schemes: wsDict["schemes"] as? [String] ?? []
             )
-        }
-        if let projDict = json["project"] as? [String: Any] {
-            return XcodeListOutput(
+        } else if let projDict = json["project"] as? [String: Any] {
+            output = XcodeListOutput(
                 name: projDict["name"] as? String,
                 schemes: projDict["schemes"] as? [String] ?? [],
                 configurations: projDict["configurations"] as? [String] ?? [],
                 targets: projDict["targets"] as? [String] ?? []
             )
+        } else {
+            output = XcodeListOutput()
         }
-        return XcodeListOutput()
+
+        if !output.timedOut && (!output.schemes.isEmpty || !output.targets.isEmpty || !output.configurations.isEmpty) {
+            ProjectScanCache.shared.storeList(
+                ProjectScanCache.CachedXcodeListEntry(
+                    name: output.name,
+                    schemes: output.schemes,
+                    configurations: output.configurations,
+                    targets: output.targets
+                ),
+                forDigest: cacheKey
+            )
+        }
+        return output
     }
 
     /// 纯函数：按 Target 分块解析 `xcodebuild -showBuildSettings` 输出，精准锁定主 Application Target 并分离所有 App Extension / Watch / AppClip Target
@@ -1682,12 +1787,37 @@ nonisolated enum ProjectScanner {
     }
 
     private static func fetchBuildSettings(
+        repoRootPath: String,
+        iosDirectory: String,
         workspacePath: String?,
         xcodeprojPath: String?,
         scheme: String,
         configuration: String,
-        preferredTargetName: String? = nil
+        preferredTargetName: String? = nil,
+        developerDir: String = "",
+        xcodeVersionBanner: String = "",
+        bypassCache: Bool = false
     ) async -> ParsedBuildSettingsResult {
+        let cacheKey = ProjectScanCache.computeBuildSettingsDigest(
+            repoRootPath: repoRootPath,
+            iosDirectory: iosDirectory,
+            projectPath: xcodeprojPath,
+            workspacePath: workspacePath,
+            scheme: scheme,
+            configuration: configuration,
+            developerDir: developerDir,
+            xcodeVersionBanner: xcodeVersionBanner
+        )
+        if !bypassCache, let cached = ProjectScanCache.shared.cachedSettings(forDigest: cacheKey) {
+            return ParsedBuildSettingsResult(
+                timedOut: false,
+                appTargetName: cached.appTargetName,
+                appSettings: cached.appSettings,
+                extensionTargets: cached.extensionTargets
+            )
+        }
+
+        let extraEnv: [String: String] = developerDir.isEmpty ? [:] : ["DEVELOPER_DIR": developerDir]
         func runQuery(useWorkspace: Bool) async -> ParsedBuildSettingsResult {
             var args = ["-showBuildSettings"]
             if useWorkspace, let ws = workspacePath {
@@ -1699,23 +1829,37 @@ nonisolated enum ProjectScanner {
             }
             args += ["-scheme", scheme, "-configuration", configuration]
             args += ["-skipPackageUpdates", "-disableAutomaticPackageResolution"]
-            let res = await ShellRunner.inspect(executable: "/usr/bin/xcodebuild", arguments: args, timeout: .seconds(20))
+            let res = await ShellRunner.inspect(executable: "/usr/bin/xcodebuild", arguments: args, extraEnv: extraEnv, timeout: .seconds(20))
             guard res.succeeded else { return ParsedBuildSettingsResult(timedOut: res.exitCode == 124) }
             return parseBuildSettingsOutput(res.stdout, preferredTargetName: preferredTargetName)
         }
 
+        let finalResult: ParsedBuildSettingsResult
         if workspacePath != nil {
             let wsResult = await runQuery(useWorkspace: true)
             if wsResult.timedOut || !wsResult.appSettings.isEmpty {
-                return wsResult
+                finalResult = wsResult
+            } else if xcodeprojPath != nil {
+                // 容错回退：若 .xcworkspace 因 Pods/Scheme 尚未同步导致读取为空，自动回退用 .xcodeproj 读取基础配置
+                finalResult = await runQuery(useWorkspace: false)
+            } else {
+                finalResult = wsResult
             }
-            // 容错回退：若 .xcworkspace 因 Pods/Scheme 尚未同步导致读取为空，自动回退用 .xcodeproj 读取基础配置
-            if xcodeprojPath != nil {
-                return await runQuery(useWorkspace: false)
-            }
-            return wsResult
+        } else {
+            finalResult = await runQuery(useWorkspace: false)
         }
-        return await runQuery(useWorkspace: false)
+
+        if !finalResult.timedOut && !finalResult.appSettings.isEmpty {
+            ProjectScanCache.shared.storeSettings(
+                ProjectScanCache.CachedBuildSettingsEntry(
+                    appTargetName: finalResult.appTargetName,
+                    appSettings: finalResult.appSettings,
+                    extensionTargets: finalResult.extensionTargets
+                ),
+                forDigest: cacheKey
+            )
+        }
+        return finalResult
     }
 
     private static func inspectGitRepository(at rootPath: String) async -> GitRepositoryInfo {
@@ -2318,44 +2462,98 @@ nonisolated enum ProjectScanner {
     }
 
     static func loadAllProvisioningProfiles() async -> [ProvisioningProfileInfo] {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let dirs = [
+        await loadAllProvisioningProfilesResult().items
+    }
+
+    /// 数据源级加载本地描述文件：严格区分「目录缺失」、「目录正常为空」、「部分解析失败」与「权限/全部损坏失败」。
+    static func loadAllProvisioningProfilesResult(
+        directories customDirectories: [String]? = nil
+    ) async -> SigningAssetLoadOutcome<ProvisioningProfileInfo> {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let dirs = customDirectories ?? [
             "\(home)/Library/Developer/Xcode/UserData/Provisioning Profiles",
             "\(home)/Library/MobileDevice/Provisioning Profiles"
         ]
 
         var files: [String] = []
+        var existingDirCount = 0
+        var directoryReadErrors: [String] = []
+
         for dir in dirs {
-            if let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) {
+            do {
+                let attrs = try fm.attributesOfItem(atPath: dir)
+                let fileType = attrs[.type] as? FileAttributeType
+                guard fileType == .typeDirectory else {
+                    directoryReadErrors.append("路径不是目录：\(URL(fileURLWithPath: dir).lastPathComponent)")
+                    continue
+                }
+                existingDirCount += 1
+                let entries = try fm.contentsOfDirectory(atPath: dir)
                 for entry in entries where entry.hasSuffix(".mobileprovision") {
                     files.append(URL(fileURLWithPath: dir).appendingPathComponent(entry).path)
                 }
+            } catch let nsErr as NSError where nsErr.domain == NSCocoaErrorDomain && nsErr.code == CocoaError.fileReadNoSuchFile.rawValue {
+                // 明确目录不存在才计为缺失；上级目录无权限等错误走 catch 分支计为失败
+                continue
+            } catch let nsErr as NSError where nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOENT) {
+                continue
+            } catch {
+                directoryReadErrors.append(error.localizedDescription)
             }
         }
-        guard !files.isEmpty else { return [] }
 
-        let parsedAll: [ProvisioningProfileInfo] = await withTaskGroup(of: ProvisioningProfileInfo?.self) { group in
+        if existingDirCount == 0 {
+            if let firstErr = directoryReadErrors.first {
+                return .failed(reason: "无法访问描述文件目录：\(firstErr)")
+            }
+            return .sourceMissing
+        }
+
+        if files.isEmpty {
+            if let firstErr = directoryReadErrors.first {
+                return .failed(reason: "读取描述文件目录失败：\(firstErr)")
+            }
+            return .loaded(items: [], partialFailures: 0)
+        }
+
+        let parseResults: [(path: String, info: ProvisioningProfileInfo?)] = await withTaskGroup(
+            of: (String, ProvisioningProfileInfo?).self
+        ) { group in
             for file in files {
                 group.addTask {
-                    await parseProvisioningProfile(at: file)
+                    let info = await parseProvisioningProfile(at: file)
+                    return (file, info)
                 }
             }
-            var collected: [ProvisioningProfileInfo] = []
+            var collected: [(String, ProvisioningProfileInfo?)] = []
+            collected.reserveCapacity(files.count)
             for await item in group {
-                if let info = item {
-                    collected.append(info)
-                }
+                collected.append(item)
             }
             return collected
         }
 
         var profiles: [ProvisioningProfileInfo] = []
         var seenUUIDs: Set<String> = []
-        for info in parsedAll where !seenUUIDs.contains(info.uuid) {
-            seenUUIDs.insert(info.uuid)
-            profiles.append(info)
+        var parseFailureCount = 0
+        for result in parseResults {
+            guard let info = result.info else {
+                parseFailureCount += 1
+                continue
+            }
+            if seenUUIDs.insert(info.uuid).inserted {
+                profiles.append(info)
+            }
         }
-        return profiles.sorted { ($0.expirationDate ?? .distantPast) > ($1.expirationDate ?? .distantPast) }
+
+        let totalFailures = parseFailureCount + directoryReadErrors.count
+        let sorted = profiles.sorted { ($0.expirationDate ?? .distantPast) > ($1.expirationDate ?? .distantPast) }
+        return SigningAssetLoadOutcome.normalized(
+            items: sorted,
+            partialFailures: totalFailures,
+            allFailedReason: "本机描述文件全部解析失败（共 \(parseFailureCount) 份损坏或不可读）"
+        )
     }
 
     private static func parseProvisioningProfile(at path: String) async -> ProvisioningProfileInfo? {
@@ -2368,15 +2566,22 @@ nonisolated enum ProjectScanner {
         }
 
         guard let plist = await decodeProvisioningProfilePlist(at: path),
-              let uuid = plist["UUID"] as? String else {
+              let rawUUID = plist["UUID"] as? String else {
+            return nil
+        }
+        let uuid = rawUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let teamIDs = (plist["TeamIdentifier"] as? [String] ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !uuid.isEmpty,
+              let expirationDate = plist["ExpirationDate"] as? Date,
+              let primaryTeamID = teamIDs.first else {
             return nil
         }
 
         let name = plist["Name"] as? String ?? uuid
-        let teamIDs = plist["TeamIdentifier"] as? [String] ?? []
         let teamName = plist["TeamName"] as? String ?? ""
         let creationDate = plist["CreationDate"] as? Date
-        let expirationDate = plist["ExpirationDate"] as? Date
         let entitlements = plist["Entitlements"] as? [String: Any] ?? [:]
         let appID = entitlements["application-identifier"] as? String ?? ""
         let getTaskAllow = entitlements["get-task-allow"] as? Bool ?? false
@@ -2395,7 +2600,7 @@ nonisolated enum ProjectScanner {
         let info = ProvisioningProfileInfo(
             uuid: uuid,
             name: name,
-            teamID: teamIDs.first ?? "",
+            teamID: primaryTeamID,
             teamName: teamName,
             appIDPattern: appID,
             creationDate: creationDate,
@@ -2412,52 +2617,150 @@ nonisolated enum ProjectScanner {
     }
 
     static func loadSigningIdentities() async -> [SigningIdentityInfo] {
-        let res = await ShellRunner.run(executable: "/usr/bin/security", arguments: ["find-identity", "-v", "-p", "codesigning"])
-        guard res.succeeded else { return [] }
+        await loadSigningIdentitiesResult().items
+    }
+
+    /// 纯函数解析 `security find-identity -v -p codesigning` 标准输出（便于离线测试各类格式与残缺输出）。
+    static func parseSigningIdentitiesOutput(_ stdout: String) -> SigningAssetLoadOutcome<SigningIdentityInfo> {
         let regex = try? NSRegularExpression(pattern: #"\d+\)\s+([A-F0-9]{40})\s+"([^"]+)""#)
+        let countRegex = try? NSRegularExpression(pattern: #"(\d+)\s+valid identit(?:y|ies) found"#)
         var items: [SigningIdentityInfo] = []
-        for line in res.stdout.split(separator: "\n") {
+        var reportedValidCount: Int? = nil
+
+        for line in stdout.split(separator: "\n") {
             let str = String(line)
             let range = NSRange(str.startIndex..., in: str)
             if let match = regex?.firstMatch(in: str, options: [], range: range),
                let r1 = Range(match.range(at: 1), in: str),
                let r2 = Range(match.range(at: 2), in: str) {
                 items.append(SigningIdentityInfo(sha1: String(str[r1]), name: String(str[r2])))
+            } else if let cMatch = countRegex?.firstMatch(in: str, options: [], range: range),
+                      let cr = Range(cMatch.range(at: 1), in: str),
+                      let parsed = Int(str[cr]) {
+                reportedValidCount = parsed
             }
         }
-        return items
+
+        guard let expected = reportedValidCount else {
+            return .failed(reason: "钥匙串证书输出缺少汇总计数行，格式无法确认")
+        }
+        if expected == 0 && items.isEmpty {
+            return .loaded(items: [], partialFailures: 0)
+        }
+        if expected != items.count {
+            let diff = abs(expected - items.count)
+            return SigningAssetLoadOutcome.normalized(
+                items: items,
+                partialFailures: diff,
+                allFailedReason: "钥匙串证书输出计数（\(expected)）与已解析数量（\(items.count)）不一致"
+            )
+        }
+        return .loaded(items: items, partialFailures: 0)
+    }
+
+    /// 数据源级加载钥匙串代码签名证书：严格区分「命令失败/超时/输出损坏」与「钥匙串正常无有效证书」。
+    static func loadSigningIdentitiesResult() async -> SigningAssetLoadOutcome<SigningIdentityInfo> {
+        let res = await ShellRunner.inspect(
+            executable: "/usr/bin/security",
+            arguments: ["find-identity", "-v", "-p", "codesigning"],
+            timeout: .seconds(15)
+        )
+        if res.exitCode == 124 {
+            return .failed(reason: "读取本机钥匙串签名证书超时")
+        }
+        if res.exitCode == 130 {
+            return .failed(reason: "读取本机钥匙串签名证书已取消")
+        }
+        guard res.succeeded else {
+            let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failed(reason: detail.isEmpty ? "security find-identity 执行失败（退出码 \(res.exitCode)）" : "读取钥匙串证书失败：\(detail)")
+        }
+        return parseSigningIdentitiesOutput(res.stdout)
     }
 
     /// 读取本机 Xcode 已登录的 Apple 开发者账号团队列表（用于精准判断 Automatic 云端自动托管签名能力）
     static func loadXcodeDeveloperTeams() -> [XcodeDeveloperTeamInfo] {
-        let plistPath = FileManager.default.homeDirectoryForCurrentUser
+        loadXcodeDeveloperTeamsResult().items
+    }
+
+    /// 数据源级加载 Xcode 开发者账号团队：严格区分「偏好文件明确不存在（未配置）」、「权限/读取/plist 损坏失败」与「部分条目异常」。
+    static func loadXcodeDeveloperTeamsResult(
+        plistPath customPlistPath: String? = nil
+    ) -> SigningAssetLoadOutcome<XcodeDeveloperTeamInfo> {
+        let fm = FileManager.default
+        let plistPath = customPlistPath ?? fm.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Preferences/com.apple.dt.Xcode.plist").path
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
-              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-            return []
+        let data: Data
+        do {
+            data = try Data(contentsOf: URL(fileURLWithPath: plistPath))
+        } catch let nsErr as NSError where nsErr.domain == NSCocoaErrorDomain && nsErr.code == CocoaError.fileReadNoSuchFile.rawValue {
+            return .sourceMissing
+        } catch let nsErr as NSError where nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOENT) {
+            return .sourceMissing
+        } catch {
+            return .failed(reason: "无法读取 Xcode 开发者账号偏好文件：\(error.localizedDescription)")
         }
 
-        var teamsByID: [String: XcodeDeveloperTeamInfo] = [:]
-        let sources = [
-            plist["IDEProvisioningTeamByIdentifier"] as? [String: Any],
-            plist["IDEProvisioningTeams"] as? [String: Any]
+        let plistObj: Any
+        do {
+            plistObj = try PropertyListSerialization.propertyList(from: data, format: nil)
+        } catch {
+            return .failed(reason: "Xcode 开发者账号偏好文件解析失败：\(error.localizedDescription)")
+        }
+        guard let plist = plistObj as? [String: Any] else {
+            return .failed(reason: "Xcode 开发者账号偏好文件结构无效")
+        }
+
+        var teamsByID: [String: (info: XcodeDeveloperTeamInfo, verifiedEligibility: Bool)] = [:]
+        var malformedCount = 0
+        let rawSources: [Any?] = [
+            plist["IDEProvisioningTeamByIdentifier"],
+            plist["IDEProvisioningTeams"]
         ]
 
-        for source in sources {
-            guard let dict = source else { continue }
+        for rawSource in rawSources {
+            guard let rawSource else { continue }
+            guard let dict = rawSource as? [String: Any] else {
+                malformedCount += 1
+                continue
+            }
             for (_, value) in dict {
-                guard let teamArray = value as? [[String: Any]] else { continue }
+                guard let teamArray = value as? [[String: Any]] else {
+                    malformedCount += 1
+                    continue
+                }
                 for item in teamArray {
-                    guard let teamID = item["teamID"] as? String, !teamID.isEmpty else { continue }
+                    guard let teamID = item["teamID"] as? String, !teamID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        malformedCount += 1
+                        continue
+                    }
                     let teamName = (item["teamName"] as? String) ?? teamID
                     let teamType = (item["teamType"] as? String) ?? ""
+                    let lowerType = teamType.lowercased()
                     let isFree: Bool
+                    let verifiedEligibility: Bool
                     if let b = item["isFreeProvisioningTeam"] as? Bool {
                         isFree = b
+                        verifiedEligibility = true
                     } else if let n = item["isFreeProvisioningTeam"] as? NSNumber {
                         isFree = n.boolValue
+                        verifiedEligibility = true
+                    } else if !lowerType.isEmpty {
+                        if lowerType.contains("personal") || lowerType.contains("free") {
+                            isFree = true
+                            verifiedEligibility = true
+                        } else if lowerType.contains("company") || lowerType.contains("organization") || lowerType.contains("enterprise") || lowerType.contains("individual") || lowerType.contains("in-house") {
+                            isFree = false
+                            verifiedEligibility = true
+                        } else {
+                            // 未知团队类型不误判为付费，按未验证保守处理
+                            isFree = true
+                            verifiedEligibility = false
+                        }
                     } else {
-                        isFree = teamType.lowercased().contains("personal")
+                        // 同时缺少免费标记与团队类型：严禁误判为付费账号
+                        isFree = true
+                        verifiedEligibility = false
                     }
                     let info = XcodeDeveloperTeamInfo(
                         teamID: teamID,
@@ -2465,18 +2768,23 @@ nonisolated enum ProjectScanner {
                         teamType: teamType,
                         isFreeProvisioningTeam: isFree
                     )
-                    // 优先保留付费团队记录
                     if let existing = teamsByID[teamID] {
-                        if existing.isFreeProvisioningTeam && !info.isFreeProvisioningTeam {
-                            teamsByID[teamID] = info
+                        // 仅允许已验证的付费记录覆盖旧记录，绝不让未验证记录覆盖已验证记录
+                        if verifiedEligibility && (!existing.verifiedEligibility || (existing.info.isFreeProvisioningTeam && !info.isFreeProvisioningTeam)) {
+                            teamsByID[teamID] = (info, true)
                         }
                     } else {
-                        teamsByID[teamID] = info
+                        teamsByID[teamID] = (info, verifiedEligibility)
                     }
                 }
             }
         }
-        return Array(teamsByID.values).sorted { $0.teamName < $1.teamName }
+        let sorted = teamsByID.values.map(\.info).sorted { $0.teamName < $1.teamName }
+        return SigningAssetLoadOutcome.normalized(
+            items: sorted,
+            partialFailures: malformedCount,
+            allFailedReason: "Xcode 开发者团队条目全部解析失败"
+        )
     }
 
     // MARK: - Crash SDK 与 dSYM 工具自动探测
@@ -2603,7 +2911,7 @@ nonisolated enum ProjectScanner {
         return nil
     }
 
-    private static func computePackagingAvailability(
+    static func computePackagingAvailability(
         configurations: [String],
         codeSignStyle: String,
         developmentTeam: String,

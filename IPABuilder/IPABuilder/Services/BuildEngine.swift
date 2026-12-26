@@ -5,6 +5,7 @@ nonisolated struct BuildEngineCallbacks: Sendable {
     var onProgress: @Sendable (Double) -> Void
     var onLog: @Sendable (BuildLogLevel, String) -> Void
     var onStageTimings: (@Sendable ([BuildStageTiming]) -> Void)? = nil
+    var onPromoteLegacyDerivedData: (@Sendable () -> Void)? = nil
 }
 
 nonisolated enum BuildEngine {
@@ -55,6 +56,9 @@ nonisolated enum BuildEngine {
     ) async -> BuildRecord {
         let startedAt = Date()
         var effectiveBuildNumber = request.buildNumber
+        var didTriggerCleanInRun = request.cleanBeforeBuild
+        let effectiveDeveloperDir = request.customDeveloperDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isArchiveReexportRun = !(request.existingArchivePath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let collectedErrors = ErrorCollector()
         let logSnippetCollector = SnippetCollector()
         let stageTracker = StageTimingTracker()
@@ -68,7 +72,8 @@ nonisolated enum BuildEngine {
             },
             onProgress: rawCallbacks.onProgress,
             onLog: rawCallbacks.onLog,
-            onStageTimings: rawCallbacks.onStageTimings
+            onStageTimings: rawCallbacks.onStageTimings,
+            onPromoteLegacyDerivedData: rawCallbacks.onPromoteLegacyDerivedData
         )
 
         let emit: @Sendable (BuildLogLevel, String) -> Void = { level, text in
@@ -142,7 +147,10 @@ nonisolated enum BuildEngine {
                 dartSymbolsPath: dartSymbolsPath,
                 environmentTag: request.environmentTag,
                 iconBadged: iconBadged,
-                retainedArchivePath: retainedArchivePath
+                retainedArchivePath: retainedArchivePath,
+                usedCleanBuild: didTriggerCleanInRun,
+                developerDirUsed: effectiveDeveloperDir,
+                isArchiveReexport: isArchiveReexportRun
             )
         }
 
@@ -274,6 +282,7 @@ nonisolated enum BuildEngine {
                 }
                 if podRes.succeeded {
                     didRepairPods = true
+                    didTriggerCleanInRun = true
                     emit(.success, "✅ CocoaPods 依赖修复完成")
                 } else {
                     emit(.error, "❌ pod install 执行失败 (exit=\(podRes.exitCode))")
@@ -368,18 +377,74 @@ nonisolated enum BuildEngine {
             emit(.success, "✅ 打包前自定义脚本执行完成")
         }
 
-        // 可选：打包前单元测试质量门禁
+        // 准备持久化隔离 DerivedData 与独立 SourcePackages 租约锁（绝不触碰或清理 Xcode 共享 DerivedData）
+        let containerForCache = request.workspacePath ?? request.xcodeprojPath ?? request.iosProjectDirectory
+        let toolchainTag = request.customDeveloperDir.isEmpty ? "default-xcode" : request.customDeveloperDir
+        let persistentDDURL = BuildCacheManager.derivedDataPartitionURL(
+            projectID: request.projectID,
+            containerPath: containerForCache,
+            toolchainIdentifier: toolchainTag,
+            platform: "iphoneos",
+            cacheRoot: request.cacheRootOverride
+        )
+        let persistentSPMURL = BuildCacheManager.sourcePackagesDirectoryURL(
+            projectID: request.projectID,
+            cacheRoot: request.cacheRootOverride
+        )
+
+        var activeDDLease: BuildCacheLease? = nil
+        var activeSPMLease: BuildCacheLease? = nil
+        var activeDerivedDataPath: String? = nil
+        var activeSPMCachePath: String? = nil
+        defer {
+            activeDDLease?.release()
+            activeSPMLease?.release()
+        }
+
+        if request.derivedDataPolicy == .persistentIsolated {
+            if let lease = BuildCacheManager.acquireDerivedDataLease(at: persistentDDURL) {
+                activeDDLease = lease
+                activeDerivedDataPath = persistentDDURL.path
+                emit(.info, "🗂️ 已启用持久化隔离构建缓存分区（与 Xcode IDE 零锁冲突）")
+            } else {
+                // 另一构建进程正在使用该分区：严禁自动删缓存，改用一次性临时目录兜底
+                let fallbackDD = workTempDir.appendingPathComponent("LeaseBusyDerivedData").path
+                activeDerivedDataPath = fallbackDD
+                emit(.warning, "⚠️ 持久化隔离构建缓存分区正被其他构建进程占用，本次自动改用临时隔离目录（不会删除现有缓存）")
+            }
+        }
+
+        if request.derivedDataPolicy == .persistentIsolated || request.useIsolatedSPMCache {
+            if let spmLease = BuildCacheManager.acquireSourcePackagesLease(at: persistentSPMURL) {
+                activeSPMLease = spmLease
+                activeSPMCachePath = persistentSPMURL.path
+                emit(.info, "📦 已启用独立持久化 SwiftPM 包缓存（Clean 不清除已拉取依赖）")
+            } else {
+                let fallbackSPM = workTempDir.appendingPathComponent("IsolatedSPM").path
+                activeSPMCachePath = fallbackSPM
+                emit(.warning, "⚠️ 持久化 SwiftPM 缓存正被其他进程占用，本次临时使用独立目录")
+            }
+        }
+
+        // 可选：打包前单元测试编译校验（build-for-testing，仅编译测试目标不执行断言）
         if request.runUnitTestsBeforeBuild {
-            callbacks.onStageChange(.prepare, "正在运行打包前单元测试质量门禁...")
+            callbacks.onStageChange(.prepare, "正在运行打包前单元测试编译校验（build-for-testing）...")
             var testArgs: [String] = []
             if let ws = request.workspacePath, !ws.isEmpty {
                 testArgs += ["-workspace", ws]
             } else if let proj = request.xcodeprojPath, !proj.isEmpty {
                 testArgs += ["-project", proj]
             }
-            testArgs += ["-scheme", request.scheme, "-destination", "generic/platform=iOS Simulator", "build-for-testing"]
+            testArgs += ["-scheme", request.scheme, "-destination", "generic/platform=iOS Simulator"]
+            if let ddPath = activeDerivedDataPath {
+                testArgs += ["-derivedDataPath", ddPath]
+            }
+            if let spmPath = activeSPMCachePath {
+                testArgs += ["-clonedSourcePackagesDirPath", spmPath]
+            }
+            testArgs.append("build-for-testing")
             emit(.command, "$ xcodebuild \(testArgs.joined(separator: " "))")
-            let testRes = await ShellRunner.stream(
+            var testRes = await ShellRunner.stream(
                 executable: "/usr/bin/xcodebuild",
                 arguments: testArgs,
                 workingDirectory: request.iosProjectDirectory,
@@ -388,14 +453,39 @@ nonisolated enum BuildEngine {
             ) { line, isErr in
                 emit(classifyXcodebuildLine(line, isStdErr: isErr), "[test] \(line)")
             }
+
+            // 老工程或非隔离态若在 build-for-testing 先撞 Xcode DerivedData 锁，一次性临时隔离重试，避免未到 archive 即失败
+            if !cancellationBox.isCancelled && !testRes.succeeded
+                && !testArgs.contains("-derivedDataPath")
+                && BuildCacheManager.isConfirmedDerivedDataLockConflict(output: testRes.combinedOutput) {
+                let tempTestDD = workTempDir.appendingPathComponent("IsolatedTestDerivedData").path
+                var retryTestArgs = testArgs
+                if let actionIdx = retryTestArgs.lastIndex(of: "build-for-testing") {
+                    retryTestArgs.insert(contentsOf: ["-derivedDataPath", tempTestDD], at: actionIdx)
+                } else {
+                    retryTestArgs += ["-derivedDataPath", tempTestDD]
+                }
+                emit(.warning, "⚠️ 单元测试编译校验检测到 Xcode DerivedData 占锁，正在以临时隔离目录重试一次...")
+                emit(.command, "$ xcodebuild \(retryTestArgs.joined(separator: " "))")
+                testRes = await ShellRunner.stream(
+                    executable: "/usr/bin/xcodebuild",
+                    arguments: retryTestArgs,
+                    workingDirectory: request.iosProjectDirectory,
+                    extraEnv: buildEnv,
+                    cancellationBox: cancellationBox
+                ) { line, isErr in
+                    emit(classifyXcodebuildLine(line, isStdErr: isErr), "[test] \(line)")
+                }
+            }
+
             if cancellationBox.isCancelled {
-                return finishRecord(status: .cancelled, errorSummary: "在单元测试门禁阶段被取消")
+                return finishRecord(status: .cancelled, errorSummary: "在单元测试编译校验阶段被取消")
             }
             if !testRes.succeeded {
                 emit(.error, "❌ 打包前单元测试编译校验未通过，已按质量门禁阻断发版")
-                return finishRecord(status: .failed, errorSummary: "打包前单元测试门禁未通过")
+                return finishRecord(status: .failed, errorSummary: "打包前单元测试编译校验未通过")
             }
-            emit(.success, "✅ 单元测试门禁校验通过")
+            emit(.success, "✅ 单元测试编译校验通过（仅编译测试目标，不执行断言）")
         }
 
         // MARK: - Stage 2: 编译归档 (xcodebuild archive) 或复用已有 .xcarchive 免编译极速再导出
@@ -457,10 +547,23 @@ nonisolated enum BuildEngine {
                 archiveArgs.append("ENABLE_USER_SCRIPT_SANDBOXING=NO")
                 emit(.info, "🛡️ 已临时注入 ENABLE_USER_SCRIPT_SANDBOXING=NO（零源码修改，绕过脚本沙盒拦截）")
             }
-            if request.useIsolatedSPMCache {
-                let spmCacheDir = workTempDir.appendingPathComponent("IsolatedSPM").path
-                archiveArgs += ["-clonedSourcePackagesDirPath", spmCacheDir]
-                emit(.info, "📦 已启用隔离 SwiftPM 包缓存目录，规避与 Xcode IDE 的依赖锁冲突")
+            if let ddPath = activeDerivedDataPath, !archiveArgs.contains("-derivedDataPath") {
+                archiveArgs += ["-derivedDataPath", ddPath]
+            }
+            var usedOfflinePackageResolution = false
+            if let spmPath = activeSPMCachePath, !archiveArgs.contains("-clonedSourcePackagesDirPath") {
+                archiveArgs += ["-clonedSourcePackagesDirPath", spmPath]
+                if activeSPMLease != nil,
+                   BuildCacheManager.canUseOfflinePackageResolution(
+                       iosDirectory: request.iosProjectDirectory,
+                       xcodeprojPath: request.xcodeprojPath,
+                       workspacePath: request.workspacePath,
+                       sourcePackagesDir: persistentSPMURL
+                   ) {
+                    archiveArgs.append("-disableAutomaticPackageResolution")
+                    usedOfflinePackageResolution = true
+                    emit(.info, "⚡ SwiftPM 锁文件与本地检出完备，已启用免重复联网解析加速")
+                }
             }
 
             // 签名模式参数注入：支持无 Apple 账号登录的手动证书与描述文件签名（并安全兼容含 App Extensions 的多 Target 工程）
@@ -531,26 +634,18 @@ nonisolated enum BuildEngine {
                 emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
             }
 
-            // 自愈容错：若与正在打开的 Xcode IDE 发生 DerivedData 锁冲突，自动使用隔离 DerivedData 目录重试一次
-            if !cancellationBox.isCancelled && !archiveRes.succeeded {
+            // 受控自愈容错：
+            // 1) 若启用了 -disableAutomaticPackageResolution 但包依赖发生变动失败，自动撤掉该参数补跑一次（绝不修改源码锁文件）；
+            if !cancellationBox.isCancelled && !archiveRes.succeeded && usedOfflinePackageResolution {
                 let lowerOut = archiveRes.combinedOutput.lowercased()
-                let isDerivedDataConflict = lowerOut.contains("database is locked")
-                    || lowerOut.contains("invalid reuse after initialization failure")
-                    || lowerOut.contains("build.db")
-                if isDerivedDataConflict && !archiveArgs.contains("-derivedDataPath") {
-                    let isolatedDD = workTempDir.appendingPathComponent("IsolatedDerivedData").path
-                    var retryArgs = archiveArgs
-                    if let archiveIdx = retryArgs.lastIndex(of: "archive") {
-                        retryArgs.insert(contentsOf: ["-derivedDataPath", isolatedDD], at: archiveIdx)
-                    } else {
-                        retryArgs += ["-derivedDataPath", isolatedDD]
-                    }
-                    callbacks.onStageChange(.archive, "检测到 DerivedData 占用，已自动切换隔离目录重试编译...")
-                    emit(.warning, "⚠️ 检测到 Xcode IDE 正在占用共享 DerivedData，自动切换至隔离目录重试编译...")
-                    emit(.command, "$ xcodebuild \(retryArgs.joined(separator: " "))")
+                if lowerOut.contains("package") || lowerOut.contains("resolved") || lowerOut.contains("checkout") {
+                    let onlineArgs = archiveArgs.filter { $0 != "-disableAutomaticPackageResolution" }
+                    archiveArgs = onlineArgs
+                    emit(.warning, "⚠️ 本地 SwiftPM 离线校验未命中，正在允许自动依赖解析重试一次...")
+                    emit(.command, "$ xcodebuild \(onlineArgs.joined(separator: " "))")
                     archiveRes = await ShellRunner.stream(
                         executable: "/usr/bin/xcodebuild",
-                        arguments: retryArgs,
+                        arguments: onlineArgs,
                         workingDirectory: request.iosProjectDirectory,
                         extraEnv: buildEnv,
                         cancellationBox: cancellationBox
@@ -558,6 +653,53 @@ nonisolated enum BuildEngine {
                         progressTracker.observe(line: line)
                         emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
                     }
+                }
+            }
+
+            // 2) 严格 DerivedData 锁冲突重试（仅重跑 archive 最多 1 次，绝不重跑 Pre-Build Hook / Build 自增 / Pods / 分发）：
+            //    - `.legacyUnset`：用持久化隔离分区重试，成功后通知升级记忆为 `.persistentIsolated`；
+            //    - `.explicitlyDisabled`：仅用一次性临时隔离目录兜底，绝不改写用户显式关闭策略；
+            //    - `.persistentIsolated`：已处于隔离模式则绝不自动删缓存。
+            if !cancellationBox.isCancelled && !archiveRes.succeeded
+                && !archiveArgs.contains("-derivedDataPath")
+                && BuildCacheManager.isConfirmedDerivedDataLockConflict(output: archiveRes.combinedOutput) {
+                let shouldPromoteLegacy: Bool
+                let retryDDPath: String
+                if request.derivedDataPolicy == .legacyUnset,
+                   let promotedLease = BuildCacheManager.acquireDerivedDataLease(at: persistentDDURL) {
+                    activeDDLease = promotedLease
+                    retryDDPath = persistentDDURL.path
+                    shouldPromoteLegacy = true
+                } else {
+                    retryDDPath = workTempDir.appendingPathComponent("IsolatedDerivedData").path
+                    shouldPromoteLegacy = false
+                }
+                var retryArgs = archiveArgs
+                let insertIdx = retryArgs.firstIndex(where: { $0 == "clean" || $0 == "archive" }) ?? retryArgs.endIndex
+                retryArgs.insert(contentsOf: ["-derivedDataPath", retryDDPath], at: insertIdx)
+                if activeSPMLease == nil,
+                   request.derivedDataPolicy == .legacyUnset,
+                   let spmLease = BuildCacheManager.acquireSourcePackagesLease(at: persistentSPMURL),
+                   !retryArgs.contains("-clonedSourcePackagesDirPath") {
+                    activeSPMLease = spmLease
+                    let spmInsertIdx = retryArgs.firstIndex(where: { $0 == "clean" || $0 == "archive" }) ?? retryArgs.endIndex
+                    retryArgs.insert(contentsOf: ["-clonedSourcePackagesDirPath", persistentSPMURL.path], at: spmInsertIdx)
+                }
+                callbacks.onStageChange(.archive, "检测到 Xcode DerivedData 占锁，已自动切换隔离目录重试编译...")
+                emit(.warning, "⚠️ 检测到 Xcode IDE 正在占用共享 DerivedData，自动切换至隔离目录重试 archive（不重跑前置脚本与版本号自增）...")
+                emit(.command, "$ xcodebuild \(retryArgs.joined(separator: " "))")
+                archiveRes = await ShellRunner.stream(
+                    executable: "/usr/bin/xcodebuild",
+                    arguments: retryArgs,
+                    workingDirectory: request.iosProjectDirectory,
+                    extraEnv: buildEnv,
+                    cancellationBox: cancellationBox
+                ) { line, isErr in
+                    progressTracker.observe(line: line)
+                    emit(classifyXcodebuildLine(line, isStdErr: isErr), line)
+                }
+                if archiveRes.succeeded && shouldPromoteLegacy {
+                    callbacks.onPromoteLegacyDerivedData?()
                 }
             }
 
@@ -573,6 +715,15 @@ nonisolated enum BuildEngine {
                 emit(.error, "❌ Archive 编译归档失败：\(summary)")
                 return finishRecord(status: .failed, errorSummary: summary, timingTopTasks: timingTopTasks)
             }
+            if activeSPMLease != nil {
+                BuildCacheManager.recordSuccessfulPackageResolution(
+                    iosDirectory: request.iosProjectDirectory,
+                    xcodeprojPath: request.xcodeprojPath,
+                    workspacePath: request.workspacePath,
+                    sourcePackagesDir: persistentSPMURL
+                )
+            }
+            _ = BuildCacheManager.evictLRUIfExceeding(cacheRoot: request.cacheRootOverride)
             callbacks.onProgress(0.66)
             emit(.success, "✅ Archive 编译归档成功")
         }

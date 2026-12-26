@@ -265,8 +265,15 @@ nonisolated struct ProvisioningProfileInfo: Identifiable, Codable, Sendable, Has
     }
 
     var isExpired: Bool {
-        guard let exp = expirationDate else { return false }
+        guard let exp = expirationDate else { return true }
         return exp < Date()
+    }
+
+    /// 持久化用的轻量摘要副本：移除大体积 UDID 白名单数组（保留设备总数与全部元数据），运行时由全局本地描述文件自动回填完整 UDID。
+    var withoutUDIDs: ProvisioningProfileInfo {
+        var copy = self
+        copy.provisionedDeviceUDIDs = []
+        return copy
     }
 
     var daysUntilExpiration: Int? {
@@ -772,6 +779,57 @@ nonisolated struct ProjectScanResult: Codable, Sendable, Hashable {
         debugInformationFormat = try c.decodeIfPresent(String.self, forKey: .debugInformationFormat) ?? ""
     }
 
+    /// 持久化编码时剔除全机共享的描述文件、证书与团队全量副本，避免多工程在 state.json 中重复膨胀；
+    /// 运行时由 AppStore 统一按代次从全局签名资产快照原子回填，init(from:) 保持对旧版字段 100% 兼容。
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(scannedAt, forKey: .scannedAt)
+        try c.encode(projectRootPath, forKey: .projectRootPath)
+        try c.encode(iosProjectDirectory, forKey: .iosProjectDirectory)
+        try c.encodeIfPresent(workspacePath, forKey: .workspacePath)
+        try c.encodeIfPresent(xcodeprojPath, forKey: .xcodeprojPath)
+        try c.encode(projectName, forKey: .projectName)
+        try c.encode(displayName, forKey: .displayName)
+        try c.encode(bundleIdentifier, forKey: .bundleIdentifier)
+        try c.encode(marketingVersion, forKey: .marketingVersion)
+        try c.encode(buildNumber, forKey: .buildNumber)
+        try c.encode(deploymentTarget, forKey: .deploymentTarget)
+        try c.encode(swiftVersion, forKey: .swiftVersion)
+        try c.encode(developmentTeam, forKey: .developmentTeam)
+        try c.encode(codeSignStyle, forKey: .codeSignStyle)
+        try c.encode(codeSignIdentity, forKey: .codeSignIdentity)
+        try c.encode(provisioningProfileSpecifier, forKey: .provisioningProfileSpecifier)
+        try c.encode(primarySchemes, forKey: .primarySchemes)
+        try c.encode(allSchemes, forKey: .allSchemes)
+        try c.encode(configurations, forKey: .configurations)
+        try c.encode(targets, forKey: .targets)
+        try c.encodeIfPresent(appIconPath, forKey: .appIconPath)
+        try c.encode(dependencyStatus, forKey: .dependencyStatus)
+        try c.encode(gitInfo, forKey: .gitInfo)
+        try c.encode(infoPlist, forKey: .infoPlist)
+        try c.encode(entitlements, forKey: .entitlements)
+        try c.encode(matchedProfiles.map(\.withoutUDIDs), forKey: .matchedProfiles)
+        try c.encodeIfPresent(matchedXcodeTeam, forKey: .matchedXcodeTeam)
+        try c.encode(discoveredP8Paths, forKey: .discoveredP8Paths)
+        try c.encode(availablePackagingTypes, forKey: .availablePackagingTypes)
+        try c.encode(readinessReport, forKey: .readinessReport)
+        try c.encode(diagnostics, forKey: .diagnostics)
+        try c.encode(activeScheme, forKey: .activeScheme)
+        try c.encode(activeConfiguration, forKey: .activeConfiguration)
+        try c.encode(appTargetName, forKey: .appTargetName)
+        try c.encode(extensionTargets, forKey: .extensionTargets)
+        try c.encode(availableContainers, forKey: .availableContainers)
+        try c.encode(usesGeneratedInfoPlist, forKey: .usesGeneratedInfoPlist)
+        try c.encode(versionStorageSource, forKey: .versionStorageSource)
+        try c.encodeIfPresent(projectGeneratorKind, forKey: .projectGeneratorKind)
+        try c.encode(supportedPlatforms, forKey: .supportedPlatforms)
+        try c.encode(sdkRoot, forKey: .sdkRoot)
+        try c.encode(detectedCrashSDKs, forKey: .detectedCrashSDKs)
+        try c.encodeIfPresent(discoveredGoogleServicePlistPath, forKey: .discoveredGoogleServicePlistPath)
+        try c.encodeIfPresent(discoveredFirebaseUploadSymbolsPath, forKey: .discoveredFirebaseUploadSymbolsPath)
+        try c.encode(debugInformationFormat, forKey: .debugInformationFormat)
+    }
+
     var effectiveDisplayName: String {
         if !displayName.isEmpty { return displayName }
         if !infoPlist.displayName.isEmpty { return infoPlist.displayName }
@@ -787,6 +845,92 @@ nonisolated struct ProjectScanResult: Codable, Sendable, Hashable {
         }
         return "未找到工程文件"
     }
+}
+
+// MARK: - 数据源级签名资产三态加载与聚合状态模型
+
+/// 单个本地签名数据源的确定性加载结果：严格区分「正常未配置空集」、「部分解析失败」与「读取/命令/全部解析失败」。
+nonisolated enum SigningAssetLoadOutcome<Item: Sendable>: Sendable {
+    case loaded(items: [Item], partialFailures: Int)
+    case sourceMissing
+    case failed(reason: String)
+
+    /// 规范化构造：当候选文件全部解析失败（items 为空且 partialFailures > 0）时强制归为 `.failed`，严禁视作合法空集。
+    static func normalized(items: [Item], partialFailures: Int, allFailedReason: String) -> Self {
+        if items.isEmpty && partialFailures > 0 {
+            return .failed(reason: allFailedReason)
+        }
+        return .loaded(items: items, partialFailures: max(0, partialFailures))
+    }
+
+    var items: [Item] {
+        switch self {
+        case .loaded(let items, _): return items
+        case .sourceMissing, .failed: return []
+        }
+    }
+
+    var partialFailures: Int {
+        switch self {
+        case .loaded(_, let count): return count
+        case .sourceMissing, .failed: return 0
+        }
+    }
+
+    var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+
+    var hasPartialFailures: Bool {
+        partialFailures > 0
+    }
+
+    /// 任一失败或存在部分解析失败均视为降级态（禁止据此自动替换或清空已有显式手动签名配置）。
+    var isDegraded: Bool {
+        isFailed || hasPartialFailures
+    }
+
+    var failureReason: String? {
+        switch self {
+        case .failed(let reason):
+            return reason
+        case .loaded(_, let count) where count > 0:
+            return "存在 \(count) 项签名资产解析失败"
+        default:
+            return nil
+        }
+    }
+}
+
+/// 全局签名资产的聚合加载状态（与单源 `SigningAssetLoadOutcome` 分离建模）。
+nonisolated enum SigningAssetsLoadState: Equatable, Sendable {
+    case unloaded
+    case loading
+    case ready
+    case degraded(String)
+
+    var isPending: Bool {
+        self == .unloaded || self == .loading
+    }
+
+    var isDegraded: Bool {
+        if case .degraded = self { return true }
+        return false
+    }
+}
+
+/// 一次全局签名资产刷新拉取到的三源原子快照。
+nonisolated struct SigningAssetLoadSnapshot: Sendable {
+    var profiles: SigningAssetLoadOutcome<ProvisioningProfileInfo>
+    var identities: SigningAssetLoadOutcome<SigningIdentityInfo>
+    var teams: SigningAssetLoadOutcome<XcodeDeveloperTeamInfo>
+
+    static let emptyMissing = SigningAssetLoadSnapshot(
+        profiles: .sourceMissing,
+        identities: .sourceMissing,
+        teams: .sourceMissing
+    )
 }
 
 /// 工程级快捷打包方案快照（一键切换日常测试包 / TestFlight 提审包等组合）
@@ -962,6 +1106,7 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
     var flutterObfuscate: Bool = false
     var runUnitTestsBeforeBuild: Bool = false
     var useIsolatedSPMCache: Bool = false
+    var derivedDataPolicy: BuildDerivedDataPolicy = .persistentIsolated
     var deepLinkTemplates: [ProjectDeepLinkTemplate] = []
     var preSubmissionChecklistIDs: [String] = []
 
@@ -972,6 +1117,10 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
     var injectDisableUserScriptSandboxing: Bool = false
     /// 抓包联调工作台「仅当前工程」自定义关注域名列表
     var customCaptureDomains: [String] = []
+    /// R3.1 编完即装 + 聚焦抓包（默认关闭，仅由用户按工程显式勾选；TestFlight 永远禁用）
+    var postBuildAutoInstallEnabled: Bool = false
+    var postBuildAutoInstallDeviceID: String = ""
+    var postBuildFocusNetworkCapture: Bool = false
 
     var displayTitle: String {
         lastScan?.effectiveDisplayName ?? URL(fileURLWithPath: rootPath).lastPathComponent
@@ -987,9 +1136,10 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         case selectedDistributionID, selectedDistributionIDs, selectedBotIDs, selectedEmailIDs, selectedDSYMUploadIDs, presets
         case isPinned, lastBuiltCommitHash
         case workbenchMode, environmentTag, buildIncrementStrategy, preferredXcodeDeveloperDir, iconBadge
-        case flutterFlavor, flutterDartDefineFile, flutterObfuscate, runUnitTestsBeforeBuild, useIsolatedSPMCache
+        case flutterFlavor, flutterDartDefineFile, flutterObfuscate, runUnitTestsBeforeBuild, useIsolatedSPMCache, derivedDataPolicy
         case deepLinkTemplates, preSubmissionChecklistIDs
         case retainLatestXCArchive, injectDisableUserScriptSandboxing, customCaptureDomains
+        case postBuildAutoInstallEnabled, postBuildAutoInstallDeviceID, postBuildFocusNetworkCapture
     }
 
     init(id: UUID = UUID(), rootPath: String, addedAt: Date = Date(), lastScan: ProjectScanResult? = nil) {
@@ -1050,11 +1200,15 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         flutterObfuscate = try c.decodeIfPresent(Bool.self, forKey: .flutterObfuscate) ?? false
         runUnitTestsBeforeBuild = try c.decodeIfPresent(Bool.self, forKey: .runUnitTestsBeforeBuild) ?? false
         useIsolatedSPMCache = try c.decodeIfPresent(Bool.self, forKey: .useIsolatedSPMCache) ?? false
+        derivedDataPolicy = try c.decodeIfPresent(BuildDerivedDataPolicy.self, forKey: .derivedDataPolicy) ?? .legacyUnset
         deepLinkTemplates = try c.decodeIfPresent([ProjectDeepLinkTemplate].self, forKey: .deepLinkTemplates) ?? []
         preSubmissionChecklistIDs = try c.decodeIfPresent([String].self, forKey: .preSubmissionChecklistIDs) ?? []
         retainLatestXCArchive = try c.decodeIfPresent(Bool.self, forKey: .retainLatestXCArchive) ?? false
         injectDisableUserScriptSandboxing = try c.decodeIfPresent(Bool.self, forKey: .injectDisableUserScriptSandboxing) ?? false
         customCaptureDomains = try c.decodeIfPresent([String].self, forKey: .customCaptureDomains) ?? []
+        postBuildAutoInstallEnabled = try c.decodeIfPresent(Bool.self, forKey: .postBuildAutoInstallEnabled) ?? false
+        postBuildAutoInstallDeviceID = try c.decodeIfPresent(String.self, forKey: .postBuildAutoInstallDeviceID) ?? ""
+        postBuildFocusNetworkCapture = try c.decodeIfPresent(Bool.self, forKey: .postBuildFocusNetworkCapture) ?? false
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1098,11 +1252,43 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
         try c.encode(flutterObfuscate, forKey: .flutterObfuscate)
         try c.encode(runUnitTestsBeforeBuild, forKey: .runUnitTestsBeforeBuild)
         try c.encode(useIsolatedSPMCache, forKey: .useIsolatedSPMCache)
+        try c.encode(derivedDataPolicy, forKey: .derivedDataPolicy)
         try c.encode(deepLinkTemplates, forKey: .deepLinkTemplates)
         try c.encode(preSubmissionChecklistIDs, forKey: .preSubmissionChecklistIDs)
         try c.encode(retainLatestXCArchive, forKey: .retainLatestXCArchive)
         try c.encode(injectDisableUserScriptSandboxing, forKey: .injectDisableUserScriptSandboxing)
         try c.encode(customCaptureDomains, forKey: .customCaptureDomains)
+        try c.encode(postBuildAutoInstallEnabled, forKey: .postBuildAutoInstallEnabled)
+        try c.encode(postBuildAutoInstallDeviceID, forKey: .postBuildAutoInstallDeviceID)
+        try c.encode(postBuildFocusNetworkCapture, forKey: .postBuildFocusNetworkCapture)
+    }
+}
+
+/// 工程级 DerivedData 隔离策略（三态全量向下兼容）：
+/// - `persistentIsolated`：新导入工程默认值，使用受管 `~/Library/Caches/IPABuilder/` 分区与独立 `SourcePackages` 租约，零 Xcode IDE 锁冲突；
+/// - `legacyUnset`：旧版升级默认沿用 Xcode 默认路径（避免老工程升级后首次冷编占盘），确认占锁重试成功后自动记忆为持久化隔离；
+/// - `explicitlyDisabled`：用户显式关闭，任何场景均尊重用户选择不自动转持久化。
+nonisolated enum BuildDerivedDataPolicy: String, Codable, CaseIterable, Identifiable, Sendable {
+    case persistentIsolated = "persistentIsolated"
+    case legacyUnset = "legacyUnset"
+    case explicitlyDisabled = "explicitlyDisabled"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .persistentIsolated: return "持久化隔离缓存（推荐）"
+        case .legacyUnset: return "沿用 Xcode 默认路径"
+        case .explicitlyDisabled: return "显式关闭隔离缓存"
+        }
+    }
+
+    var shortSubtitle: String {
+        switch self {
+        case .persistentIsolated: return "专属分区 + 独立 SwiftPM 缓存，与 Xcode IDE 零占锁冲突"
+        case .legacyUnset: return "沿用旧版默认路径；确认与 Xcode 撞锁重试成功后可自动切为持久化隔离"
+        case .explicitlyDisabled: return "尊重显式关闭设置，遇锁仅做一次性临时兜底且绝不自动改写策略"
+        }
     }
 }
 

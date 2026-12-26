@@ -833,15 +833,39 @@ private struct SidebarNavigationSection: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 3.5) {
-                Text("调试与质检")
-                    .font(AppFont.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 1)
+            let visibleToolTabs = WorkspaceTab.toolTabs.filter { store.isSidebarTabVisible($0) }
+            if !visibleToolTabs.isEmpty {
+                VStack(alignment: .leading, spacing: 3.5) {
+                    Text("调试与质检")
+                        .font(AppFont.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 1)
 
-                ForEach(WorkspaceTab.toolTabs) { tab in
-                    sidebarNavItem(tab: tab, isProjectScoped: false)
+                    ForEach(visibleToolTabs) { tab in
+                        let isTempVisible = store.hiddenSidebarTabs.contains(tab)
+                        sidebarNavItem(tab: tab, isProjectScoped: false)
+                            .contextMenu {
+                                if isTempVisible {
+                                    Button("保持在侧边栏显示") {
+                                        store.setSidebarTabHidden(tab, hidden: false)
+                                        store.showToast("已恢复侧边栏常驻显示「\(tab.title)」")
+                                    }
+                                } else {
+                                    Button("在侧边栏隐藏「\(tab.title)」") {
+                                        store.setSidebarTabHidden(tab, hidden: true)
+                                        store.showToast("已隐藏侧边栏项「\(tab.title)」（仍可通过 ⌘K 或快捷键直达）")
+                                    }
+                                }
+                                if !store.hiddenSidebarTabs.isEmpty {
+                                    Divider()
+                                    Button("恢复全部隐藏工具") {
+                                        store.restoreAllHiddenSidebarTabs()
+                                        store.showToast("已恢复全部侧边栏工具项")
+                                    }
+                                }
+                            }
+                    }
                 }
             }
 

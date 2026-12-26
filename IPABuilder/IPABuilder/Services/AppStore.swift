@@ -70,7 +70,7 @@ nonisolated struct NavigationRoute: Equatable, Hashable, Sendable {
     var projectID: UUID?
 }
 
-nonisolated private struct PersistedState: Codable, Sendable {
+nonisolated struct PersistedState: Codable, Sendable {
     var projects: [IOSProjectRecord] = []
     var distributionProfiles: [DistributionProfile] = []
     var botConfigs: [BotConfig] = []
@@ -86,14 +86,23 @@ nonisolated private struct PersistedState: Codable, Sendable {
     var showMenuBarExtra: Bool = true
     var networkMockRules: [NetworkMockRule] = []
     var networkMapRemoteRules: [NetworkMapRemoteRule] = []
+    var networkBreakpointRules: [NetworkBreakpointRule] = []
     var networkBypassDomains: [String] = []
     var networkPinnedDomains: [String] = []
     var networkMutedDomains: [String] = []
+    /// 用户主动在侧边栏隐藏的辅助工具页签 rawValue（仅允许隐藏 toolTabs，绝不禁用快捷键/⌘K 直达）
+    var hiddenSidebarTabRawValues: [String] = []
+    /// 显式标记本状态是否预期存在加密保险箱（`false` 表示已清空全部凭据，即使旧保险箱文件清理失败也不得误恢复；`nil` 为旧版兼容）
+    var expectsSecretsVault: Bool? = nil
+    /// 状态文件与加密保险箱的不可变配对版本号，用于跨代中断恢复时校验版本一致性
+    var secretsVaultRevision: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case projects, distributionProfiles, botConfigs, emailConfigs, dsymUploadConfigs, buildHistory, themeMode, accentPalette
         case backdropStyle, glassIntensity, customBackdropPath, animateBackdrop, showMenuBarExtra
-        case networkMockRules, networkMapRemoteRules, networkBypassDomains, networkPinnedDomains, networkMutedDomains
+        case networkMockRules, networkMapRemoteRules, networkBreakpointRules, networkBypassDomains, networkPinnedDomains, networkMutedDomains
+        case hiddenSidebarTabRawValues
+        case expectsSecretsVault, secretsVaultRevision
     }
 
     init(
@@ -112,9 +121,13 @@ nonisolated private struct PersistedState: Codable, Sendable {
         showMenuBarExtra: Bool = true,
         networkMockRules: [NetworkMockRule] = [],
         networkMapRemoteRules: [NetworkMapRemoteRule] = [],
+        networkBreakpointRules: [NetworkBreakpointRule] = [],
         networkBypassDomains: [String] = [],
         networkPinnedDomains: [String] = [],
-        networkMutedDomains: [String] = []
+        networkMutedDomains: [String] = [],
+        hiddenSidebarTabRawValues: [String] = [],
+        expectsSecretsVault: Bool? = nil,
+        secretsVaultRevision: String? = nil
     ) {
         self.projects = projects
         self.distributionProfiles = distributionProfiles
@@ -131,9 +144,13 @@ nonisolated private struct PersistedState: Codable, Sendable {
         self.showMenuBarExtra = showMenuBarExtra
         self.networkMockRules = networkMockRules
         self.networkMapRemoteRules = networkMapRemoteRules
+        self.networkBreakpointRules = networkBreakpointRules
         self.networkBypassDomains = networkBypassDomains
         self.networkPinnedDomains = networkPinnedDomains
         self.networkMutedDomains = networkMutedDomains
+        self.hiddenSidebarTabRawValues = hiddenSidebarTabRawValues
+        self.expectsSecretsVault = expectsSecretsVault
+        self.secretsVaultRevision = secretsVaultRevision
     }
 
     init(from decoder: Decoder) throws {
@@ -153,10 +170,20 @@ nonisolated private struct PersistedState: Codable, Sendable {
         showMenuBarExtra = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarExtra) ?? true
         networkMockRules = try c.decodeIfPresent([NetworkMockRule].self, forKey: .networkMockRules) ?? []
         networkMapRemoteRules = try c.decodeIfPresent([NetworkMapRemoteRule].self, forKey: .networkMapRemoteRules) ?? []
+        networkBreakpointRules = try c.decodeIfPresent([NetworkBreakpointRule].self, forKey: .networkBreakpointRules) ?? []
         networkBypassDomains = try c.decodeIfPresent([String].self, forKey: .networkBypassDomains) ?? []
         networkPinnedDomains = try c.decodeIfPresent([String].self, forKey: .networkPinnedDomains) ?? []
         networkMutedDomains = try c.decodeIfPresent([String].self, forKey: .networkMutedDomains) ?? []
+        hiddenSidebarTabRawValues = try c.decodeIfPresent([String].self, forKey: .hiddenSidebarTabRawValues) ?? []
+        expectsSecretsVault = try c.decodeIfPresent(Bool.self, forKey: .expectsSecretsVault)
+        secretsVaultRevision = try c.decodeIfPresent(String.self, forKey: .secretsVaultRevision)
     }
+}
+
+nonisolated struct PendingReexportRequest: Equatable, Sendable {
+    let projectID: UUID
+    let archivePath: String
+    let targetPackagingType: PackagingType
 }
 
 /// 一次历史快照对应的清理范围，确认时复核，避免删除预览后新增的产物。
@@ -232,13 +259,47 @@ final class AppStore {
     /// 网络抓包 Mock/环境映射规则与用户自定义直连绕过域名（仅存规则元数据，绝不落盘抓包流量）
     var networkMockRules: [NetworkMockRule] = []
     var networkMapRemoteRules: [NetworkMapRemoteRule] = []
+    var networkBreakpointRules: [NetworkBreakpointRule] = []
     var networkBypassDomains: [String] = []
     /// 置顶关注的抓包域名（跨会话持久化，按域名快速聚焦）
     var networkPinnedDomains: [String] = []
     /// 静音隐藏的抓包噪音域名（跨会话持久化，不影响实际联网）
     var networkMutedDomains: [String] = []
-    /// 拖入或选中的 .xcarchive 待免编译再导出路径
-    var pendingArchiveReexportPath: String? = nil
+    /// 侧边栏常驻隐藏的辅助工具页签集合（仅限 `WorkspaceTab.toolTabs`；当经快捷键/⌘K/前进后退激活时临时展示并高亮，离开后恢复隐藏）
+    var hiddenSidebarTabs: Set<WorkspaceTab> = []
+
+    func isSidebarTabVisible(_ tab: WorkspaceTab) -> Bool {
+        if !WorkspaceTab.toolTabs.contains(tab) { return true }
+        return !hiddenSidebarTabs.contains(tab) || selectedTab == tab
+    }
+
+    func setSidebarTabHidden(_ tab: WorkspaceTab, hidden: Bool) {
+        guard WorkspaceTab.toolTabs.contains(tab) else { return }
+        if hidden {
+            hiddenSidebarTabs.insert(tab)
+        } else {
+            hiddenSidebarTabs.remove(tab)
+        }
+        persist()
+    }
+
+    func restoreAllHiddenSidebarTabs() {
+        guard !hiddenSidebarTabs.isEmpty else { return }
+        hiddenSidebarTabs.removeAll()
+        persist()
+    }
+    /// 绑定工程、归档路径与目标打包类型的免编译再导出预占请求（防等待期并发重导串用）
+    var pendingReexportRequest: PendingReexportRequest? = nil
+    var pendingArchiveReexportPath: String? { pendingReexportRequest?.archivePath }
+
+    /// 统一构建发起互斥态：凡正在编译、检查 Git、等待签名门禁或已预占重导请求期间，一律禁止并发启动或改写重导配置
+    var isBuildLaunchBusy: Bool {
+        isBuilding
+            || isCheckingPreBuildGit
+            || isWaitingSigningGateForBuild
+            || isWaitingSigningGateForStartBuild
+            || pendingReexportRequest != nil
+    }
 
     @ObservationIgnored private var systemAppearanceObservation: NSKeyValueObservation?
     @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
@@ -297,9 +358,25 @@ final class AppStore {
     var activeQueueItemID: UUID? = nil
     var showBuildQueueSheet: Bool = false
 
+    typealias SigningAssetsLoader = @Sendable () async -> SigningAssetLoadSnapshot
+
     var localSigningIdentities: [SigningIdentityInfo] = []
     var localProvisioningProfiles: [ProvisioningProfileInfo] = []
+    var localXcodeDeveloperTeams: [XcodeDeveloperTeamInfo] = []
     var isLoadingSigningAssets: Bool = false
+    var signingAssetsLoadState: SigningAssetsLoadState = .unloaded
+    var lastProfilesOutcome: SigningAssetLoadOutcome<ProvisioningProfileInfo> = .sourceMissing
+    var lastIdentitiesOutcome: SigningAssetLoadOutcome<SigningIdentityInfo> = .sourceMissing
+    var lastTeamsOutcome: SigningAssetLoadOutcome<XcodeDeveloperTeamInfo> = .sourceMissing
+    var hasCompletedSigningAssetsLoad: Bool = false
+    @ObservationIgnored var signingAssetsLoader: SigningAssetsLoader = { .emptyMissing }
+    @ObservationIgnored var hasCustomSigningAssetsLoader: Bool = false
+    @ObservationIgnored var signingRefreshGeneration: UInt64 = 0
+    @ObservationIgnored var activeSigningRefreshTask: Task<Void, Never>? = nil
+    @ObservationIgnored var pendingSigningRefreshRequested: Bool = false
+    @ObservationIgnored var isWaitingSigningGateForBuild: Bool = false
+    @ObservationIgnored var isWaitingSigningGateForStartBuild: Bool = false
+    @ObservationIgnored var isWaitingSigningGateForQueue: Bool = false
 
     // 实时任务状态
     var scanningProjectIDs: Set<UUID> = []
@@ -343,6 +420,7 @@ final class AppStore {
         let profileCount: Int
         let identityCount: Int
         let teamCount: Int
+        let signingLoadState: SigningAssetsLoadState
     }
 
     private struct ReadinessEvalCacheKey: Equatable {
@@ -359,6 +437,43 @@ final class AppStore {
         let activeDistName: String
         let activeDistPlatform: DistributionPlatform?
         let inMemoryOnly: Bool
+        let signingLoadState: SigningAssetsLoadState
+        let profilesDegraded: Bool
+        let identitiesDegraded: Bool
+        let teamsDegraded: Bool
+    }
+
+    func invalidateSigningEvaluationCaches() {
+        packagingAvailCache.removeAll()
+        readinessCache.removeAll()
+    }
+
+    func makeCurrentPersistedState() -> PersistedState {
+        PersistedState(
+            projects: projects,
+            distributionProfiles: distributionProfiles,
+            botConfigs: botConfigs,
+            emailConfigs: emailConfigs,
+            dsymUploadConfigs: dsymUploadConfigs,
+            buildHistory: buildHistory,
+            themeMode: themeMode,
+            accentPalette: accentPalette,
+            backdropStyle: backdropStyle,
+            glassIntensity: glassIntensity,
+            customBackdropPath: customBackdropPath,
+            animateBackdrop: animateBackdrop,
+            showMenuBarExtra: showMenuBarExtra,
+            networkMockRules: networkMockRules,
+            networkMapRemoteRules: networkMapRemoteRules,
+            networkBreakpointRules: networkBreakpointRules,
+            networkBypassDomains: networkBypassDomains,
+            networkPinnedDomains: networkPinnedDomains,
+            networkMutedDomains: networkMutedDomains,
+            hiddenSidebarTabRawValues: hiddenSidebarTabs
+                .filter { WorkspaceTab.toolTabs.contains($0) }
+                .map(\.rawValue)
+                .sorted()
+        )
     }
     var changelogDraft: String = "" {
         didSet {
@@ -412,22 +527,64 @@ final class AppStore {
     var showCommandPalette: Bool = false
     var isGeneratingChangelog: Bool = false
 
-    private let storageURL: URL
-    private let vaultURL: URL
-    private let isCustomStorageDirectory: Bool
-    private let inMemoryOnly: Bool
+    let storageURL: URL
+    let vaultURL: URL
+    let isCustomStorageDirectory: Bool
+    let inMemoryOnly: Bool
     var allowsAutomaticDeviceDiscovery: Bool { !inMemoryOnly }
-    private var isLoadingPersistedState: Bool = false
-    @ObservationIgnored private static let persistQueue = DispatchQueue(label: "com.ipabuilder.mac.persist", qos: .utility)
-    @ObservationIgnored private var persistGeneration: UInt64 = 0
-    @ObservationIgnored private var storageReadFailed = false
-    @ObservationIgnored private var pendingPersistWorkItem: DispatchWorkItem?
-    @ObservationIgnored private var pendingPersistState: PersistedState?
+    var isLoadingPersistedState: Bool = false
+    @ObservationIgnored static let persistQueue = DispatchQueue(label: "com.ipabuilder.mac.persist", qos: .utility)
+    @ObservationIgnored var persistGeneration: UInt64 = 0
+    @ObservationIgnored var storageReadFailed = false
+    @ObservationIgnored var pendingPersistWorkItem: DispatchWorkItem?
+    @ObservationIgnored var pendingPersistState: PersistedState?
+    @ObservationIgnored var pendingPersistStagedLogs: [UUID: String] = [:]
+    @ObservationIgnored var pendingNewExternalLogs: [UUID: String] = [:]
+    @ObservationIgnored var loadedExternalLogCache: [UUID: String] = [:]
+    @ObservationIgnored var loadedExternalLogCacheOrder: [UUID] = []
+    @ObservationIgnored var loadedExternalLogCacheBytes: Int = 0
+    @ObservationIgnored let persistCommitTracker = PersistenceCommitTracker()
+    @ObservationIgnored var useDebouncedPersistenceInCustomDirectory: Bool = false
+    @ObservationIgnored var persistDebounceSeconds: TimeInterval = 0.18
+    @ObservationIgnored var persistBeforeWriteHook: (@Sendable (UInt64) -> Void)? = nil
+    @ObservationIgnored var persistCompletionObserver: ((UInt64, Bool, Bool) -> Void)? = nil
+    @ObservationIgnored var persistStateWriteOverride: PersistFileWriteHandler? = nil
+    @ObservationIgnored var persistVaultRollbackWriteOverride: PersistFileWriteHandler? = nil
+    @ObservationIgnored var projectScanLoader: (@Sendable (String, String?, String?, String?) async throws -> (ProjectScanResult, SigningAssetLoadSnapshot))? = nil
+    @ObservationIgnored var buildContextRefreshLoader: (@Sendable (ProjectScanResult, String, String) async -> ProjectScanResult?)? = nil
+    @ObservationIgnored var buildRequestInterceptor: ((BuildRequest) -> Bool)? = nil
+    @ObservationIgnored var postBuildInstallerOverride: ((String, ConnectedIOSDevice) async -> (succeeded: Bool, message: String))? = nil
     @ObservationIgnored private var willTerminateObserver: NSObjectProtocol?
 
-    init(inMemoryOnly: Bool = false, storageDirectory: URL? = nil) {
+    init(
+        inMemoryOnly: Bool = false,
+        storageDirectory: URL? = nil,
+        signingAssetsLoader customSigningLoader: SigningAssetsLoader? = nil
+    ) {
         self.inMemoryOnly = inMemoryOnly
         self.isCustomStorageDirectory = (storageDirectory != nil)
+        self.hasCustomSigningAssetsLoader = (customSigningLoader != nil)
+        if let customSigningLoader {
+            self.signingAssetsLoader = customSigningLoader
+            self.signingAssetsLoadState = .unloaded
+        } else if inMemoryOnly || storageDirectory != nil {
+            // 纯内存模式与未注入加载器的隔离目录严禁访问本机真实签名资产
+            self.signingAssetsLoader = { .emptyMissing }
+            self.signingAssetsLoadState = .ready
+            self.hasCompletedSigningAssetsLoad = true
+        } else {
+            self.signingAssetsLoader = {
+                async let profiles = ProjectScanner.loadAllProvisioningProfilesResult()
+                async let identities = ProjectScanner.loadSigningIdentitiesResult()
+                let teams = ProjectScanner.loadXcodeDeveloperTeamsResult()
+                return await SigningAssetLoadSnapshot(
+                    profiles: profiles,
+                    identities: identities,
+                    teams: teams
+                )
+            }
+            self.signingAssetsLoadState = .unloaded
+        }
         self.networkCapture = NetworkCaptureStore(inMemoryOnly: inMemoryOnly)
         let dir: URL
         if let storageDirectory {
@@ -437,7 +594,9 @@ final class AppStore {
                 ?? FileManager.default.temporaryDirectory
             dir = appSupport.appendingPathComponent("IPABuilder", isDirectory: true)
         }
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !inMemoryOnly {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         self.storageURL = dir.appendingPathComponent("state.json")
         self.vaultURL = dir.appendingPathComponent(".secrets.vault")
 
@@ -899,7 +1058,8 @@ final class AppStore {
             manualProfileUUID: project.manualProfileUUID,
             profileCount: scan.allLocalProfiles.count,
             identityCount: scan.signingIdentities.count,
-            teamCount: scan.xcodeDeveloperTeams.count
+            teamCount: scan.xcodeDeveloperTeams.count,
+            signingLoadState: signingAssetsLoadState
         )
         if let cached = packagingAvailCache[project.id], cached.key == key {
             return cached.value
@@ -1047,80 +1207,8 @@ final class AppStore {
         navigate(to: .distribute)
     }
 
-    /// 当工程处于手动签名模式时，按当前打包类型自动匹配最合适的本地证书与有效描述文件
-    private func autoMatchManualSigning(for project: inout IOSProjectRecord) {
-        guard project.signingMode == .manual, let scan = project.lastScan else { return }
-        let needsDistribution = project.selectedPackagingType != .development
-
-        // 1. 若当前证书为空或证书类型与当前打包类型不匹配，自动切换为匹配类型的本地证书
-        let currentCertMatches = !project.manualSigningIdentityName.isEmpty
-            && scan.signingIdentities.contains(where: { $0.name == project.manualSigningIdentityName && $0.isDistribution == needsDistribution })
-        if !currentCertMatches,
-           let matchedCert = scan.signingIdentities.first(where: { $0.isDistribution == needsDistribution }) {
-            project.manualSigningIdentityName = matchedCert.name
-        }
-
-        // 2. 若当前描述文件为空、已过期、类型不匹配或与新分支 Bundle ID 不匹配，优先从匹配当前 Bundle ID 的有效描述文件中自动挑选
-        let targetProfileType = project.selectedPackagingType.matchingProfileType
-        let currentProfileValid: Bool = {
-            guard let prof = scan.allLocalProfiles.first(where: { $0.uuid == project.manualProfileUUID }) else { return false }
-            let bundleOK = scan.bundleIdentifier.isEmpty || prof.matches(bundleIdentifier: scan.bundleIdentifier)
-            return !prof.isExpired && prof.profileType == targetProfileType && bundleOK
-        }()
-        if !currentProfileValid {
-            if let matchedProf = scan.matchedProfiles.first(where: { !$0.isExpired && $0.profileType == targetProfileType })
-                ?? scan.allLocalProfiles.first(where: { !$0.isExpired && $0.profileType == targetProfileType }) {
-                project.manualProfileUUID = matchedProf.uuid
-                if !matchedProf.teamID.isEmpty {
-                    project.manualTeamID = matchedProf.teamID
-                }
-            } else {
-                // 新分支若无任何匹配描述文件，清空旧分支遗留的无效 UUID，防止错误使用旧分支配置
-                if let existing = scan.allLocalProfiles.first(where: { $0.uuid == project.manualProfileUUID }),
-                   existing.isExpired || (!scan.bundleIdentifier.isEmpty && !existing.matches(bundleIdentifier: scan.bundleIdentifier)) {
-                    project.manualProfileUUID = ""
-                }
-            }
-        }
-
-        // 3. 同步为所有 App Extension Target 自动匹配对应的有效描述文件
-        autoMatchExtensionProfiles(for: &project)
-    }
-
-    /// 为工程中发现的每个 App Extension / Watch / AppClip Target 自动匹配本地最合适的有效描述文件
-    func autoMatchExtensionProfiles(for project: inout IOSProjectRecord) {
-        guard let scan = project.lastScan else { return }
-        let extBundleIDs = Set(scan.extensionTargets.map(\.bundleIdentifier))
-        project.extensionManualProfileUUIDs = project.extensionManualProfileUUIDs.filter { extBundleIDs.contains($0.key) }
-
-        let targetProfileType = project.selectedPackagingType.matchingProfileType
-        for ext in scan.extensionTargets {
-            let existingUUID = project.extensionManualProfileUUIDs[ext.bundleIdentifier] ?? ""
-            let existingValid: Bool = {
-                guard !existingUUID.isEmpty,
-                      let prof = scan.allLocalProfiles.first(where: { $0.uuid == existingUUID }) else { return false }
-                return !prof.isExpired
-                    && prof.profileType == targetProfileType
-                    && prof.matches(bundleIdentifier: ext.bundleIdentifier)
-            }()
-            if existingValid { continue }
-
-            let preferredTeam = ext.developmentTeam.isEmpty ? scan.developmentTeam : ext.developmentTeam
-            let candidates = scan.allLocalProfiles.filter {
-                !$0.isExpired
-                    && $0.profileType == targetProfileType
-                    && $0.matches(bundleIdentifier: ext.bundleIdentifier)
-            }
-            if let best = candidates.first(where: { !preferredTeam.isEmpty && $0.teamID == preferredTeam }) ?? candidates.first {
-                project.extensionManualProfileUUIDs[ext.bundleIdentifier] = best.uuid
-            } else if !existingUUID.isEmpty {
-                project.extensionManualProfileUUIDs.removeValue(forKey: ext.bundleIdentifier)
-            }
-        }
-    }
-
     /// 清理单个工程中已失效或不兼容的分发渠道引用
-    private func sanitizeDistributionSelection(for project: inout IOSProjectRecord) {
+    func sanitizeDistributionSelection(for project: inout IOSProjectRecord) {
         guard let distID = project.selectedDistributionID else { return }
         guard let profile = distributionProfiles.first(where: { $0.id == distID }),
               profile.isEnabled,
@@ -1162,7 +1250,11 @@ final class AppStore {
             activeDistID: activeDist?.id,
             activeDistName: activeDist?.name ?? "",
             activeDistPlatform: activeDist?.platform,
-            inMemoryOnly: inMemoryOnly
+            inMemoryOnly: inMemoryOnly,
+            signingLoadState: signingAssetsLoadState,
+            profilesDegraded: lastProfilesOutcome.isDegraded,
+            identitiesDegraded: lastIdentitiesOutcome.isDegraded,
+            teamsDegraded: lastTeamsOutcome.isDegraded
         )
         if let cached = readinessCache[project.id], cached.key == key {
             return cached.value
@@ -1177,6 +1269,11 @@ final class AppStore {
             extensionManualProfileUUIDs: project.extensionManualProfileUUIDs,
             hasXcodebuild: effectiveHasXcode
         )
+        let degradationBlockers = signingAssetDegradationBlockers(for: project, scan: scan)
+        if !degradationBlockers.isEmpty {
+            report.items.append(contentsOf: degradationBlockers)
+            report.status = .blocked
+        }
         // 若勾选了 TestFlight 云端上传，提前校验本机 altool 是否就绪（避免编译 5 分钟后上传阶段报错）
         if let activeDist,
            activeDist.platform == .testFlight,
@@ -1338,18 +1435,26 @@ final class AppStore {
         if pendingASCBuildConflictAlert?.projectID == id {
             pendingASCBuildConflictAlert = nil
         }
+        if pendingReexportRequest?.projectID == id {
+            pendingReexportRequest = nil
+        }
+        if !inMemoryOnly {
+            // 移除工程时异步安全回收该工程专属受管隔离缓存（自动跳过持锁分区，绝不触碰 Xcode 共享 DerivedData）
+            Task.detached(priority: .utility) {
+                _ = BuildCacheManager.cleanProjectCache(projectID: id, includeSourcePackages: true)
+            }
+        }
         if selectedProjectID == id {
             let nextID = projects.first?.id
             isSwitchingProjectDraft = true
             changelogDraft = nextID.flatMap { changelogDraftsByProject[$0] } ?? ""
             isSwitchingProjectDraft = false
-            pendingArchiveReexportPath = nil
             selectedProjectID = nextID
         }
         persist()
     }
 
-    func rescanProject(id: UUID, afterBranchChange: Bool = false) async {
+    func rescanProject(id: UUID, afterBranchChange: Bool = false, bypassScanCache: Bool = false) async {
         guard !scanningProjectIDs.contains(id) else { return }
         guard let idx = projects.firstIndex(where: { $0.id == id }) else { return }
         let proj = projects[idx]
@@ -1357,56 +1462,79 @@ final class AppStore {
         defer { scanningProjectIDs.remove(id) }
 
         do {
-            // 切换分支或拉取代码后，不做旧 Scheme/Config 强假设，全量重新探测新分支真实工程配置
-            let result = try await ProjectScanner.scanProject(
-                at: proj.rootPath,
-                preferredScheme: afterBranchChange || proj.selectedScheme.isEmpty ? nil : proj.selectedScheme,
-                preferredConfiguration: afterBranchChange || proj.selectedConfiguration.isEmpty ? nil : proj.selectedConfiguration,
-                preferredContainerPath: proj.preferredContainerPath.isEmpty ? nil : proj.preferredContainerPath
-            )
+            // 为每次重扫分配独立单调代次，防止双工程并发重扫或常规刷新乱序完成时较早快照覆盖较新状态
+            signingRefreshGeneration &+= 1
+            let scanGeneration = signingRefreshGeneration
+            let preferredScheme = afterBranchChange || proj.selectedScheme.isEmpty ? nil : proj.selectedScheme
+            let preferredConfig = afterBranchChange || proj.selectedConfiguration.isEmpty ? nil : proj.selectedConfiguration
+            let preferredContainer = proj.preferredContainerPath.isEmpty ? nil : proj.preferredContainerPath
+            let shouldBypassCache = afterBranchChange || bypassScanCache
+            let (rawResult, signingSnapshot): (ProjectScanResult, SigningAssetLoadSnapshot)
+            if let customProjectScanner = projectScanLoader {
+                (rawResult, signingSnapshot) = try await customProjectScanner(
+                    proj.rootPath,
+                    preferredScheme,
+                    preferredConfig,
+                    preferredContainer
+                )
+            } else {
+                let useInjectedLoader = inMemoryOnly || isCustomStorageDirectory || hasCustomSigningAssetsLoader
+                (rawResult, signingSnapshot) = try await ProjectScanner.scanProjectWithSigningSnapshot(
+                    at: proj.rootPath,
+                    preferredScheme: preferredScheme,
+                    preferredConfiguration: preferredConfig,
+                    preferredContainerPath: preferredContainer,
+                    developerDir: proj.preferredXcodeDeveloperDir,
+                    bypassScanCache: shouldBypassCache,
+                    signingSnapshotLoader: useInjectedLoader ? signingAssetsLoader : nil
+                )
+            }
 
-            guard let freshIdx = projects.firstIndex(where: { $0.id == id }) else { return }
-            let isFirstScan = projects[freshIdx].lastScan == nil
-            projects[freshIdx].rootPath = result.projectRootPath
-            projects[freshIdx].lastScan = result
+            // 必须先确认工程仍存活再更新全局签名状态，防止已删除工程的迟到扫描污染全局快照
+            guard projects.contains(where: { $0.id == id }) else { return }
+            if signingRefreshGeneration == scanGeneration {
+                applySigningAssetSnapshot(signingSnapshot)
+            }
+            guard let activeIdx = projects.firstIndex(where: { $0.id == id }) else { return }
+            let isFirstScan = projects[activeIdx].lastScan == nil
+            var result = rawResult
+            mergeCurrentSigningAssets(into: &result, for: projects[activeIdx])
+            projects[activeIdx].rootPath = result.projectRootPath
+            projects[activeIdx].lastScan = result
 
             // 1. 重算打包类型可用性：首次扫描或切换分支后若原打包类型在新分支下不可用，自动切为新分支支持的打包类型
-            let liveAvailabilities = packagingAvailabilities(for: projects[freshIdx])
-            let currentTypeStillSupported = liveAvailabilities.first(where: { $0.type == projects[freshIdx].selectedPackagingType })?.canPackage ?? false
+            let liveAvailabilities = packagingAvailabilities(for: projects[activeIdx])
+            let currentTypeStillSupported = liveAvailabilities.first(where: { $0.type == projects[activeIdx].selectedPackagingType })?.canPackage ?? false
             if (isFirstScan || (afterBranchChange && !currentTypeStillSupported)),
                let firstSupported = liveAvailabilities.first(where: \.canPackage) {
-                projects[freshIdx].selectedPackagingType = firstSupported.type
+                projects[activeIdx].selectedPackagingType = firstSupported.type
             }
 
             // 2. 重校验 Scheme（若新分支移除了旧 Scheme，自动切换为新分支主 Scheme）
-            if projects[freshIdx].selectedScheme.isEmpty || !result.allSchemes.contains(projects[freshIdx].selectedScheme) {
-                projects[freshIdx].selectedScheme = result.primarySchemes.first ?? result.allSchemes.first ?? ""
+            if projects[activeIdx].selectedScheme.isEmpty || !result.allSchemes.contains(projects[activeIdx].selectedScheme) {
+                projects[activeIdx].selectedScheme = result.primarySchemes.first ?? result.allSchemes.first ?? ""
             }
 
             // 3. 重校验 Build Configuration
-            if projects[freshIdx].selectedConfiguration.isEmpty || !result.configurations.contains(projects[freshIdx].selectedConfiguration) {
-                if let avail = liveAvailabilities.first(where: { $0.type == projects[freshIdx].selectedPackagingType }),
+            if projects[activeIdx].selectedConfiguration.isEmpty || !result.configurations.contains(projects[activeIdx].selectedConfiguration) {
+                if let avail = liveAvailabilities.first(where: { $0.type == projects[activeIdx].selectedPackagingType }),
                    result.configurations.contains(avail.recommendedConfiguration) {
-                    projects[freshIdx].selectedConfiguration = avail.recommendedConfiguration
+                    projects[activeIdx].selectedConfiguration = avail.recommendedConfiguration
                 } else {
-                    projects[freshIdx].selectedConfiguration = result.configurations.first ?? "Debug"
+                    projects[activeIdx].selectedConfiguration = result.configurations.first ?? "Debug"
                 }
             }
 
-            // 4. 重校验手动签名证书与描述文件（针对新分支可能的 Bundle ID / Team 变化重新匹配）
-            if projects[freshIdx].signingMode == .manual {
-                autoMatchManualSigning(for: &projects[freshIdx])
-            } else {
-                if projects[freshIdx].manualSigningIdentityName.isEmpty, let firstCert = result.signingIdentities.first {
-                    projects[freshIdx].manualSigningIdentityName = firstCert.name
-                }
-                if afterBranchChange || projects[freshIdx].manualProfileUUID.isEmpty {
-                    if let matched = result.matchedProfiles.first(where: { !$0.isExpired }) ?? result.allLocalProfiles.first(where: { !$0.isExpired }) {
-                        projects[freshIdx].manualProfileUUID = matched.uuid
-                    }
-                }
-                autoMatchExtensionProfiles(for: &projects[freshIdx])
+            // 4. 重校验手动签名证书与描述文件（仅手动模式受控匹配；非手动模式绝不篡改用户已保存的主目标或扩展手签绑定）
+            if projects[activeIdx].signingMode == .manual {
+                autoMatchManualSigning(for: &projects[activeIdx])
             }
+
+            if var settledScan = projects[activeIdx].lastScan {
+                recomputeDerivedSigningFields(in: &settledScan, for: projects[activeIdx])
+                projects[activeIdx].lastScan = settledScan
+            }
+            invalidateSigningEvaluationCaches()
 
             // 5. 重校验分发渠道与 dSYM 符号表合法性（防止旧配置与新分支打包类型 / 新 Bundle ID 不匹配），并自动回填同 Bundle ID 的工程关联
             if !result.bundleIdentifier.isEmpty {
@@ -1416,8 +1544,8 @@ final class AppStore {
                     }
                 }
             }
-            sanitizeDistributionSelection(for: &projects[freshIdx])
-            sanitizeDSYMSelection(for: &projects[freshIdx])
+            sanitizeDistributionSelection(for: &projects[activeIdx])
+            sanitizeDSYMSelection(for: &projects[activeIdx])
 
             // 6. 切换分支后清空旧分支遗留的更新说明草稿与历史报错横幅，避免错发旧分支变更说明
             if afterBranchChange && selectedProjectID == id {
@@ -1494,7 +1622,17 @@ final class AppStore {
             if buildContextRequests[projectID] == request { buildContextRequests.removeValue(forKey: projectID) }
         }
 
-        let refreshed = await ProjectScanner.refreshBuildContext(for: scan, scheme: scheme, configuration: config)
+        let refreshed: ProjectScanResult?
+        if let customRefresher = buildContextRefreshLoader {
+            refreshed = await customRefresher(scan, scheme, config)
+        } else {
+            refreshed = await ProjectScanner.refreshBuildContext(
+                for: scan,
+                scheme: scheme,
+                configuration: config,
+                developerDir: proj.preferredXcodeDeveloperDir
+            )
+        }
         guard buildContextRequests[projectID] == request,
               let freshIdx = projects.firstIndex(where: { $0.id == projectID }),
               projects[freshIdx].lastScan?.scannedAt == scan.scannedAt else { return }
@@ -1503,7 +1641,7 @@ final class AppStore {
               projects[freshIdx].selectedConfiguration == config || projects[freshIdx].selectedConfiguration.isEmpty else {
             return
         }
-        guard let refreshed else {
+        guard var refreshed else {
             updateProject(projectID) {
                 $0.selectedScheme = scan.activeScheme
                 $0.selectedConfiguration = scan.activeConfiguration
@@ -1511,12 +1649,17 @@ final class AppStore {
             showToast("无法读取新配置，已恢复上次扫描的设置。请检查 Xcode 依赖后重试。", isError: true)
             return
         }
+        // 合并当前最新全局签名资产到热切换结果中，彻底防止在途切换把刚回填的签名资产重新写回为空/过期旧值
+        mergeCurrentSigningAssets(into: &refreshed, for: projects[freshIdx])
         projects[freshIdx].lastScan = refreshed
         if projects[freshIdx].signingMode == .manual {
             autoMatchManualSigning(for: &projects[freshIdx])
-        } else {
-            autoMatchExtensionProfiles(for: &projects[freshIdx])
         }
+        if var settledScan = projects[freshIdx].lastScan {
+            recomputeDerivedSigningFields(in: &settledScan, for: projects[freshIdx])
+            projects[freshIdx].lastScan = settledScan
+        }
+        invalidateSigningEvaluationCaches()
         sanitizeDistributionSelection(for: &projects[freshIdx])
         sanitizeDSYMSelection(for: &projects[freshIdx])
         persist()
@@ -1785,7 +1928,10 @@ final class AppStore {
             }
             showReadinessBlockerSheet = false
         case .rescan:
-            Task { await rescanProject(id: projectID) }
+            Task {
+                await refreshSigningAssets(force: true)
+                await rescanProject(id: projectID)
+            }
         }
     }
 
@@ -1983,10 +2129,24 @@ final class AppStore {
     /// 1) 工程不具备打包能力时弹出阻断诊断；
     /// 2) Git 仓库打包前实时检查「未提交修改」与「未拉取远端提交」，有风险时弹窗提醒由用户确认或先拉取。
     func requestStartBuild(for projectID: UUID, bypassWarnings: Bool = false) {
-        guard !isBuilding && !isCheckingPreBuildGit else {
-            showToast("当前已有任务正在运行", isError: true)
+        guard !isBuildLaunchBusy else {
+            showToast("当前已有任务正在准备或运行", isError: true)
             return
         }
+        guard projects.contains(where: { $0.id == projectID }) else { return }
+
+        // 若全局签名资产尚未收敛或正在强制刷新中，先等待本轮刷新完成再做就绪度校验（等待期间不提前改动工程签名配置）
+        if needsToWaitForSigningAssetsBeforeBuild {
+            isWaitingSigningGateForBuild = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.ensureSigningAssetsLoadedIfNeeded()
+                self.isWaitingSigningGateForBuild = false
+                self.requestStartBuild(for: projectID, bypassWarnings: bypassWarnings)
+            }
+            return
+        }
+
         guard let proj = projects.first(where: { $0.id == projectID }) else { return }
         let report = readinessReport(for: proj)
         if !report.canBuild {
@@ -2028,10 +2188,46 @@ final class AppStore {
         }
     }
 
-    func startBuild(for projectID: UUID) {
-        let requestedReexportArchivePath = pendingArchiveReexportPath
-        pendingArchiveReexportPath = nil
-        guard !isBuilding else { return }
+    func startBuild(for projectID: UUID, isQueuedBuild: Bool = false) {
+        guard !isBuilding && !isWaitingSigningGateForStartBuild else { return }
+
+        // 统一最终门禁：无论经由 requestStartBuild、自愈重试、重导归档还是外部快捷入口直达，
+        // 若全局签名资产尚未收敛或正在强制刷新中，等待前绝不提前消费 pendingReexportRequest 或改动配置。
+        if needsToWaitForSigningAssetsBeforeBuild {
+            isWaitingSigningGateForStartBuild = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.ensureSigningAssetsLoadedIfNeeded()
+                self.isWaitingSigningGateForStartBuild = false
+                self.startBuild(for: projectID, isQueuedBuild: isQueuedBuild)
+            }
+            return
+        }
+
+        let reservedReexport = pendingReexportRequest
+        pendingReexportRequest = nil
+        if let reservedReexport {
+            guard reservedReexport.projectID == projectID else {
+                showToast("归档重导请求与目标工程不匹配，已中止", isError: true)
+                return
+            }
+            updateProject(projectID) { proj in
+                proj.selectedPackagingType = reservedReexport.targetPackagingType
+                if let currentDistID = proj.selectedDistributionID,
+                   let dist = distributionProfiles.first(where: { $0.id == currentDistID }) {
+                    let compatible = (dist.platform == .testFlight)
+                        ? (reservedReexport.targetPackagingType == .testFlight)
+                        : (reservedReexport.targetPackagingType != .testFlight)
+                    if !compatible {
+                        proj.selectedDistributionID = nil
+                    }
+                }
+                if proj.signingMode == .manual {
+                    autoMatchManualSigning(for: &proj)
+                }
+            }
+        }
+        let requestedReexportArchivePath = reservedReexport?.archivePath
         guard let proj = projects.first(where: { $0.id == projectID }),
               let scan = proj.lastScan else {
             showToast("请先完成工程扫描", isError: true)
@@ -2143,9 +2339,20 @@ final class AppStore {
             flutterObfuscate: proj.flutterObfuscate,
             runUnitTestsBeforeBuild: proj.runUnitTestsBeforeBuild,
             useIsolatedSPMCache: proj.useIsolatedSPMCache,
+            derivedDataPolicy: proj.derivedDataPolicy,
             retainLatestXCArchive: proj.retainLatestXCArchive,
             existingArchivePath: requestedReexportArchivePath,
             injectDisableUserScriptSandboxing: proj.injectDisableUserScriptSandboxing
+        )
+
+        if let interceptor = buildRequestInterceptor, interceptor(request) {
+            return
+        }
+
+        let postBuildBinding = PostBuildWorkflowBinding.resolveForBuildLaunch(
+            project: proj,
+            isQueuedBuild: isQueuedBuild,
+            isArchiveReexport: requestedReexportArchivePath != nil
         )
 
         let cancelBox = ProcessCancellationBox()
@@ -2189,6 +2396,18 @@ final class AppStore {
                 let weakStore = self
                 Task { @MainActor in
                     weakStore?.currentStageTimings = timings
+                }
+            },
+            onPromoteLegacyDerivedData: { [weak self] in
+                let weakStore = self
+                Task { @MainActor in
+                    guard let weakStore else { return }
+                    weakStore.updateProject(projectID) { proj in
+                        if proj.derivedDataPolicy == .legacyUnset {
+                            proj.derivedDataPolicy = .persistentIsolated
+                        }
+                    }
+                    weakStore.showToast("检测到 Xcode 占锁并已通过隔离缓存编译成功，已为本工程记忆持久化隔离策略（可在打包设置随时改回）")
                 }
             }
         )
@@ -2235,6 +2454,7 @@ final class AppStore {
                 }
                 self.fileAvailability.setKnown(true, forPath: newRetained)
             }
+            self.stageNewBuildLogIfNeeded(for: record)
             self.buildHistory.insert(record, at: 0)
             if self.buildHistory.count > 100 {
                 self.buildHistory = Array(self.buildHistory.prefix(100))
@@ -2296,6 +2516,9 @@ final class AppStore {
                     self.showToast("\(record.ipaFileName) 打包成功 (\(record.formattedFileSize))")
                 }
                 self.startTrackingTestFlightBuildIfNeeded(record: record, request: request)
+                if postBuildBinding.isActive {
+                    await self.executePostBuildWorkflow(binding: postBuildBinding, record: record)
+                }
                 if proj.buildIncrementStrategy == .writeToSource || (proj.buildIncrementStrategy == .none && proj.autoIncrementBuild) {
                     await self.rescanProject(id: projectID)
                 }
@@ -2335,10 +2558,13 @@ final class AppStore {
         }
 
         let targetType = packagingType ?? proj.selectedPackagingType
-        let availabilities = packagingAvailabilities(for: proj)
-        if let avail = availabilities.first(where: { $0.type == targetType }), !avail.canPackage {
-            showToast("无法加入队列：\(avail.blockingReason ?? "\(targetType.title) 当前不可打包")", isError: true)
-            return nil
+        // 首轮签名资产尚未加载完成时不提前按空表误拒入队，交由出队前等待收敛后再校验
+        if !(signingAssetsLoadState.isPending && shouldAutoLoadSigningAssetsBeforeBuild) {
+            let availabilities = packagingAvailabilities(for: proj)
+            if let avail = availabilities.first(where: { $0.type == targetType }), !avail.canPackage {
+                showToast("无法加入队列：\(avail.blockingReason ?? "\(targetType.title) 当前不可打包")", isError: true)
+                return nil
+            }
         }
 
         let targetScheme = (scheme?.isEmpty == false ? scheme : nil)
@@ -2403,7 +2629,21 @@ final class AppStore {
     }
 
     func dequeueAndStartNextBuildIfNeeded() {
-        guard !isBuilding else { return }
+        guard !isBuildLaunchBusy, !isWaitingSigningGateForQueue else { return }
+        guard buildQueue.contains(where: { $0.status == .queued }) else { return }
+
+        // 队列预设应用与标 running 前先确保签名资产刷新收敛，避免等待期提前改动签名或按旧资产打包
+        if needsToWaitForSigningAssetsBeforeBuild {
+            isWaitingSigningGateForQueue = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.ensureSigningAssetsLoadedIfNeeded()
+                self.isWaitingSigningGateForQueue = false
+                self.dequeueAndStartNextBuildIfNeeded()
+            }
+            return
+        }
+
         var cursor = buildQueue.startIndex
         while cursor < buildQueue.endIndex {
             let idx = cursor
@@ -2463,9 +2703,9 @@ final class AppStore {
 
         buildQueue[idx].status = .running
         activeQueueItemID = nextItem.id
-        startBuild(for: nextItem.projectID)
-        // 若 startBuild 因就绪度门禁未能进入 running，及时标记失败并继续下一项
-        if !isBuilding {
+        startBuild(for: nextItem.projectID, isQueuedBuild: true)
+        // 若 startBuild 因就绪度门禁未能进入 running（且未在等待签名资产收敛门禁），及时标记失败并继续下一项
+        if !isBuilding && !isWaitingSigningGateForStartBuild {
             if let freshIdx = buildQueue.firstIndex(where: { $0.id == nextItem.id }) {
                 buildQueue[freshIdx].status = .failed
                 buildQueue[freshIdx].note = "未通过打包前就绪度检查"
@@ -2494,127 +2734,6 @@ final class AppStore {
         if finalStatus != .cancelled && pendingQueueCount > 0 {
             dequeueAndStartNextBuildIfNeeded()
         }
-    }
-
-    // MARK: - v1.0.6 签名与描述文件资产管家
-
-    var expiredProvisioningProfiles: [ProvisioningProfileInfo] {
-        localProvisioningProfiles.filter(\.isExpired)
-    }
-
-    var expiringSoonProvisioningProfiles: [ProvisioningProfileInfo] {
-        localProvisioningProfiles.filter { profile in
-            guard !profile.isExpired, let days = profile.daysUntilExpiration else { return false }
-            return days <= 14
-        }
-    }
-
-    func refreshSigningAssets() async {
-        guard !isLoadingSigningAssets else { return }
-        isLoadingSigningAssets = true
-        defer { isLoadingSigningAssets = false }
-
-        async let identities = ProjectScanner.loadSigningIdentities()
-        async let profiles = ProjectScanner.loadAllProvisioningProfiles()
-        let (loadedIDs, loadedProfiles) = await (identities, profiles)
-        self.localSigningIdentities = loadedIDs
-        self.localProvisioningProfiles = loadedProfiles
-        self.toolchainInfo.signingIdentityCount = loadedIDs.count
-        self.toolchainInfo.provisioningProfileCount = loadedProfiles.count
-    }
-
-    func importGlobalProvisioningProfile() {
-        let panel = NSOpenPanel()
-        panel.title = "选择要导入本机 Xcode 的 .mobileprovision 描述文件"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.item]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task {
-            if let imported = await ProjectScanner.importProvisioningProfile(from: url.path) {
-                await refreshSigningAssets()
-                syncLocalProfilesToProjects()
-                showToast("已导入描述文件「\(imported.name)」(\(imported.profileType.rawValue))")
-            } else {
-                showToast("无法解析所选 .mobileprovision 文件，请确认格式有效", isError: true)
-            }
-        }
-    }
-
-    @discardableResult
-    func deleteProvisioningProfile(uuid: String) -> Bool {
-        guard let profile = localProvisioningProfiles.first(where: { $0.uuid == uuid }) else { return false }
-        let fm = FileManager.default
-        if !profile.filePath.isEmpty && fm.fileExists(atPath: profile.filePath) {
-            do {
-                try fm.removeItem(atPath: profile.filePath)
-            } catch {
-                showToast("移除描述文件失败：\(error.localizedDescription)", isError: true)
-                return false
-            }
-        }
-        localProvisioningProfiles.removeAll { $0.uuid == uuid }
-        toolchainInfo.provisioningProfileCount = localProvisioningProfiles.count
-        syncLocalProfilesToProjects(removedUUIDs: [uuid])
-        showToast("已移除描述文件「\(profile.name)」")
-        return true
-    }
-
-    @discardableResult
-    func cleanupExpiredProvisioningProfiles() -> Int {
-        let expired = expiredProvisioningProfiles
-        guard !expired.isEmpty else {
-            showToast("本机暂无已过期的描述文件")
-            return 0
-        }
-        let fm = FileManager.default
-        var removedCount = 0
-        var removedUUIDs: Set<String> = []
-        for profile in expired {
-            if !profile.filePath.isEmpty && fm.fileExists(atPath: profile.filePath) {
-                if (try? fm.removeItem(atPath: profile.filePath)) != nil {
-                    removedCount += 1
-                    removedUUIDs.insert(profile.uuid)
-                }
-            } else {
-                removedCount += 1
-                removedUUIDs.insert(profile.uuid)
-            }
-        }
-        localProvisioningProfiles.removeAll { removedUUIDs.contains($0.uuid) }
-        toolchainInfo.provisioningProfileCount = localProvisioningProfiles.count
-        syncLocalProfilesToProjects(removedUUIDs: removedUUIDs)
-        showToast("已一键清理 \(removedCount) 个已过期的描述文件")
-        return removedCount
-    }
-
-    /// 跨页面实时同步本地描述文件变动到所有已扫描工程，杜绝在资产管家删/导入描述文件后概览与打包页残留陈旧数据
-    private func syncLocalProfilesToProjects(removedUUIDs: Set<String> = []) {
-        let latestProfiles = localProvisioningProfiles
-        for idx in projects.indices {
-            guard var scan = projects[idx].lastScan else { continue }
-            if !removedUUIDs.isEmpty {
-                scan.allLocalProfiles.removeAll { removedUUIDs.contains($0.uuid) }
-                scan.matchedProfiles.removeAll { removedUUIDs.contains($0.uuid) }
-                if removedUUIDs.contains(projects[idx].manualProfileUUID) {
-                    projects[idx].manualProfileUUID = ""
-                }
-                projects[idx].extensionManualProfileUUIDs = projects[idx].extensionManualProfileUUIDs.filter { !removedUUIDs.contains($0.value) }
-            }
-            if !latestProfiles.isEmpty {
-                scan.allLocalProfiles = latestProfiles
-                scan.matchedProfiles = latestProfiles.filter {
-                    !scan.bundleIdentifier.isEmpty && $0.matches(bundleIdentifier: scan.bundleIdentifier)
-                }
-            }
-            projects[idx].lastScan = scan
-            if projects[idx].signingMode == .manual {
-                autoMatchManualSigning(for: &projects[idx])
-            }
-        }
-        packagingAvailCache.removeAll()
-        readinessCache.removeAll()
-        persist()
     }
 
     func cancelActiveBuild() {
@@ -3965,207 +4084,5 @@ final class AppStore {
         isLoadingPersistedState = false
         persist()
         showToast("已恢复默认「曜石暖瓷」工作室壁纸")
-    }
-
-    // MARK: - Persistence (本地 AES-256-GCM 独立加密保险箱 + 无损平滑迁移)
-
-    private func loadPersistedState() {
-        isLoadingPersistedState = true
-        defer { isLoadingPersistedState = false }
-
-        let state: PersistedState
-        do {
-            state = try JSONDecoder().decode(PersistedState.self, from: Data(contentsOf: storageURL))
-        } catch CocoaError.fileReadNoSuchFile where !FileManager.default.fileExists(atPath: vaultURL.path) {
-            return
-        } catch {
-            storageReadFailed = true
-            showToast("无法读取本地配置，已暂停保存以保留原始数据。", isError: true)
-            return
-        }
-        self.projects = state.projects
-        self.buildHistory = state.buildHistory
-        self.networkMockRules = state.networkMockRules
-        self.networkMapRemoteRules = state.networkMapRemoteRules
-        self.networkBypassDomains = state.networkBypassDomains
-        self.networkPinnedDomains = state.networkPinnedDomains
-        self.networkMutedDomains = state.networkMutedDomains
-        refreshHistoryFileAvailability()
-
-        let needsMigration = !isCustomStorageDirectory && KeychainService.needsLegacyKeychainHydration(
-            distributions: state.distributionProfiles,
-            bots: state.botConfigs
-        )
-        if let secrets = KeychainService.loadSecretsMap(
-            vaultURL: vaultURL,
-            allowLegacyKeychainMigration: needsMigration
-        ) {
-            let hydrated = KeychainService.hydrate(
-                distributions: state.distributionProfiles,
-                bots: state.botConfigs,
-                emails: state.emailConfigs,
-                dsymConfigs: state.dsymUploadConfigs,
-                secrets: secrets
-            )
-            self.distributionProfiles = hydrated.dists
-            self.botConfigs = hydrated.bots
-            self.emailConfigs = hydrated.emails
-            self.dsymUploadConfigs = hydrated.dsymConfigs
-        } else {
-            if FileManager.default.fileExists(atPath: vaultURL.path) {
-                storageReadFailed = true
-                showToast("无法读取加密保险箱，已暂停保存以保护现有配置。", isError: true)
-            }
-            self.distributionProfiles = state.distributionProfiles
-            self.botConfigs = state.botConfigs
-            self.emailConfigs = state.emailConfigs
-            self.dsymUploadConfigs = state.dsymUploadConfigs
-        }
-        for i in self.projects.indices {
-            sanitizeDistributionSelection(for: &self.projects[i])
-        }
-        // 放在最后赋值且受 isLoadingPersistedState 保护，杜绝 didSet 触发 persist() 反向清空磁盘配置与密钥库
-        self.themeMode = state.themeMode
-        self.accentPalette = state.accentPalette
-        self.glassIntensity = state.glassIntensity
-        self.customBackdropPath = state.customBackdropPath
-        self.animateBackdrop = state.animateBackdrop
-        self.showMenuBarExtra = state.showMenuBarExtra
-        // 若此前选了自定义壁纸但文件已丢失，自动安全回退为默认「曜石暖瓷」旗舰壁纸
-        if state.backdropStyle == .customImage,
-           let path = state.customBackdropPath,
-           !FileManager.default.fileExists(atPath: path) {
-            self.backdropStyle = .studioObsidian
-        } else {
-            self.backdropStyle = state.backdropStyle
-        }
-    }
-
-    func persist(immediately: Bool = false) {
-        guard !inMemoryOnly, !isLoadingPersistedState else { return }
-        guard !storageReadFailed else {
-            showToast("原配置读取失败，本次更改未保存。请恢复配置后重启。", isError: true)
-            return
-        }
-        persistGeneration &+= 1
-        let generation = persistGeneration
-        let snapshot = PersistedState(
-            projects: projects,
-            distributionProfiles: distributionProfiles,
-            botConfigs: botConfigs,
-            emailConfigs: emailConfigs,
-            dsymUploadConfigs: dsymUploadConfigs,
-            buildHistory: buildHistory,
-            themeMode: themeMode,
-            accentPalette: accentPalette,
-            backdropStyle: backdropStyle,
-            glassIntensity: glassIntensity,
-            customBackdropPath: customBackdropPath,
-            animateBackdrop: animateBackdrop,
-            showMenuBarExtra: showMenuBarExtra,
-            networkMockRules: networkMockRules,
-            networkMapRemoteRules: networkMapRemoteRules,
-            networkBypassDomains: networkBypassDomains,
-            networkPinnedDomains: networkPinnedDomains,
-            networkMutedDomains: networkMutedDomains
-        )
-        let targetStorageURL = storageURL
-        let targetVaultURL = vaultURL
-
-        pendingPersistState = snapshot
-        pendingPersistWorkItem?.cancel()
-        if immediately || isCustomStorageDirectory {
-            flushPendingPersist()
-            return
-        }
-
-        let workItem = DispatchWorkItem { [weak self] in
-            let saved = Self.writePersistedSnapshot(snapshot, storageURL: targetStorageURL, vaultURL: targetVaultURL)
-            Task { @MainActor [weak self] in
-                // 旧写入完成时，更新的快照可能已在等待退出前强制落盘。
-                guard let self, self.persistGeneration == generation else { return }
-                self.finishPersistence(saved: saved)
-            }
-        }
-        pendingPersistWorkItem = workItem
-        Self.persistQueue.asyncAfter(deadline: .now() + 0.18, execute: workItem)
-    }
-
-    private func finishPersistence(saved: Bool) {
-        pendingPersistWorkItem = nil
-        if saved {
-            pendingPersistState = nil
-        } else {
-            showToast("配置保存失败，请检查磁盘空间和目录权限后重试。", isError: true)
-        }
-    }
-
-    /// 同步保存必须排在已启动的后台写入之后，防止旧快照覆盖新配置。
-    func flushPendingPersist() {
-        guard !inMemoryOnly, let snapshot = pendingPersistState else { return }
-        persistGeneration &+= 1
-        pendingPersistWorkItem?.cancel()
-        let targetStorageURL = storageURL
-        let targetVaultURL = vaultURL
-        let saved = Self.persistQueue.sync {
-            Self.writePersistedSnapshot(snapshot, storageURL: targetStorageURL, vaultURL: targetVaultURL)
-        }
-        finishPersistence(saved: saved)
-    }
-
-    /// 状态文件只接收脱敏数据，写入失败时恢复上一版加密内容。
-    /// - Parameters:
-    ///   - raw: 一次保存对应的不可变快照。
-    ///   - storageURL: 配置文件位置。
-    ///   - vaultURL: 加密保险箱位置。
-    /// - Returns: 两份文件是否均已保存。
-    nonisolated private static func writePersistedSnapshot(
-        _ raw: PersistedState,
-        storageURL: URL,
-        vaultURL: URL
-    ) -> Bool {
-        let (cleanDists, cleanBots, cleanEmails, cleanDSYMs, secrets) = KeychainService.extractAndRedact(
-            distributions: raw.distributionProfiles,
-            bots: raw.botConfigs,
-            emails: raw.emailConfigs,
-            dsymConfigs: raw.dsymUploadConfigs
-        )
-        var state = raw
-        state.distributionProfiles = cleanDists
-        state.botConfigs = cleanBots
-        state.emailConfigs = cleanEmails
-        state.dsymUploadConfigs = cleanDSYMs
-        let files = FileManager.default
-        let logger = Logger(subsystem: "IPABuilder", category: "Persistence")
-        do {
-            let data = try JSONEncoder().encode(state)
-            let hasVault = files.fileExists(atPath: vaultURL.path)
-            if secrets.isEmpty {
-                try data.write(to: storageURL, options: .atomic)
-                if hasVault { try files.removeItem(at: vaultURL) }
-                return true
-            }
-            let previous = hasVault ? try Data(contentsOf: vaultURL) : nil
-            guard KeychainService.saveSecretsMap(secrets, vaultURL: vaultURL) else {
-                logger.error("保险箱保存失败，取消配置写入")
-                return false
-            }
-            do {
-                try data.write(to: storageURL, options: .atomic)
-            } catch {
-                logger.error("配置写入失败，正在恢复保险箱")
-                if let previous {
-                    try previous.write(to: vaultURL, options: .atomic)
-                    try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: vaultURL.path)
-                } else {
-                    try files.removeItem(at: vaultURL)
-                }
-                return false
-            }
-            return true
-        } catch {
-            logger.error("本地配置保存或恢复失败，错误码 \((error as NSError).code)")
-            return false
-        }
     }
 }

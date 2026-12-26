@@ -65,6 +65,14 @@ final class NetworkCaptureStore {
     var hasDecryptedAnyHTTPS: Bool = false
     var rootCertFilePath: String? = nil
 
+    /// 跨主窗口 Tab 与独立抓包窗口共享的单一实时断点队列
+    let breakpointQueue = BreakpointQueueStore()
+    /// 纯内存会话快照库（最多 5 份 / ≤ 32 MiB，绝不落盘）
+    var sessionSnapshots = NetworkSessionSnapshotVault()
+    /// 供全局快捷命令面板 (⌘K) 跨页直达弹窗的一次性触发标记
+    var pendingOpenDiagnosticsSheet: Bool = false
+    var pendingOpenSessionDiffSheet: Bool = false
+
     /// 收到首条真实请求后自动折叠引导卡片
     var hasReceivedFirstTraffic: Bool = false
     /// 停止抓包后提示测试人员记得还原 iPhone Wi-Fi 代理
@@ -86,6 +94,49 @@ final class NetworkCaptureStore {
     @ObservationIgnored private var pendingBatch: [NetworkCaptureEntry] = []
     @ObservationIgnored private var flushTask: Task<Void, Never>?
     @ObservationIgnored private let inMemoryOnly: Bool
+
+    /// 单调递增修订号（保持可观察，确保缓存命中时 SwiftUI 视图仍注册批量级观察依赖）+ 批汇总/过滤记忆化缓存
+    private(set) var entriesRevision: UInt64 = 0
+    private var starredRevision: UInt64 = 0
+    @ObservationIgnored private var cachedDomainSummariesRevision: UInt64 = .max
+    @ObservationIgnored private var cachedDomainSummaries: [(host: String, count: Int, errorCount: Int)] = []
+    @ObservationIgnored private var cachedDomainSummaryMap: [String: (host: String, count: Int, errorCount: Int)] = [:]
+    @ObservationIgnored private var cachedFilterKey: FilterCacheKey? = nil
+    @ObservationIgnored private var cachedFilteredEntries: [NetworkCaptureEntry] = []
+    @ObservationIgnored private var cachedFocusCountsKey: FocusCountsCacheKey? = nil
+    @ObservationIgnored private var cachedFocusCounts: [NetworkFocusFilter: Int] = [:]
+
+    private struct FilterCacheKey: Equatable {
+        let entriesRevision: UInt64
+        let starredRevision: UInt64
+        let focusFilter: NetworkFocusFilter
+        let contentTypeFilter: NetworkContentTypeFilter
+        let statusFilter: NetworkStatusFilter
+        let selectedHostFilter: String?
+        let selectedPathPrefixFilter: String?
+        let methodFilter: String
+        let searchQuery: String
+        let sortColumn: NetworkSortColumn
+        let sortDirection: NetworkSortDirection
+        let projectDomains: [String]
+        let mutedDomains: [String]
+    }
+
+    private struct FocusCountsCacheKey: Equatable {
+        let entriesRevision: UInt64
+        let starredRevision: UInt64
+        let projectDomains: [String]
+    }
+
+    func invalidateDerivedCaches() {
+        cachedDomainSummariesRevision = .max
+        cachedDomainSummaries.removeAll(keepingCapacity: true)
+        cachedDomainSummaryMap.removeAll(keepingCapacity: true)
+        cachedFilterKey = nil
+        cachedFilteredEntries.removeAll(keepingCapacity: false)
+        cachedFocusCountsKey = nil
+        cachedFocusCounts.removeAll(keepingCapacity: true)
+    }
 
     init(inMemoryOnly: Bool = false) {
         self.inMemoryOnly = inMemoryOnly
@@ -201,6 +252,10 @@ final class NetworkCaptureStore {
         } else {
             starredIDs.insert(id)
         }
+        starredRevision &+= 1
+        cachedFilterKey = nil
+        cachedFilteredEntries.removeAll(keepingCapacity: false)
+        cachedFocusCountsKey = nil
     }
 
     func isStarred(_ id: UUID) -> Bool {
@@ -228,6 +283,7 @@ final class NetworkCaptureStore {
         preferredPort customPort: UInt16? = nil,
         mockRules: [NetworkMockRule],
         mapRemoteRules: [NetworkMapRemoteRule] = [],
+        breakpointRules: [NetworkBreakpointRule] = [],
         bypassDomains: [String],
         pinnedDomains: [String] = []
     ) async {
@@ -249,10 +305,12 @@ final class NetworkCaptureStore {
         refreshLANInterfaces()
 
         let server = NetworkProxyServer(caManager: caManager)
+        await server.setBreakpointQueue(breakpointQueue)
         await server.updateConfiguration(
             decryptHTTPS: decryptHTTPS,
             mockRules: mockRules,
             mapRemoteRules: mapRemoteRules,
+            breakpointRules: breakpointRules,
             userBypassDomains: bypassDomains + sessionBypass.sorted(),
             throttlingProfile: throttlingProfile,
             throttlingScopedHosts: throttlingScopedToPinnedDomains ? pinnedDomains : [],
@@ -273,9 +331,10 @@ final class NetworkCaptureStore {
         await server.setClientActivityHandler { [weak self] clientIP in
             Task { @MainActor [weak self] in
                 guard let self, self.sessionStart == generation else { return }
-                self.totalAcceptedConnections += 1
                 let clean = clientIP.replacingOccurrences(of: "::ffff:", with: "")
-                if !clean.isEmpty && clean != "127.0.0.1" && clean != "::1" && !self.connectedClientIPs.contains(clean) {
+                guard !clean.isEmpty && clean != "127.0.0.1" && clean != "::1" else { return }
+                self.totalAcceptedConnections += 1
+                if !self.connectedClientIPs.contains(clean) {
                     self.connectedClientIPs.append(clean)
                     if self.connectedClientIPs.count > 8 {
                         self.connectedClientIPs.removeFirst()
@@ -305,6 +364,7 @@ final class NetworkCaptureStore {
         to newPort: UInt16,
         mockRules: [NetworkMockRule],
         mapRemoteRules: [NetworkMapRemoteRule] = [],
+        breakpointRules: [NetworkBreakpointRule] = [],
         bypassDomains: [String],
         pinnedDomains: [String] = []
     ) async -> Bool {
@@ -319,6 +379,7 @@ final class NetworkCaptureStore {
                 preferredPort: newPort,
                 mockRules: mockRules,
                 mapRemoteRules: mapRemoteRules,
+                breakpointRules: breakpointRules,
                 bypassDomains: bypassDomains,
                 pinnedDomains: pinnedDomains
             )
@@ -374,10 +435,53 @@ final class NetworkCaptureStore {
         return (true, "本机监听端口 \(listenPort) 正常，请确认 Mac 已连接 Wi-Fi。")
     }
 
+    /// R2.3 四步连通性实证诊断（排除本机 `/health` 对客户端统计的污染、诚实报告防火墙状态、明确区分证书下载与 iOS 完全信任及 SSL Pinning）。
+    func runFourStepConnectivityDiagnostics() async -> ConnectivityDiagnosticReport {
+        var loopbackOK = false
+        var lanOK = false
+        if isRunning {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 3
+            cfg.connectionProxyDictionary = [:]
+            let session = URLSession(configuration: cfg)
+            defer { session.invalidateAndCancel() }
+
+            if let localURL = URL(string: "http://127.0.0.1:\(listenPort)/health"),
+               let (_, resp) = try? await session.data(from: localURL),
+               (resp as? HTTPURLResponse)?.statusCode == 200 {
+                loopbackOK = true
+            }
+            if activeIPAddress != "127.0.0.1",
+               let lanURL = URL(string: "http://\(activeIPAddress):\(listenPort)/health"),
+               let (_, lanResp) = try? await session.data(from: lanURL),
+               (lanResp as? HTTPURLResponse)?.statusCode == 200 {
+                lanOK = true
+            } else if activeIPAddress == "127.0.0.1" {
+                lanOK = loopbackOK
+            }
+        }
+        let firewall = await ConnectivityDiagnosticsService.probeMacOSFirewallState()
+        return ConnectivityDiagnosticReport(
+            generatedAt: Date(),
+            proxyRunning: isRunning,
+            listenAddress: activeIPAddress,
+            listenPort: listenPort,
+            localLoopbackReachable: loopbackOK,
+            lanIPReachable: lanOK,
+            firewallState: firewall,
+            remoteClientIPs: connectedClientIPs,
+            remoteConnectionCount: totalAcceptedConnections,
+            hasServedCertDownload: hasServedCertDownload,
+            hasDecryptedAnyHTTPS: hasDecryptedAnyHTTPS,
+            tlsHandshakeFailureCount: tlsHandshakeFailureCount
+        )
+    }
+
     func stopProxy() async {
         guard !proxyBusy else { return }
         isStopping = true
         defer { isStopping = false }
+        breakpointQueue.cancelAllPendingForShutdown()
         flushPendingBatch()
         let hadTraffic = hasReceivedFirstTraffic
         let hadRemotePhoneClient = connectedClientIPs.contains { $0 != "127.0.0.1" && $0 != "::1" }
@@ -432,6 +536,7 @@ final class NetworkCaptureStore {
     func syncProxyRules(
         mockRules: [NetworkMockRule],
         mapRemoteRules: [NetworkMapRemoteRule] = [],
+        breakpointRules: [NetworkBreakpointRule] = [],
         bypassDomains: [String],
         pinnedDomains: [String] = []
     ) {
@@ -446,6 +551,7 @@ final class NetworkCaptureStore {
                 decryptHTTPS: decrypt,
                 mockRules: mockRules,
                 mapRemoteRules: mapRemoteRules,
+                breakpointRules: breakpointRules,
                 userBypassDomains: exclusions,
                 throttlingProfile: profile,
                 throttlingScopedHosts: scopedHosts,
@@ -553,23 +659,28 @@ final class NetworkCaptureStore {
 
         if entries.count > Self.maxEntries {
             let overflow = entries.count - Self.maxEntries
+            var removedStarred = false
             for removed in entries.prefix(overflow) {
                 retainedIDs.remove(removed.id)
                 retainedBytes -= removed.requestBodyData.count + removed.responseBodyData.count
-                starredIDs.remove(removed.id)
+                if starredIDs.remove(removed.id) != nil { removedStarred = true }
                 if diffBaselineEntryID == removed.id { diffBaselineEntryID = nil }
             }
+            if removedStarred { starredRevision &+= 1 }
             entries.removeFirst(overflow)
             if let sel = selectedEntryID, !entries.contains(where: { $0.id == sel }) {
                 selectedEntryID = nil
             }
         }
         enforcePayloadMemoryBudget()
+        entriesRevision &+= 1
+        invalidateDerivedCaches()
     }
 
     /// 当捕获了大量图片/大 JSON 响应时，按时间从旧到新释放超出 64 MB 预算的原始正文，保留列表元数据与当前选中项，防止长时间抓包内存膨胀
     private func enforcePayloadMemoryBudget() {
         guard retainedBytes > Self.maxTotalPayloadBytes else { return }
+        var trimmedAny = false
         for idx in entries.indices where retainedBytes > Self.maxTotalPayloadBytes {
             if entries[idx].id == selectedEntryID { continue }
             let freed = entries[idx].requestBodyData.count + entries[idx].responseBodyData.count
@@ -579,6 +690,12 @@ final class NetworkCaptureStore {
             entries[idx].requestBodyData = Data()
             entries[idx].responseBodyData = Data()
             retainedBytes -= freed
+            trimmedAny = true
+        }
+        if trimmedAny {
+            // 释放过滤缓存，绝不让缓存额外持有已被裁剪释放的旧 `Data`
+            cachedFilterKey = nil
+            cachedFilteredEntries.removeAll(keepingCapacity: false)
         }
     }
 
@@ -619,6 +736,9 @@ final class NetworkCaptureStore {
                 diffBaselineEntryID = nil
             }
             recomputeCounters()
+            entriesRevision &+= 1
+            starredRevision &+= 1
+            invalidateDerivedCaches()
             return
         }
         entries.removeAll()
@@ -637,6 +757,9 @@ final class NetworkCaptureStore {
         hasDecryptedAnyHTTPS = false
         mockRuleHitCounts.removeAll()
         mapRemoteRuleHitCounts.removeAll()
+        entriesRevision &+= 1
+        starredRevision &+= 1
+        invalidateDerivedCaches()
     }
 
     func clearEntries(forHost host: String) {
@@ -656,6 +779,9 @@ final class NetworkCaptureStore {
             selectedPathPrefixFilter = nil
         }
         recomputeCounters()
+        entriesRevision &+= 1
+        starredRevision &+= 1
+        invalidateDerivedCaches()
     }
 
     private func recomputeCounters() {
@@ -730,21 +856,45 @@ final class NetworkCaptureStore {
         selectedEntryID = replayed.id
     }
 
-    /// 按主机域名汇总统计（供 Charles / Proxyman 风格「按域名分组」视图使用）
-    func domainSummaries() -> [(host: String, count: Int, errorCount: Int)] {
-        var counts: [String: (count: Int, err: Int)] = [:]
+    private func ensureDomainSummaryCache() {
+        guard cachedDomainSummariesRevision != entriesRevision else { return }
+        var counts: [String: (displayHost: String, count: Int, err: Int)] = [:]
+        counts.reserveCapacity(64)
         for entry in entries where !entry.isMarker && !entry.host.isEmpty {
-            var cur = counts[entry.host] ?? (0, 0)
+            let lower = entry.host.lowercased()
+            var cur = counts[lower] ?? (entry.host, 0, 0)
             cur.count += 1
             if entry.isError { cur.err += 1 }
-            counts[entry.host] = cur
+            counts[lower] = cur
         }
-        return counts
-            .map { (host: $0.key, count: $0.value.count, errorCount: $0.value.err) }
-            .sorted { lhs, rhs in
-                if lhs.count != rhs.count { return lhs.count > rhs.count }
-                return lhs.host < rhs.host
-            }
+        var map: [String: (host: String, count: Int, errorCount: Int)] = [:]
+        map.reserveCapacity(counts.count)
+        var list: [(host: String, count: Int, errorCount: Int)] = []
+        list.reserveCapacity(counts.count)
+        for (lower, val) in counts {
+            let item = (host: val.displayHost, count: val.count, errorCount: val.err)
+            map[lower] = item
+            list.append(item)
+        }
+        list.sort { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            return lhs.host < rhs.host
+        }
+        cachedDomainSummaries = list
+        cachedDomainSummaryMap = map
+        cachedDomainSummariesRevision = entriesRevision
+    }
+
+    /// 按主机域名汇总统计（每批 `entriesRevision` 仅聚合一次，供 Charles / Proxyman 风格「按域名分组」视图使用）
+    func domainSummaries() -> [(host: String, count: Int, errorCount: Int)] {
+        ensureDomainSummaryCache()
+        return cachedDomainSummaries
+    }
+
+    /// 按小写域名 O(1) 查表字典（供侧边栏置顶与静音域名列表零重复聚合读取）
+    func domainSummaryMap() -> [String: (host: String, count: Int, errorCount: Int)] {
+        ensureDomainSummaryCache()
+        return cachedDomainSummaryMap
     }
 
     /// 按主机域名汇总统计（支持二级路径分支统计，供 Charles 风格路径树使用）
@@ -768,25 +918,44 @@ final class NetworkCaptureStore {
     }
 
     func count(for filter: NetworkFocusFilter, projectDomains: [String]) -> Int {
-        let lowerProjectDomains = projectDomains.map { $0.lowercased() }
-        return entries.reduce(0) { acc, entry in
-            guard !entry.isMarker else { return acc }
-            switch filter {
-            case .all:
-                return acc + 1
-            case .projectOnly:
-                if lowerProjectDomains.isEmpty { return acc + 1 }
-                let h = entry.host.lowercased()
-                let matched = lowerProjectDomains.contains { h == $0 || h.hasSuffix(".\($0)") }
-                return acc + (matched ? 1 : 0)
-            case .errorsOnly:
-                return acc + (entry.isError ? 1 : 0)
-            case .mockedOnly:
-                return acc + ((entry.kind == .mocked || entry.kind == .mappedRemote) ? 1 : 0)
-            case .starredOnly:
-                return acc + (starredIDs.contains(entry.id) ? 1 : 0)
-            }
+        let key = FocusCountsCacheKey(
+            entriesRevision: entriesRevision,
+            starredRevision: starredRevision,
+            projectDomains: projectDomains
+        )
+        if cachedFocusCountsKey == key, let hit = cachedFocusCounts[filter] {
+            return hit
         }
+        let lowerProjectDomains = projectDomains.map { $0.lowercased() }
+        var allCount = 0
+        var projectCount = 0
+        var errorCount = 0
+        var mockedCount = 0
+        var starredCount = 0
+        for entry in entries where !entry.isMarker {
+            allCount += 1
+            if lowerProjectDomains.isEmpty {
+                projectCount += 1
+            } else {
+                let h = entry.host.lowercased()
+                if lowerProjectDomains.contains(where: { h == $0 || h.hasSuffix(".\($0)") }) {
+                    projectCount += 1
+                }
+            }
+            if entry.isError { errorCount += 1 }
+            if entry.kind == .mocked || entry.kind == .mappedRemote { mockedCount += 1 }
+            if starredIDs.contains(entry.id) { starredCount += 1 }
+        }
+        let result: [NetworkFocusFilter: Int] = [
+            .all: allCount,
+            .projectOnly: projectCount,
+            .errorsOnly: errorCount,
+            .mockedOnly: mockedCount,
+            .starredOnly: starredCount
+        ]
+        cachedFocusCountsKey = key
+        cachedFocusCounts = result
+        return result[filter] ?? 0
     }
 
     // MARK: - 过滤、高级查询语法与列排序
@@ -808,6 +977,25 @@ final class NetworkCaptureStore {
     }
 
     func filteredEntries(projectDomains: [String], mutedDomains: [String] = []) -> [NetworkCaptureEntry] {
+        let cacheKey = FilterCacheKey(
+            entriesRevision: entriesRevision,
+            starredRevision: starredRevision,
+            focusFilter: focusFilter,
+            contentTypeFilter: contentTypeFilter,
+            statusFilter: statusFilter,
+            selectedHostFilter: selectedHostFilter,
+            selectedPathPrefixFilter: selectedPathPrefixFilter,
+            methodFilter: methodFilter,
+            searchQuery: searchQuery,
+            sortColumn: sortColumn,
+            sortDirection: sortDirection,
+            projectDomains: projectDomains,
+            mutedDomains: mutedDomains
+        )
+        if cachedFilterKey == cacheKey {
+            return cachedFilteredEntries
+        }
+
         let rawQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowerProjectDomains = projectDomains.map { $0.lowercased() }
         let lowerMuted = Set(mutedDomains.map { $0.lowercased() })
@@ -935,6 +1123,8 @@ final class NetworkCaptureStore {
                 }
             }
         }
+        cachedFilterKey = cacheKey
+        cachedFilteredEntries = filtered
         return filtered
     }
 

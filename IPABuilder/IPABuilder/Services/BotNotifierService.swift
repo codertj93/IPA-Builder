@@ -79,6 +79,129 @@ nonisolated enum BotNotifierService {
         await send(bot: bot, context: .sample())
     }
 
+    /// 独立复用底层加签 HTTP 投递通道发送严格脱敏告警（与发版机器人云端分发门禁解耦，绝不触发 @all）。
+    static func sendSanitizedAlert(
+        bot: BotConfig,
+        title: String,
+        markdownBody: String
+    ) async -> BotNotificationOutcome {
+        let webhook = bot.webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !webhook.isEmpty, let baseURL = URL(string: webhook) else {
+            return BotNotificationOutcome(botName: bot.name, platform: bot.platform, succeeded: false, message: "Webhook URL 格式无效")
+        }
+
+        do {
+            switch bot.platform {
+            case .feishu:
+                var payload: [String: Any] = [
+                    "msg_type": "interactive",
+                    "card": [
+                        "config": ["wide_screen_mode": true],
+                        "header": [
+                            "template": "red",
+                            "title": ["tag": "plain_text", "content": title]
+                        ],
+                        "elements": [
+                            ["tag": "div", "text": ["tag": "lark_md", "content": markdownBody]]
+                        ]
+                    ]
+                ]
+                let secret = bot.signingSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !secret.isEmpty {
+                    let ts = String(Int(Date().timeIntervalSince1970))
+                    let stringToSign = "\(ts)\n\(secret)"
+                    let key = SymmetricKey(data: Data(stringToSign.utf8))
+                    let mac = HMAC<SHA256>.authenticationCode(for: Data(), using: key)
+                    payload["timestamp"] = ts
+                    payload["sign"] = Data(mac).base64EncodedString()
+                }
+                let (status, data) = try await postJSON(payload, to: baseURL)
+                if (200...299).contains(status),
+                   let resp = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let code = (resp["code"] as? Int) ?? (resp["StatusCode"] as? Int) {
+                    return BotNotificationOutcome(
+                        botName: bot.name,
+                        platform: .feishu,
+                        succeeded: code == 0,
+                        message: code == 0 ? "飞书异常摘要推送成功" : "飞书返回错误 (code=\(code))"
+                    )
+                }
+                return BotNotificationOutcome(botName: bot.name, platform: .feishu, succeeded: false, message: formatHTTPError(platform: "飞书", status: status, data: data))
+
+            case .dingTalk:
+                let signedURLString = buildDingTalkSignedURL(webhook: webhook, secret: bot.signingSecret)
+                guard let url = URL(string: signedURLString) else {
+                    return BotNotificationOutcome(botName: bot.name, platform: .dingTalk, succeeded: false, message: "钉钉 Webhook URL 拼接失败")
+                }
+                let payload: [String: Any] = [
+                    "msgtype": "markdown",
+                    "markdown": [
+                        "title": title,
+                        "text": "### \(title)\n\n" + formatDingTalkMarkdown(markdownBody)
+                    ],
+                    "at": ["isAtAll": false, "atMobiles": []]
+                ]
+                let (status, data) = try await postJSON(payload, to: url)
+                if (200...299).contains(status),
+                   let resp = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let errcode = resp["errcode"] as? Int {
+                    return BotNotificationOutcome(
+                        botName: bot.name,
+                        platform: .dingTalk,
+                        succeeded: errcode == 0,
+                        message: errcode == 0 ? "钉钉异常摘要推送成功" : "钉钉返回错误 (errcode=\(errcode))"
+                    )
+                }
+                return BotNotificationOutcome(botName: bot.name, platform: .dingTalk, succeeded: false, message: formatHTTPError(platform: "钉钉", status: status, data: data))
+
+            case .weCom:
+                let content = truncateUTF8("## \(title)\n\(markdownBody)", maxBytes: 3950)
+                let payload: [String: Any] = ["msgtype": "markdown", "markdown": ["content": content]]
+                let (status, data) = try await postJSON(payload, to: baseURL)
+                if (200...299).contains(status),
+                   let resp = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let errcode = resp["errcode"] as? Int {
+                    return BotNotificationOutcome(
+                        botName: bot.name,
+                        platform: .weCom,
+                        succeeded: errcode == 0,
+                        message: errcode == 0 ? "企业微信异常摘要推送成功" : "企业微信返回错误 (errcode=\(errcode))"
+                    )
+                }
+                return BotNotificationOutcome(botName: bot.name, platform: .weCom, succeeded: false, message: formatHTTPError(platform: "企业微信", status: status, data: data))
+
+            case .slack:
+                let text = "*\(title)*\n" + markdownBody.replacingOccurrences(of: "**", with: "*")
+                let (status, data) = try await postJSON(["text": text], to: baseURL)
+                let ok = (200...299).contains(status)
+                return BotNotificationOutcome(
+                    botName: bot.name,
+                    platform: .slack,
+                    succeeded: ok,
+                    message: ok ? "Slack 异常摘要推送成功" : formatHTTPError(platform: "Slack", status: status, data: data)
+                )
+
+            case .customWebhook:
+                let payload: [String: Any] = [
+                    "title": title,
+                    "body": markdownBody,
+                    "category": "network_anomaly",
+                    "timestamp": ISO8601DateFormatter().string(from: Date())
+                ]
+                let (status, data) = try await postJSON(payload, to: baseURL)
+                let ok = (200...299).contains(status)
+                return BotNotificationOutcome(
+                    botName: bot.name,
+                    platform: .customWebhook,
+                    succeeded: ok,
+                    message: ok ? "Webhook 异常摘要推送成功 (HTTP \(status))" : formatHTTPError(platform: "Webhook", status: status, data: data)
+                )
+            }
+        } catch {
+            return BotNotificationOutcome(botName: bot.name, platform: bot.platform, succeeded: false, message: error.localizedDescription)
+        }
+    }
+
     // MARK: - 飞书群机器人 (Interactive Card + Optional HMAC-SHA256 Sign)
 
     static func buildFeishuPayload(

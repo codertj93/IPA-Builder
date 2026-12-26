@@ -1254,6 +1254,76 @@ final class IPABuilderTests: XCTestCase {
         renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1180, height: 760), auditName: "v107_resign_workbench_dark")
         store.ipaToolboxSection = 0
 
+        // 网络抓包新面板、断点规则中心、连通性实证诊断、会话快照 Diff、异常群直推及设置页窄/标准双模式视觉验收
+        let sampleErrorEntry = NetworkCaptureEntry(
+            method: "POST",
+            scheme: "https",
+            host: "api.cloudnotes.app",
+            port: 443,
+            path: "/v2/orders/9821",
+            statusCode: 503,
+            durationMs: 1480,
+            responseHeaders: [("Content-Type", "application/json")],
+            responseBodyData: Data(#"{"code":503,"message":"service unavailable"}"#.utf8),
+            kind: .httpsDecrypted
+        )
+        store.networkBreakpointRules = [
+            NetworkBreakpointRule(
+                name: "断点(双向) · /v2/orders/9821",
+                isEnabled: true,
+                method: "POST",
+                hostPattern: "api.cloudnotes.app",
+                pathPattern: "/v2/orders/*",
+                interceptRequest: true,
+                interceptResponse: true
+            )
+        ]
+        store.networkCapture.entries = [sampleErrorEntry]
+        store.networkCapture.totalCapturedCount = 1
+        _ = store.networkCapture.sessionSnapshots.saveLiveSnapshot(name: "改前基线", entries: [sampleErrorEntry])
+        _ = store.networkCapture.sessionSnapshots.saveLiveSnapshot(name: "回归对比", entries: [sampleErrorEntry])
+
+        store.selectedTab = .networkDebugger
+        store.themeMode = .light
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "network_debugger_light_1060")
+        store.themeMode = .dark
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1280, height: 820), auditName: "network_debugger_dark_1280")
+
+        store.selectedTab = .settings
+        store.themeMode = .light
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1060, height: 740), auditName: "settings_1060_light")
+        store.themeMode = .dark
+        renderCheck(MainWorkbenchView(store: store), size: NSSize(width: 1280, height: 820), auditName: "settings_1280_dark")
+
+        renderCheck(
+            NetworkRulesCenterSheet(store: store, initialTab: .breakpoint, onEditMock: { _ in }, onEditMapRemote: { _ in }, onClose: {})
+                .background(Color(red: 0.11, green: 0.12, blue: 0.14))
+                .environment(\.colorScheme, .dark),
+            size: NSSize(width: 660, height: 500),
+            auditName: "rules_breakpoint_dark"
+        )
+        renderCheck(
+            NetworkConnectivityDiagnosticsSheet(capture: store.networkCapture)
+                .background(Color.white)
+                .environment(\.colorScheme, .light),
+            size: NSSize(width: 620, height: 500),
+            auditName: "connectivity_diag_light"
+        )
+        renderCheck(
+            NetworkSessionDiffSheet(store: store, capture: store.networkCapture, onClose: {})
+                .background(Color(red: 0.11, green: 0.12, blue: 0.14))
+                .environment(\.colorScheme, .dark),
+            size: NSSize(width: 780, height: 560),
+            auditName: "session_diff_dark"
+        )
+        renderCheck(
+            NetworkAnomalyPushSheet(store: store, entry: sampleErrorEntry, onClose: {})
+                .background(Color.white)
+                .environment(\.colorScheme, .light),
+            size: NSSize(width: 580, height: 420),
+            auditName: "anomaly_push_light"
+        )
+
         // 注入 v1.0.7 结构化失败诊断与 5 阶段耗时瀑布条视觉验收
         if let proj = store.selectedProject {
             store.selectedTab = .build
@@ -1444,7 +1514,10 @@ final class IPABuilderTests: XCTestCase {
             return
         }
 
-        let assetsDir = URL(fileURLWithPath: Self.repoRootPath()).appendingPathComponent("docs/assets").path
+        let customOutDir = "/tmp/ipabuilder_render_docs_out"
+        let assetsDir = FileManager.default.fileExists(atPath: customOutDir)
+            ? customOutDir
+            : URL(fileURLWithPath: Self.repoRootPath()).appendingPathComponent("docs/assets").path
         try FileManager.default.createDirectory(atPath: assetsDir, withIntermediateDirectories: true)
 
         let demoStore = makeDemoShowcaseStore()
@@ -1504,7 +1577,17 @@ final class IPABuilderTests: XCTestCase {
             )
         ]
         demoStore.backdropStyle = .studioObsidian
-        if let latest = demoStore.latestBuildRecord {
+        if var latest = demoStore.latestBuildRecord {
+            latest.usedCleanBuild = false
+            latest.developerDirUsed = ""
+            latest.isArchiveReexport = false
+            latest.stageTimings = [
+                BuildStageTiming(stage: .prepare, durationSeconds: 4, succeeded: true),
+                BuildStageTiming(stage: .archive, durationSeconds: 48, succeeded: true),
+                BuildStageTiming(stage: .exportIPA, durationSeconds: 12, succeeded: true)
+            ]
+            demoStore.latestBuildRecord = latest
+
             var r2 = latest
             r2.id = UUID()
             r2.version = "2.3.9"
@@ -1512,7 +1595,12 @@ final class IPABuilderTests: XCTestCase {
             r2.ipaPath = "/Users/dev/Library/Application Support/IPABuilder/Archives/CloudNotes/CloudNotes_2.3.9_dev.ipa"
             r2.ipaSizeBytes = 35_800_000
             r2.finishedAt = Date().addingTimeInterval(-86400)
-            r2.startedAt = r2.finishedAt.addingTimeInterval(-54)
+            r2.startedAt = r2.finishedAt.addingTimeInterval(-76)
+            r2.stageTimings = [
+                BuildStageTiming(stage: .prepare, durationSeconds: 4, succeeded: true),
+                BuildStageTiming(stage: .archive, durationSeconds: 60, succeeded: true),
+                BuildStageTiming(stage: .exportIPA, durationSeconds: 12, succeeded: true)
+            ]
             var r3 = latest
             r3.id = UUID()
             r3.version = "2.3.8"
@@ -1521,6 +1609,11 @@ final class IPABuilderTests: XCTestCase {
             r3.ipaSizeBytes = 34_100_000
             r3.finishedAt = Date().addingTimeInterval(-86400 * 3)
             r3.startedAt = r3.finishedAt.addingTimeInterval(-68)
+            r3.stageTimings = [
+                BuildStageTiming(stage: .prepare, durationSeconds: 4, succeeded: true),
+                BuildStageTiming(stage: .archive, durationSeconds: 52, succeeded: true),
+                BuildStageTiming(stage: .exportIPA, durationSeconds: 12, succeeded: true)
+            ]
             demoStore.buildHistory = [latest, r2, r3]
         }
 
@@ -1673,6 +1766,10 @@ final class IPABuilderTests: XCTestCase {
         demoStore.networkMockRules = [
             NetworkMockRule(name: "订单列表空态演练", isEnabled: true, hostPattern: "api.cloudnotes.dev", pathPattern: "/api/v2/orders*", method: "GET", statusCode: 200, delayMs: 120, responseBody: "{\"code\":0,\"data\":[]}")
         ]
+        demoStore.networkBreakpointRules = [
+            NetworkBreakpointRule(name: "断点(双向) · /api/v2/checkout/verify", isEnabled: true, method: "POST", hostPattern: "api.cloudnotes.dev", pathPattern: "/api/v2/checkout/*", interceptRequest: true, interceptResponse: true)
+        ]
+        demoStore.networkCapture.breakpointQueue.isEnabled = true
         let sampleJSONText = """
         {
           "code": 0,
@@ -1793,7 +1890,7 @@ final class IPABuilderTests: XCTestCase {
         view: V,
         appearance: NSAppearance,
         outputPath: String,
-        retinaScale: CGFloat = 1.0
+        retinaScale: CGFloat = 2.0
     ) throws {
         let size = NSSize(width: 1260, height: 780)
         let window = NSWindow(
@@ -1839,6 +1936,49 @@ final class IPABuilderTests: XCTestCase {
             return
         }
         try pngData.write(to: URL(fileURLWithPath: outputPath))
+    }
+
+    private static func makeSyntheticPNGData() -> Data? {
+        let size = 128
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: size,
+            pixelsHigh: size,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
+            let rect = NSRect(x: 0, y: 0, width: size, height: size)
+            let path = NSBezierPath(roundedRect: rect, xRadius: 28, yRadius: 28)
+            path.addClip()
+            let grad = NSGradient(
+                starting: NSColor(calibratedRed: 0.14, green: 0.56, blue: 0.98, alpha: 1.0),
+                ending: NSColor(calibratedRed: 0.24, green: 0.36, blue: 0.92, alpha: 1.0)
+            )
+            grad?.draw(in: rect, angle: -45)
+
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 72, weight: .bold),
+                .foregroundColor: NSColor.white
+            ]
+            let label = NSAttributedString(string: "C", attributes: attrs)
+            let textSize = label.size()
+            let textOrigin = NSPoint(
+                x: (CGFloat(size) - textSize.width) / 2,
+                y: (CGFloat(size) - textSize.height) / 2 - 2
+            )
+            label.draw(at: textOrigin)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.representation(using: .png, properties: [:])
     }
 
     @MainActor
@@ -1953,7 +2093,7 @@ final class IPABuilderTests: XCTestCase {
             allSchemes: ["CloudNotes", "CloudNotesWidget"],
             configurations: ["Debug", "Staging", "Release"],
             targets: ["CloudNotes", "CloudNotesWidget"],
-            appIconPath: URL(fileURLWithPath: Self.repoRootPath()).appendingPathComponent("docs/assets/logo.png").path,
+            appIconPath: nil,
             dependencyStatus: dep,
             gitInfo: git,
             infoPlist: plist,
@@ -2073,7 +2213,7 @@ final class IPABuilderTests: XCTestCase {
             minimumOSVersion: "15.0",
             executableName: "CloudNotes",
             architectures: ["arm64"],
-            extractedIconData: try? Data(contentsOf: URL(fileURLWithPath: Self.repoRootPath()).appendingPathComponent("docs/assets/logo.png")),
+            extractedIconData: Self.makeSyntheticPNGData(),
             signingAuthority: "Apple Development: OpenSource Dev (TEAM88)",
             profileName: "CloudNotes Development",
             profileUUID: "1111-2222-3333-4444-555566667777",
@@ -3480,7 +3620,7 @@ final class IPABuilderTests: XCTestCase {
         store.clearPendingQueue()
         XCTAssertEqual(store.pendingQueueCount, 0)
 
-        // 2. 签名与描述文件资产管家：临期/过期分类 + 真实临时文件一键清理
+        // 2. 签名与描述文件资产管家：临期/过期分类 + 真实临时文件一键清理（使用隔离 storageDirectory 实测磁盘清理，同时保持 inMemoryOnly 零磁盘语义）
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ipabuilder-profiles-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -3491,7 +3631,9 @@ final class IPABuilderTests: XCTestCase {
         FileManager.default.createFile(atPath: expiredFile, contents: Data("dummy".utf8))
         FileManager.default.createFile(atPath: validFile, contents: Data("dummy".utf8))
 
-        store.localProvisioningProfiles = [
+        let diskStore = AppStore(storageDirectory: tmpDir)
+        diskStore.projects = [proj]
+        diskStore.localProvisioningProfiles = [
             ProvisioningProfileInfo(
                 uuid: "EXP-1",
                 name: "Expired Profile",
@@ -3518,16 +3660,16 @@ final class IPABuilderTests: XCTestCase {
             )
         ]
 
-        store.projects[0].manualProfileUUID = "EXP-1"
-        XCTAssertEqual(store.expiredProvisioningProfiles.count, 1)
-        XCTAssertEqual(store.expiringSoonProvisioningProfiles.count, 1)
+        diskStore.projects[0].manualProfileUUID = "EXP-1"
+        XCTAssertEqual(diskStore.expiredProvisioningProfiles.count, 1)
+        XCTAssertEqual(diskStore.expiringSoonProvisioningProfiles.count, 1)
 
-        let cleaned = store.cleanupExpiredProvisioningProfiles()
+        let cleaned = diskStore.cleanupExpiredProvisioningProfiles()
         XCTAssertEqual(cleaned, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: expiredFile), "已过期描述文件必须从磁盘移除")
         XCTAssertTrue(FileManager.default.fileExists(atPath: validFile), "有效/临期描述文件绝不能被误删")
-        XCTAssertEqual(store.localProvisioningProfiles.count, 1)
-        XCTAssertEqual(store.projects[0].manualProfileUUID, "", "清理已过期描述文件后，关联工程中失效的 manualProfileUUID 必须同步清空")
+        XCTAssertEqual(diskStore.localProvisioningProfiles.count, 1)
+        XCTAssertEqual(diskStore.projects[0].manualProfileUUID, "", "清理已过期描述文件后，关联工程中失效的 manualProfileUUID 必须同步清空")
     }
 
     @MainActor

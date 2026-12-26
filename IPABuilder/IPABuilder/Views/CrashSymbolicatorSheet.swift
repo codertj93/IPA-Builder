@@ -19,6 +19,8 @@ struct CrashSymbolicatorSheet: View {
     @State private var selectedDSYMPath: String = ""
     @State private var vaultMatch: DSYMVaultMatch? = nil
     @State private var vaultMatchTask: Task<Void, Never>? = nil
+    @State private var crashLoadTask: Task<Void, Never>? = nil
+    @State private var crashLoadGeneration: UInt64 = 0
     @State private var isMatchingVault = false
     @State private var isSymbolicating = false
     @State private var symbolicatorError: String? = nil
@@ -65,6 +67,18 @@ struct CrashSymbolicatorSheet: View {
                 rawCrashText = pendingRaw
                 parseCurrentInput()
             }
+        }
+        .onDisappear {
+            crashLoadGeneration &+= 1
+            crashLoadTask?.cancel()
+            crashLoadTask = nil
+            vaultMatchTask?.cancel()
+            vaultMatchTask = nil
+        }
+        .onChange(of: inputMode) { _, _ in
+            crashLoadGeneration &+= 1
+            crashLoadTask?.cancel()
+            crashLoadTask = nil
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedFiles(providers)
@@ -442,16 +456,47 @@ struct CrashSymbolicatorSheet: View {
         }
     }
 
+    private func loadCrashFileAsync(from url: URL, preallocatedGeneration: UInt64? = nil) {
+        crashLoadTask?.cancel()
+        let generation: UInt64
+        if let preallocatedGeneration {
+            guard crashLoadGeneration == preallocatedGeneration else { return }
+            generation = preallocatedGeneration
+        } else {
+            crashLoadGeneration &+= 1
+            generation = crashLoadGeneration
+        }
+        symbolicatorError = nil
+        crashLoadTask = Task {
+            do {
+                let content = try await Task.detached(priority: .userInitiated) {
+                    try SafeBoundedTextReader.readUTF8(at: url)
+                }.value
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard self.crashLoadGeneration == generation else { return }
+                    self.inputMode = 0
+                    self.rawCrashText = content
+                    self.parseCurrentInput()
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard self.crashLoadGeneration == generation else { return }
+                    self.symbolicatorError = error.localizedDescription
+                }
+            }
+        }
+    }
+
     private func chooseCrashLogFile() {
         let panel = NSOpenPanel()
         panel.title = "选择 iOS 崩溃日志文件（.ips / .crash）"
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url,
-           let content = try? String(contentsOf: url, encoding: .utf8) {
-            rawCrashText = content
-            parseCurrentInput()
+        if panel.runModal() == .OK, let url = panel.url {
+            loadCrashFileAsync(from: url)
         }
     }
 
@@ -470,18 +515,21 @@ struct CrashSymbolicatorSheet: View {
     private func handleDroppedFiles(_ providers: [NSItemProvider]) -> Bool {
         for provider in providers {
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                // 在用户拖放瞬间即分配代次，防止早先较慢的拖放回调迟到覆盖较新输入或在关闭后重启任务
+                crashLoadGeneration &+= 1
+                let dropGen = crashLoadGeneration
+                crashLoadTask?.cancel()
                 provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                     guard let data = item as? Data,
                           let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
                     let ext = url.pathExtension.lowercased()
                     Task { @MainActor in
+                        guard self.crashLoadGeneration == dropGen else { return }
                         if ext == "dsym" || ext == "zip" {
                             selectedDSYMPath = url.path
                             vaultMatch = nil
-                        } else if let content = try? String(contentsOf: url, encoding: .utf8) {
-                            inputMode = 0
-                            rawCrashText = content
-                            parseCurrentInput()
+                        } else {
+                            loadCrashFileAsync(from: url, preallocatedGeneration: dropGen)
                         }
                     }
                 }

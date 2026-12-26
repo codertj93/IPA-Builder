@@ -7,6 +7,7 @@ struct CommandPaletteSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var selectedIndex = 0
+    @State private var showConfirmCleanIsolatedCache = false
     @FocusState private var searchFocused: Bool
 
     private struct PaletteCommand: Identifiable {
@@ -16,6 +17,7 @@ struct CommandPaletteSheet: View {
         let icon: String
         let tint: Color
         var moduleTab: WorkspaceTab? = nil
+        var keepsSheetOpen: Bool = false
         let keywords: String
         let action: () -> Void
     }
@@ -82,6 +84,17 @@ struct CommandPaletteSheet: View {
                 }
             ))
             list.append(PaletteCommand(
+                id: "act-deep-rescan",
+                title: "深度重扫当前工程（绕过扫描缓存 ⌥⌘R）",
+                subtitle: "强制忽略内容摘要缓存，完整重新执行 xcodebuild 与签名/分发复验",
+                icon: "arrow.triangle.2.circlepath",
+                tint: .orange,
+                keywords: "deep rescan cache bypass 深度重扫 绕过缓存 强制扫描",
+                action: {
+                    Task { await store.rescanProject(id: proj.id, bypassScanCache: true) }
+                }
+            ))
+            list.append(PaletteCommand(
                 id: "act-xcode",
                 title: "在 Xcode 中打开（\(proj.displayTitle)）",
                 subtitle: proj.lastScan?.buildContainerDescription ?? proj.rootPath,
@@ -134,6 +147,69 @@ struct CommandPaletteSheet: View {
                 store.openNetworkDebugger()
             }
         ))
+        list.append(PaletteCommand(
+            id: "act-toggle-breakpoints",
+            title: store.networkCapture.breakpointQueue.isEnabled ? "暂停抓包实时断点（原样放行）" : "开启抓包实时断点监听",
+            subtitle: "当前 \(store.networkBreakpointRules.filter(\.isEnabled).count) 条启用规则，关闭后所有挂起请求将立即原样放行",
+            icon: store.networkCapture.breakpointQueue.isEnabled ? "pause.circle.fill" : "pause.circle",
+            tint: .orange,
+            keywords: "breakpoint 断点 拦截 改包 放行",
+            action: {
+                store.networkCapture.breakpointQueue.isEnabled.toggle()
+                let enabled = store.networkCapture.breakpointQueue.isEnabled
+                store.showToast(enabled ? "已开启实时断点总开关" : "已关闭实时断点并原样放行挂起请求")
+            }
+        ))
+        list.append(PaletteCommand(
+            id: "act-network-diagnostics",
+            title: "打开抓包四步连通性实证诊断",
+            subtitle: "排查代理端口、局域网连通、证书安装信任与防火墙状态",
+            icon: "stethoscope",
+            tint: .teal,
+            keywords: "diagnostics connectivity firewall cert 诊断 连通 防火墙 证书",
+            action: {
+                store.networkCapture.pendingOpenDiagnosticsSheet = true
+                store.openNetworkDebugger()
+            }
+        ))
+        list.append(PaletteCommand(
+            id: "act-network-session-diff",
+            title: "打开抓包会话快照与批量接口 Diff",
+            subtitle: "纯内存保存最多 5 份快照（≤ 32 MiB），批量比对接口增删、状态回归与 Schema 变化",
+            icon: "arrow.left.arrow.right.square",
+            tint: .purple,
+            keywords: "snapshot diff har schema 会话 快照 对比 差异",
+            action: {
+                store.networkCapture.pendingOpenSessionDiffSheet = true
+                store.openNetworkDebugger()
+            }
+        ))
+        list.append(PaletteCommand(
+            id: "act-clean-isolated-cache",
+            title: "清理闲置隔离构建缓存…",
+            subtitle: "二次确认后清理 ~/Library/Caches/IPABuilder 闲置分区，绝不触碰 Xcode 共享目录",
+            icon: "trash.circle",
+            tint: .red,
+            keepsSheetOpen: true,
+            keywords: "cache clean deriveddata 缓存 清理 隔离 构建",
+            action: {
+                showConfirmCleanIsolatedCache = true
+            }
+        ))
+        if !store.hiddenSidebarTabs.isEmpty {
+            list.append(PaletteCommand(
+                id: "act-restore-sidebar-tabs",
+                title: "恢复全部隐藏的侧边栏工具（\(store.hiddenSidebarTabs.count) 项）",
+                subtitle: "重新在左侧栏常驻显示已隐藏的辅助调试模块",
+                icon: "sidebar.squares.left",
+                tint: .blue,
+                keywords: "sidebar restore hide 侧边栏 恢复 显示 隐藏",
+                action: {
+                    store.restoreAllHiddenSidebarTabs()
+                    store.showToast("已恢复全部侧边栏工具项")
+                }
+            ))
+        }
 
         list.append(PaletteCommand(
             id: "act-device-hub",
@@ -404,9 +480,41 @@ struct CommandPaletteSheet: View {
             selectedIndex = 0
             searchFocused = true
         }
+        .confirmationDialog(
+            "确认清理闲置隔离构建缓存？",
+            isPresented: $showConfirmCleanIsolatedCache,
+            titleVisibility: .visible
+        ) {
+            Button("清理闲置编译产物（保留 SwiftPM 依赖）", role: .destructive) {
+                dismiss()
+                Task {
+                    let res = await Task.detached(priority: .userInitiated) {
+                        BuildCacheManager.cleanAllIdleCaches(includeSourcePackages: false)
+                    }.value
+                    let freed = FormatHelper.bytes(res.reclaimedBytes)
+                    await MainActor.run {
+                        if res.removedCount > 0 {
+                            let skipNote = res.skippedInUseCount > 0 ? "（已跳过 \(res.skippedInUseCount) 个编译中分区）" : ""
+                            store.showToast("已清理 \(res.removedCount) 处闲置隔离缓存，释放 \(freed)\(skipNote)")
+                        } else if res.skippedInUseCount > 0 {
+                            store.showToast("所有缓存分区正被编译任务占用，已自动保护跳过", isError: true)
+                        } else {
+                            store.showToast("当前暂无可清理的闲置隔离缓存")
+                        }
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将自动跳过正在执行打包的持锁分区，绝不触碰用户 Xcode 共享 DerivedData 目录。")
+        }
     }
 
     private func run(_ cmd: PaletteCommand) {
+        if cmd.keepsSheetOpen {
+            cmd.action()
+            return
+        }
         dismiss()
         // 延迟一帧执行，确保弹窗退场不被 NSOpenPanel 等模态面板阻塞
         DispatchQueue.main.async {

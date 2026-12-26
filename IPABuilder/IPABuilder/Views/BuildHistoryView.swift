@@ -446,36 +446,9 @@ struct BuildHistoryView: View {
             }
         }
         .sheet(item: $inspectingLogRecord) { rec in
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("构建日志 · \(rec.ipaFileName)")
-                        .font(AppFont.display(15, weight: .bold))
-                    Spacer()
-                    Button("复制日志") {
-                        ClipboardHelper.copy(rec.logSnippet)
-                        store.showToast("已复制日志片段")
-                    }
-                    Button("关闭") { inspectingLogRecord = nil }
-                        .keyboardShortcut(.cancelAction)
-                }
-                Divider()
-                ScrollView {
-                    Text(rec.logSnippet.isEmpty ? "无日志内容" : rec.logSnippet)
-                        .font(AppFont.code(11.5))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(10)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.09), lineWidth: AppStroke.hairline)
-                )
+            BuildLogInspectionSheet(store: store, record: rec) {
+                inspectingLogRecord = nil
             }
-            .padding(20)
-            .frame(width: 720, height: 500)
-            .environment(\.colorScheme, store.resolvedColorScheme)
-            .preferredColorScheme(store.resolvedColorScheme)
         }
         .sheet(item: $qrPreviewURL) { draft in
             let link = draft.value
@@ -660,6 +633,16 @@ struct BuildHistoryView: View {
                 HStack(spacing: 16) {
                     Label("体积：\(record.formattedFileSize)", systemImage: "internaldrive")
                     Label("耗时：\(record.formattedDuration)", systemImage: "timer")
+                    if record.status == .succeeded {
+                        let cmp = BuildTimingComparisonService.compare(current: record, against: store.buildHistory)
+                        let tint: Color = cmp.isRegression ? .orange : (cmp.isImprovement ? .green : .secondary)
+                        Text(cmp.compactBadgeText)
+                            .font(AppFont.micro)
+                            .foregroundStyle(tint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(tint.opacity(0.10), in: Capsule())
+                    }
                     Label("配置：\(record.scheme) / \(record.configuration)", systemImage: "hammer")
                     Spacer()
                 }
@@ -1409,5 +1392,76 @@ struct BuildHistoryView: View {
         }
         .padding(22)
         .frame(width: 480)
+    }
+}
+
+/// 历史构建日志查看与复制弹窗：统一走按需外置读取，缺失外置文件时优雅降级展示内联摘要并提示。
+private struct BuildLogInspectionSheet: View {
+    @Bindable var store: AppStore
+    let record: BuildRecord
+    let onClose: () -> Void
+
+    @State private var loadedText: String = ""
+    @State private var isLoading: Bool = true
+    @State private var missingExternalFile: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("构建日志 · \(record.ipaFileName)")
+                    .font(AppFont.display(15, weight: .bold))
+                Spacer()
+                Button("复制日志") {
+                    let toCopy = loadedText.isEmpty ? BuildLogArchiveStore.sanitize(record.logSnippet) : loadedText
+                    ClipboardHelper.copy(toCopy)
+                    store.showToast(missingExternalFile ? "外置日志已缺失，已复制保留摘要" : "已复制构建日志")
+                }
+                .disabled(isLoading)
+                Button("关闭", action: onClose)
+                    .keyboardShortcut(.cancelAction)
+            }
+            if missingExternalFile {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text("外置完整日志文件已缺失或被清理，当前展示保留的脱敏摘要。")
+                        .font(AppFont.captionRegular)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: AppRadius.badge, style: .continuous))
+            }
+            Divider()
+            ScrollView {
+                if isLoading {
+                    ProgressView("正在读取构建日志…")
+                        .frame(maxWidth: .infinity, minHeight: 160)
+                } else {
+                    Text(loadedText.isEmpty ? "无日志内容" : loadedText)
+                        .font(AppFont.code(11.5))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(10)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: AppStroke.hairline)
+            )
+        }
+        .padding(20)
+        .frame(width: 720, height: 500)
+        .environment(\.colorScheme, store.resolvedColorScheme)
+        .preferredColorScheme(store.resolvedColorScheme)
+        .task(id: record.id) {
+            isLoading = true
+            let result = await store.loadBuildLogText(for: record)
+            guard !Task.isCancelled else { return }
+            loadedText = result.text
+            missingExternalFile = result.missingExternalFile
+            isLoading = false
+        }
     }
 }

@@ -127,13 +127,15 @@ nonisolated enum ShellRunner {
     ///   - arguments: 直接传递给工具的参数。
     ///   - timeout: 查询时间上限。
     /// - Returns: 完成时返回标准输出，超时和取消分别返回 124 和 130，丢弃不完整数据。
-    static func inspect(executable: String, arguments: [String], timeout: Duration) async -> ShellResult {
+    static func inspect(executable: String, arguments: [String], extraEnv: [String: String] = [:], timeout: Duration) async -> ShellResult {
         let cancelled = ShellResult(exitCode: 130, stdout: "", stderr: "查询已取消")
         guard !Task.isCancelled else { return cancelled }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
-        process.environment = enrichedEnvironment(extra: ["GIT_TERMINAL_PROMPT": "0"])
+        var env = extraEnv
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        process.environment = enrichedEnvironment(extra: env)
         process.standardInput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         guard let file = tmpfile() else {

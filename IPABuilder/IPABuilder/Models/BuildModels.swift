@@ -213,11 +213,16 @@ nonisolated struct BuildDiagnosticItem: Identifiable, Codable, Sendable, Hashabl
     var suggestIsolatedSPMRetry: Bool = false
     /// 自愈式修复：打开 macOS 钥匙串访问解锁登录钥匙串
     var suggestUnlockKeychain: Bool = false
+    /// R3.3 就地自愈：清理本工程专属隔离缓存并重试（绝不触碰 Xcode 共享 DerivedData）
+    var suggestCleanIsolatedCacheRetry: Bool = false
+    /// R3.3 就地自愈：一键复制 `xcode-select` 修复命令
+    var suggestCopyXcodeSelectFix: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case id, category, title, suggestion, rawDetail, sourceFilePath, sourceLine
         case quickAction, suggestCleanRetry, suggestIncrementBuildRetry, suggestOpenSigningAssets
         case suggestDisableUserScriptSandboxingRetry, suggestIsolatedSPMRetry, suggestUnlockKeychain
+        case suggestCleanIsolatedCacheRetry, suggestCopyXcodeSelectFix
     }
 
     init(
@@ -234,7 +239,9 @@ nonisolated struct BuildDiagnosticItem: Identifiable, Codable, Sendable, Hashabl
         suggestOpenSigningAssets: Bool = false,
         suggestDisableUserScriptSandboxingRetry: Bool = false,
         suggestIsolatedSPMRetry: Bool = false,
-        suggestUnlockKeychain: Bool = false
+        suggestUnlockKeychain: Bool = false,
+        suggestCleanIsolatedCacheRetry: Bool = false,
+        suggestCopyXcodeSelectFix: Bool = false
     ) {
         self.id = id
         self.category = category
@@ -250,6 +257,8 @@ nonisolated struct BuildDiagnosticItem: Identifiable, Codable, Sendable, Hashabl
         self.suggestDisableUserScriptSandboxingRetry = suggestDisableUserScriptSandboxingRetry
         self.suggestIsolatedSPMRetry = suggestIsolatedSPMRetry
         self.suggestUnlockKeychain = suggestUnlockKeychain
+        self.suggestCleanIsolatedCacheRetry = suggestCleanIsolatedCacheRetry
+        self.suggestCopyXcodeSelectFix = suggestCopyXcodeSelectFix
     }
 
     init(from decoder: Decoder) throws {
@@ -268,6 +277,8 @@ nonisolated struct BuildDiagnosticItem: Identifiable, Codable, Sendable, Hashabl
         suggestDisableUserScriptSandboxingRetry = try c.decodeIfPresent(Bool.self, forKey: .suggestDisableUserScriptSandboxingRetry) ?? false
         suggestIsolatedSPMRetry = try c.decodeIfPresent(Bool.self, forKey: .suggestIsolatedSPMRetry) ?? false
         suggestUnlockKeychain = try c.decodeIfPresent(Bool.self, forKey: .suggestUnlockKeychain) ?? false
+        suggestCleanIsolatedCacheRetry = try c.decodeIfPresent(Bool.self, forKey: .suggestCleanIsolatedCacheRetry) ?? false
+        suggestCopyXcodeSelectFix = try c.decodeIfPresent(Bool.self, forKey: .suggestCopyXcodeSelectFix) ?? false
     }
 
     var sourceLocationLabel: String? {
@@ -338,6 +349,8 @@ nonisolated struct BuildRequest: Sendable {
     var flutterObfuscate: Bool = false
     var runUnitTestsBeforeBuild: Bool = false
     var useIsolatedSPMCache: Bool = false
+    var derivedDataPolicy: BuildDerivedDataPolicy = .persistentIsolated
+    var cacheRootOverride: URL? = nil
 
     // 极速再导出与自愈式构建参数
     var retainLatestXCArchive: Bool = false
@@ -384,6 +397,12 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
     var iconBadged: Bool = false
     /// 可选保留的 .xcarchive 路径，支持 15 秒免编译换渠道极速再导出
     var retainedArchivePath: String? = nil
+    /// 完整日志是否已按需外置归档至同根 BuildLogs/<id>.log（旧版 state.json 缺省解码为 false）
+    var hasExternalLogFile: Bool = false
+    /// R3.3 编译耗时同比元数据（严格向后兼容，旧记录解码为 nil 并标「暂无可比基线」，绝不按 0 估算或从 retainedArchivePath 推断）
+    var usedCleanBuild: Bool? = nil
+    var developerDirUsed: String? = nil
+    var isArchiveReexport: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, projectID, projectName, bundleIdentifier, scheme, configuration
@@ -394,6 +413,7 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         case stageTimings, diagnostics, dsymUUIDs, dsymUploadOutcomes
         case ascProcessingState, ascBuildID, buildTimingTopTasks, sizeDeltaFromPreviousBytes
         case dartSymbolsPath, jsSourceMapPath, environmentTag, iconBadged, retainedArchivePath
+        case hasExternalLogFile, usedCleanBuild, developerDirUsed, isArchiveReexport
     }
 
     init(
@@ -432,7 +452,11 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         jsSourceMapPath: String? = nil,
         environmentTag: ReleaseEnvironmentTag = .none,
         iconBadged: Bool = false,
-        retainedArchivePath: String? = nil
+        retainedArchivePath: String? = nil,
+        hasExternalLogFile: Bool = false,
+        usedCleanBuild: Bool? = nil,
+        developerDirUsed: String? = nil,
+        isArchiveReexport: Bool? = nil
     ) {
         self.id = id
         self.projectID = projectID
@@ -470,6 +494,10 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         self.environmentTag = environmentTag
         self.iconBadged = iconBadged
         self.retainedArchivePath = retainedArchivePath
+        self.hasExternalLogFile = hasExternalLogFile
+        self.usedCleanBuild = usedCleanBuild
+        self.developerDirUsed = developerDirUsed
+        self.isArchiveReexport = isArchiveReexport
     }
 
     init(from decoder: Decoder) throws {
@@ -510,6 +538,10 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         environmentTag = try c.decodeIfPresent(ReleaseEnvironmentTag.self, forKey: .environmentTag) ?? .none
         iconBadged = try c.decodeIfPresent(Bool.self, forKey: .iconBadged) ?? false
         retainedArchivePath = try c.decodeIfPresent(String.self, forKey: .retainedArchivePath)
+        hasExternalLogFile = try c.decodeIfPresent(Bool.self, forKey: .hasExternalLogFile) ?? false
+        usedCleanBuild = try c.decodeIfPresent(Bool.self, forKey: .usedCleanBuild)
+        developerDirUsed = try c.decodeIfPresent(String.self, forKey: .developerDirUsed)
+        isArchiveReexport = try c.decodeIfPresent(Bool.self, forKey: .isArchiveReexport)
     }
 
     var formattedDSYMSize: String {

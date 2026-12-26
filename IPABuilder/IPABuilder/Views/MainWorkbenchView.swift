@@ -9,6 +9,8 @@ extension Notification.Name {
 struct MainWorkbenchView: View {
     @Bindable var store: AppStore
     @State private var isDropTargeted = false
+    @State private var dropTask: Task<Void, Never>? = nil
+    @State private var dropGeneration: UInt64 = 0
 
     var body: some View {
         NavigationSplitView {
@@ -155,32 +157,46 @@ struct MainWorkbenchView: View {
                 .environment(\.colorScheme, store.resolvedColorScheme)
                 .preferredColorScheme(store.resolvedColorScheme)
         }
+        .onDisappear {
+            dropGeneration &+= 1
+            dropTask?.cancel()
+            dropTask = nil
+        }
     }
 
     private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
         let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
         guard !fileProviders.isEmpty else { return false }
 
-        Task { @MainActor in
+        dropTask?.cancel()
+        dropGeneration &+= 1
+        let generation = dropGeneration
+        dropTask = Task { @MainActor in
             var droppedURLs: [URL] = []
             for provider in fileProviders {
+                guard !Task.isCancelled, dropGeneration == generation else { return }
                 if let url = await Self.loadDroppedFileURL(from: provider) {
                     droppedURLs.append(url)
                 }
             }
-            guard !droppedURLs.isEmpty else { return }
+            guard !Task.isCancelled, dropGeneration == generation, !droppedURLs.isEmpty else { return }
 
             var projectPaths: [String] = []
             var provisioningPaths: [String] = []
 
             for fileURL in droppedURLs {
+                guard !Task.isCancelled, dropGeneration == generation else { return }
                 let path = fileURL.path
                 let ext = fileURL.pathExtension.lowercased()
                 if ["json", "xml", "plist"].contains(ext), !fileURL.hasDirectoryPath {
                     do {
                         let source = try await Task.detached(priority: .userInitiated) { try ModelSample.read(fileURL) }.value
+                        guard !Task.isCancelled, dropGeneration == generation else { return }
                         ModelWorkspace.open(jsonText: source, store: store)
-                    } catch { store.showToast(error.localizedDescription, isError: true) }
+                    } catch {
+                        guard !Task.isCancelled, dropGeneration == generation else { return }
+                        store.showToast(error.localizedDescription, isError: true)
+                    }
                 } else if ext == "ipa" {
                     store.inspectIPA(at: path)
                 } else if ext == "xcarchive" {
@@ -191,10 +207,15 @@ struct MainWorkbenchView: View {
                         store.showToast("请先导入并选中对应工程，再拖入 .xcarchive 执行免编译重导", isError: true)
                     }
                 } else if ext == "ips" || ext == "crash" {
-                    if let raw = try? String(contentsOfFile: path, encoding: .utf8) {
+                    do {
+                        let raw = try await Task.detached(priority: .userInitiated) {
+                            try SafeBoundedTextReader.readUTF8(at: fileURL)
+                        }.value
+                        guard !Task.isCancelled, dropGeneration == generation else { return }
                         store.openCrashSymbolicator(rawCrashText: raw)
-                    } else {
-                        store.showToast("无法读取拖入的崩溃日志文件", isError: true)
+                    } catch {
+                        guard !Task.isCancelled, dropGeneration == generation else { return }
+                        store.showToast(error.localizedDescription, isError: true)
                     }
                 } else if ext == "p12" || ext == "cer" || ext == "pem" {
                     NSWorkspace.shared.open(URL(fileURLWithPath: path))

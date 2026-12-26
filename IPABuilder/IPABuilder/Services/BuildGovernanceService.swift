@@ -424,42 +424,4 @@ nonisolated enum BuildGovernanceService {
             deepLinks: project.deepLinkTemplates
         )
     }
-
-    // MARK: - 9. Per-Project DerivedData Size & Safe Cleanup
-
-    static func projectDerivedDataDirectories(matching projectName: String) -> [URL] {
-        let fm = FileManager.default
-        let root = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Developer/Xcode/DerivedData")
-        guard let entries = try? fm.contentsOfDirectory(atPath: root.path) else { return [] }
-        let normalized = projectName.replacingOccurrences(of: " ", with: "_").lowercased()
-        guard normalized.count >= 2 else { return [] }
-        return entries.compactMap { entry in
-            let lower = entry.lowercased()
-            if lower.hasPrefix(normalized + "-") {
-                return root.appendingPathComponent(entry)
-            }
-            return nil
-        }
-    }
-
-    static func derivedDataBytes(forProjectName name: String) -> Int64 {
-        projectDerivedDataDirectories(matching: name).reduce(0) { acc, url in
-            acc + ProjectScanner.computeDirectorySize(atPath: url.path)
-        }
-    }
-
-    static func cleanProjectDerivedData(forProjectName name: String) -> (removedCount: Int, reclaimedBytes: Int64) {
-        let fm = FileManager.default
-        let dirs = projectDerivedDataDirectories(matching: name)
-        var removed = 0
-        var reclaimed: Int64 = 0
-        for dir in dirs {
-            let sz = ProjectScanner.computeDirectorySize(atPath: dir.path)
-            if (try? fm.removeItem(at: dir)) != nil {
-                removed += 1
-                reclaimed += sz
-            }
-        }
-        return (removed, reclaimed)
-    }
 }

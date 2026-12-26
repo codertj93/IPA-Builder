@@ -14,6 +14,7 @@ struct NetworkRulesCenterSheet: View {
     enum RulesTab: String, CaseIterable, Identifiable {
         case mock = "本地 Mock"
         case mapRemote = "Map Remote 映射"
+        case breakpoint = "实时断点"
         case throttling = "弱网与限速"
         var id: String { rawValue }
     }
@@ -56,7 +57,7 @@ struct NetworkRulesCenterSheet: View {
                 Button("导出规则包") { exportBundle() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(store.networkMockRules.isEmpty && store.networkMapRemoteRules.isEmpty)
+                    .disabled(store.networkMockRules.isEmpty && store.networkMapRemoteRules.isEmpty && store.networkBreakpointRules.isEmpty)
             }
 
             Picker("", selection: $activeTab) {
@@ -74,6 +75,8 @@ struct NetworkRulesCenterSheet: View {
                     mockTabContent
                 case .mapRemote:
                     mapRemoteTabContent
+                case .breakpoint:
+                    breakpointTabContent
                 case .throttling:
                     throttlingTabContent
                 }
@@ -85,13 +88,15 @@ struct NetworkRulesCenterSheet: View {
             HStack {
                 let activeMocks = store.networkMockRules.filter(\.isEnabled).count
                 let activeMaps = store.networkMapRemoteRules.filter(\.isEnabled).count
-                if activeMocks > 0 || activeMaps > 0 || capture.throttlingProfile != .disabled {
+                let activeBPs = store.networkBreakpointRules.filter(\.isEnabled).count
+                if activeMocks > 0 || activeMaps > 0 || activeBPs > 0 || capture.breakpointQueue.isEnabled || capture.throttlingProfile != .disabled {
                     Button("恢复正常转发") {
                         store.disableAllNetworkMockRules()
                         store.disableAllNetworkMapRemoteRules()
+                        store.disableAllNetworkBreakpointRules()
                         capture.throttlingProfile = .disabled
                         store.syncAllNetworkProxyRules()
-                        store.showToast("已停用全部 Mock、映射与弱网限速")
+                        store.showToast("已停用全部 Mock、映射、实时断点与弱网限速")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -115,6 +120,9 @@ struct NetworkRulesCenterSheet: View {
         case .mapRemote:
             let on = store.networkMapRemoteRules.filter(\.isEnabled).count
             return on > 0 ? "Map Remote (\(on)/\(store.networkMapRemoteRules.count))" : "Map Remote (\(store.networkMapRemoteRules.count))"
+        case .breakpoint:
+            let on = store.networkBreakpointRules.filter(\.isEnabled).count
+            return on > 0 ? "实时断点 (\(on)/\(store.networkBreakpointRules.count))" : "实时断点 (\(store.networkBreakpointRules.count))"
         case .throttling:
             return capture.throttlingProfile == .disabled ? "弱网与限速" : "弱网 · \(capture.throttlingProfile.shortTitle)"
         }
@@ -294,7 +302,86 @@ struct NetworkRulesCenterSheet: View {
         }
     }
 
-    // MARK: - Tab 3: Throttling
+    // MARK: - Tab 3: Breakpoints
+
+    private var breakpointTabContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Text("命中接口后将实时挂起请求或响应以供就地编辑；关闭总开关或窗口将自动原样放行。")
+                    .font(AppFont.captionRegular)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Toggle("断点总开关", isOn: Binding(
+                    get: { capture.breakpointQueue.isEnabled },
+                    set: { enabled in
+                        capture.breakpointQueue.isEnabled = enabled
+                        store.showToast(enabled ? "已开启实时断点总开关" : "已关闭实时断点，挂起请求已自动放行")
+                    }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+
+            if store.networkBreakpointRules.isEmpty {
+                emptyRuleCard(
+                    icon: "pause.circle",
+                    title: "暂无实时断点规则",
+                    subtitle: "在抓包列表中右键任意接口选择「设为断点（请求 / 响应 / 双向）」，即可创建精确命中的断点规则。"
+                )
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(store.networkBreakpointRules) { rule in
+                            HStack(spacing: 10) {
+                                Toggle("", isOn: Binding(
+                                    get: { rule.isEnabled },
+                                    set: { _ in store.toggleNetworkBreakpointRule(id: rule.id) }
+                                ))
+                                .toggleStyle(.switch)
+                                .labelsHidden()
+                                .controlSize(.small)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(rule.name)
+                                            .font(AppFont.bodySemibold)
+                                            .lineLimit(1)
+                                        StatusPill(text: rule.method, tint: .blue)
+                                        if rule.interceptRequest {
+                                            StatusPill(text: "请求", tint: .orange)
+                                        }
+                                        if rule.interceptResponse {
+                                            StatusPill(text: "响应", tint: .purple)
+                                        }
+                                    }
+                                    Text("\(rule.hostPattern)\(rule.pathPattern)")
+                                        .font(AppFont.code(11))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Button(role: .destructive) {
+                                    store.deleteNetworkBreakpointRule(id: rule.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(10)
+                            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
+                                    .strokeBorder(AppBorder.innerWell(for: colorScheme), lineWidth: AppStroke.hairline)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Tab 4: Throttling
 
     private var throttlingTabContent: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -400,7 +487,7 @@ struct NetworkRulesCenterSheet: View {
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) {
             if let res = store.importNetworkRuleBundleData(data) {
-                store.showToast("导入成功：新增 \(res.mocks) 条 Mock、\(res.maps) 条 Map Remote 规则")
+                store.showToast("导入成功：新增 \(res.mocks) 条 Mock、\(res.maps) 条 Map Remote、\(res.breakpoints) 条断点规则")
             } else {
                 store.showToast("规则包格式无效，请选择 IPA Builder 导出的 JSON 规则文件", isError: true)
             }
