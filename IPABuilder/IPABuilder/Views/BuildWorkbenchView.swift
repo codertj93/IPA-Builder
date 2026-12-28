@@ -21,6 +21,7 @@ struct BuildWorkbenchView: View {
     let project: IOSProjectRecord
     @Environment(\.colorScheme) private var colorScheme
 
+    @State private var showIdleLog = false
     @State private var showAllSchemesInPicker = false
     @State private var presetDraft: SheetDraft<String>?
     @State private var installTarget: DeviceInstallTarget? = nil
@@ -74,14 +75,31 @@ struct BuildWorkbenchView: View {
                             .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
                     }
                 case .stacked:
-                    // 上下堆叠时先把两个滚动区交给 VSplitView，控制坞固定在整个窗口最底部；
-                    // 若把坞留在左栏内部，它会停在分栏分隔线上，看起来像悬浮在窗口中间。
                     VStack(spacing: 0) {
-                        VSplitView {
+                        if scopedBuildStatus == .idle && !showIdleLog {
                             leftWorkbenchScroll
-                                .frame(minHeight: 280, maxHeight: .infinity)
-                            rightWorkbenchColumn(scrollable: true)
-                                .frame(minHeight: 300, maxHeight: .infinity)
+                            Divider()
+                            Button {
+                                showIdleLog = true
+                            } label: {
+                                Label("展开构建进度与日志", systemImage: "chevron.down")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                        } else {
+                            VSplitView {
+                                leftWorkbenchScroll.frame(minHeight: 220, maxHeight: .infinity)
+                                VStack(spacing: 0) {
+                                    if scopedBuildStatus == .idle {
+                                        Button("收起构建进度与日志") { showIdleLog = false }
+                                            .buttonStyle(.link)
+                                    }
+                                    rightWorkbenchColumn(scrollable: true)
+                                }
+                                .frame(minHeight: 240, maxHeight: .infinity)
+                            }
                         }
                         leftLaunchDock
                     }
@@ -89,6 +107,7 @@ struct BuildWorkbenchView: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
+        .onChange(of: project.id) { _, _ in showIdleLog = false }
         .sheet(isPresented: $store.showReadinessBlockerSheet) {
             readinessBlockerSheet
                 .environment(\.colorScheme, store.resolvedColorScheme)
@@ -165,6 +184,7 @@ struct BuildWorkbenchView: View {
                         }
                     }
                     .labelsHidden()
+                    .accessibilityLabel("打包模式")
                     .pickerStyle(.segmented)
                     .fixedSize()
 
@@ -421,7 +441,7 @@ struct BuildWorkbenchView: View {
                     Image(systemName: "exclamationmark.shield.fill")
                         .font(.system(size: 16))
                         .foregroundStyle(.red)
-                    Text("暂不可打包（\(nonTypeBlockers.count) 项阻断）")
+                    Text("暂不可打包（共 \(readiness.blockers.count) 项阻断）")
                         .font(AppFont.bodySemibold)
                         .foregroundStyle(.red)
                         .lineLimit(1)
@@ -487,8 +507,8 @@ struct BuildWorkbenchView: View {
     /// 左侧吸底发版控制坞：始终停靠在配置区底部，实时预览产物名并提供「批量队列 / 查看阻断 / 开始打包」统一主入口
     private var leftLaunchDock: some View {
         let canLaunchBuild = scan != nil && readiness.canBuild && (currentTypeAvailability?.canPackage ?? false)
-        // 与上方阻断横幅保持同一口径：打包类型相关的阻断已经单独展示在类型卡里，不再重复计数。
-        let visibleBlockerCount = nonTypeBlockers.isEmpty ? readiness.blockers.count : nonTypeBlockers.count
+        // 详情包含打包类型阻断，入口始终显示同一总数。
+        let visibleBlockerCount = readiness.blockers.count
         let activeDist = store.effectiveSelectedDistribution(for: project)
         let distLabel = activeDist?.name ?? "仅本地打包"
 
@@ -497,7 +517,7 @@ struct BuildWorkbenchView: View {
                 let previewName = project.namingRule.resolveFileName(
                     appName: scan.projectName,
                     version: scan.marketingVersion,
-                    build: scan.buildNumber,
+                    build: (try? store.effectiveIncrement(for: project).plannedBuild(scan.buildNumber)) ?? scan.buildNumber,
                     branch: scan.gitInfo.currentBranch,
                     packType: project.selectedPackagingType
                 )
@@ -505,6 +525,14 @@ struct BuildWorkbenchView: View {
                     Image(systemName: "shippingbox")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(store.accentPalette.color)
+                    if let planned = try? store.effectiveIncrement(for: project).plannedBuild(scan.buildNumber), planned != scan.buildNumber {
+                        Text("Build \(scan.buildNumber) → \(planned)")
+                            .font(AppFont.caption)
+                            .help(project.buildIncrementStrategy.title)
+                    }
+                    if project.buildIncrementStrategy == .writeToSource && store.effectiveIncrement(for: project) == .none {
+                        Text("复用已写入的 Build \(scan.buildNumber)").font(AppFont.caption)
+                    }
                     Text(previewName)
                         .font(AppFont.monoSmall)
                         .foregroundStyle(.primary)
@@ -1661,7 +1689,7 @@ struct BuildWorkbenchView: View {
                 // V2 旗舰：圆形精工玻璃金属阶段徽章 + 翡翠绿/钴蓝动态流光连接轨
                 pipelineConnectedRailView
 
-                if scopedBuildStatus == .succeeded, let rec = store.latestBuildRecord, let ipaPath = rec.ipaPath {
+                if scopedBuildStatus == .succeeded || scopedBuildStatus == .cancelled, let rec = store.latestBuildRecord, let ipaPath = rec.ipaPath {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .center, spacing: 10) {
                             Image(systemName: "checkmark.circle.fill")
@@ -1673,7 +1701,7 @@ struct BuildWorkbenchView: View {
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                     .help(rec.ipaFileName)
-                                Text("\(rec.formattedFileSize) · 耗时 \(rec.formattedDuration) · 已存入软件沙盒")
+                                Text("上次产物 · \(rec.version) (\(rec.buildNumber)) · \(rec.formattedFileSize) · \(rec.formattedDuration)")
                                     .font(AppFont.captionRegular)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -1691,6 +1719,10 @@ struct BuildWorkbenchView: View {
                         }
 
                         let ipaExists = store.fileAvailability.exists(atPath: ipaPath)
+                        if !ipaExists {
+                            Text(store.fileAvailability.statuses[ipaPath] == nil ? "正在检查本地文件…" : "本地文件已移动或删除")
+                                .font(AppFont.caption).foregroundStyle(.secondary)
+                        }
                         FlowLayout(spacing: 7) {
                             if let link = rec.primaryDownloadURL {
                                 Button {
@@ -1906,7 +1938,9 @@ struct BuildWorkbenchView: View {
 
     private var statusSummaryLine: String {
         switch scopedBuildStatus {
-        case .succeeded: return "IPA 打包与分发流程已全部完成"
+        case .succeeded:
+            if let warning = store.latestBuildRecord?.errorSummary { return warning }
+            return store.latestBuildRecord?.distributionOutcomes.isEmpty == false ? "IPA 已生成并完成分发" : "IPA 已保存到本地"
         case .failed: return "构建中断，请查看下方错误诊断与日志"
         case .cancelled: return "本次打包任务已被用户手动中止"
         default: return ""
@@ -2423,6 +2457,7 @@ private struct BuildLogConsole: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
+        .accessibilityLabel(help)
         .help(help)
     }
 }

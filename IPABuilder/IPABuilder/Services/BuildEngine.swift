@@ -50,11 +50,15 @@ nonisolated enum BuildEngine {
 
     /// 执行完整的 5 阶段 iOS 打包流水线（支持混编前置校验、自动/手动证书签名、沙盒归档、分阶段耗时与结构化诊断）
     static func execute(
-        request: BuildRequest,
+        request original: BuildRequest,
         cancellationBox: ProcessCancellationBox,
         callbacks rawCallbacks: BuildEngineCallbacks
     ) async -> BuildRecord {
+        var request = original
         let startedAt = Date()
+        let buildID = UUID()
+        var savedRetainedArchivePath: String?
+        var packagingWarning: String?
         var effectiveBuildNumber = request.buildNumber
         var didTriggerCleanInRun = request.cleanBeforeBuild
         let effectiveDeveloperDir = request.customDeveloperDir.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -84,6 +88,14 @@ nonisolated enum BuildEngine {
             callbacks.onLog(level, text)
         }
 
+        var delivery = BuildDeliveryReport()
+        if !request.postBuildScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { delivery.script = .skipped }
+        if request.distributions.contains(where: { $0.isEnabled && $0.isConfigured }) { delivery.distribution = .skipped }
+        if request.dsymUploadConfigs.contains(where: { $0.isEnabled && $0.isConfigured }) { delivery.symbols = .skipped }
+        if request.bots.contains(where: { $0.isEnabled && $0.isConfigured })
+            || request.emails.contains(where: { $0.isEnabled && $0.isConfigured }) { delivery.notifications = .skipped }
+        var embedded = Set<String>()
+
         func finishRecord(
             status: BuildStatus,
             ipaPath: String? = nil,
@@ -101,6 +113,8 @@ nonisolated enum BuildEngine {
             iconBadged: Bool = false,
             retainedArchivePath: String? = nil
         ) -> BuildRecord {
+            let status: BuildStatus = cancellationBox.isCancelled ? .cancelled : status
+            let lastStage = stageTracker.currentStage
             let finalTimings = stageTracker.finish(finalStatus: status)
             rawCallbacks.onStageTimings?(finalTimings)
             let fullSnapshot = logSnippetCollector.snapshot()
@@ -112,11 +126,12 @@ nonisolated enum BuildEngine {
                 ? BuildDiagnosticService.analyze(
                     errorSummary: errorSummary,
                     logText: fullSnapshot,
-                    failedStage: stageTracker.currentStage
+                    failedStage: lastStage
                 )
                 : []
 
-            return BuildRecord(
+            var record = BuildRecord(
+                id: buildID,
                 projectID: request.projectID,
                 projectName: request.appDisplayName,
                 bundleIdentifier: request.bundleIdentifier,
@@ -147,16 +162,42 @@ nonisolated enum BuildEngine {
                 dartSymbolsPath: dartSymbolsPath,
                 environmentTag: request.environmentTag,
                 iconBadged: iconBadged,
-                retainedArchivePath: retainedArchivePath,
+                retainedArchivePath: retainedArchivePath ?? savedRetainedArchivePath,
                 usedCleanBuild: didTriggerCleanInRun,
                 developerDirUsed: effectiveDeveloperDir,
                 isArchiveReexport: isArchiveReexportRun
             )
+            delivery.finish(status: status, stage: lastStage)
+            record.deliveryReport = delivery
+            record.embeddedIdentifiers = delivery.archive == .succeeded ? embedded : nil
+            record.didWriteBuild = request.reusesWrittenBuild || (request.buildIncrementStrategy == .writeToSource && effectiveBuildNumber != request.buildNumber)
+            return record
         }
 
         if let path = request.existingArchivePath,
            let issue = archiveIssue(at: path, expected: request.bundleIdentifier) {
             return finishRecord(status: .failed, errorSummary: issue)
+        }
+
+        if let path = request.existingArchivePath {
+            guard let app = findAppBundle(inArchive: path),
+                  let identity = try? BuildArtifactValidator.identity(in: app),
+                  identity.identifier == request.bundleIdentifier, !identity.build.isEmpty, !identity.version.isEmpty else {
+                return finishRecord(status: .failed, errorSummary: "归档缺少可验证的版本与 Build，已停止重导")
+            }
+            request.marketingVersion = identity.version
+            effectiveBuildNumber = identity.build
+            request.gitBranch = ""
+            request.buildIncrementStrategy = .none
+            request.extraXcodebuildArgs = ""
+            request.preBuildScript = ""
+            request.runUnitTestsBeforeBuild = false
+            didTriggerCleanInRun = false
+            savedRetainedArchivePath = path
+        }
+        if !effectiveDeveloperDir.isEmpty,
+           !FileManager.default.isExecutableFile(atPath: URL(fileURLWithPath: effectiveDeveloperDir).appendingPathComponent("usr/bin/xcodebuild").path) {
+            return finishRecord(status: .failed, errorSummary: "指定的 Xcode 工具链不可用，请重新选择")
         }
 
         // MARK: - Stage 1: 环境与依赖检查
@@ -177,7 +218,7 @@ nonisolated enum BuildEngine {
             emit(.info, "🛠️ 已绑定指定 Xcode 版本：\(devDir)")
         }
         // React Native 混编环境自愈：显式注入 NODE_BINARY，杜绝 Finder/DMG 启动下 Xcode 脚本找不到 node
-        if request.techStack == .reactNative {
+        if !isArchiveReexportRun && request.techStack == .reactNative {
             let nodeRes = await ShellRunner.runShell("command -v node")
             let nodePath = nodeRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             if !nodePath.isEmpty {
@@ -188,7 +229,7 @@ nonisolated enum BuildEngine {
 
         // 混编前置校验：Flutter（含 --flavor / --dart-define-from-file / --obfuscate --split-debug-info 深度支持）
         var archivedDartSymbolsPath: String? = nil
-        if request.techStack == .flutter {
+        if !isArchiveReexportRun && request.techStack == .flutter {
             let genXcconfig = URL(fileURLWithPath: request.iosProjectDirectory).appendingPathComponent("Flutter/Generated.xcconfig").path
             if !fm.fileExists(atPath: genXcconfig) {
                 callbacks.onStageChange(.prepare, "正在执行 flutter pub get 初始化混编配置...")
@@ -252,7 +293,7 @@ nonisolated enum BuildEngine {
         // CocoaPods 完整性校验与自动修复（位于 iosProjectDirectory 下）
         var didRepairPods = false
         let podfilePath = URL(fileURLWithPath: request.iosProjectDirectory).appendingPathComponent("Podfile").path
-        if fm.fileExists(atPath: podfilePath) {
+        if !isArchiveReexportRun && fm.fileExists(atPath: podfilePath) {
             let podsPbx = URL(fileURLWithPath: request.iosProjectDirectory).appendingPathComponent("Pods/Pods.xcodeproj/project.pbxproj").path
             let podLock = URL(fileURLWithPath: request.iosProjectDirectory).appendingPathComponent("Podfile.lock").path
             let manifestLock = URL(fileURLWithPath: request.iosProjectDirectory).appendingPathComponent("Pods/Manifest.lock").path
@@ -297,19 +338,21 @@ nonisolated enum BuildEngine {
 
         // 可选：Build 号自增策略（支持零污染 Git 的编译期注入模式，彻底消除改写源码触发脏工作区的矛盾）
         var injectedBuildNumber: String? = nil
-        let effectiveStrategy: BuildIncrementStrategy = {
-            if request.buildIncrementStrategy != .none { return request.buildIncrementStrategy }
-            return request.autoIncrementBuild ? .writeToSource : .none
-        }()
-
-        switch effectiveStrategy {
+        let nextStr: String
+        let additionalArguments: [String]
+        do {
+            nextStr = try request.buildIncrementStrategy.plannedBuild(effectiveBuildNumber)
+            additionalArguments = try BuildArguments.parse(request.extraXcodebuildArgs)
+        } catch {
+            return finishRecord(status: .failed, errorSummary: error.localizedDescription)
+        }
+        guard !cancellationBox.isCancelled else { return finishRecord(status: .cancelled) }
+        switch request.buildIncrementStrategy {
         case .injectOnly:
-            let nextStr = String((Int(effectiveBuildNumber) ?? 0) + 1)
             effectiveBuildNumber = nextStr
             injectedBuildNumber = nextStr
-            emit(.success, "🔢 Build 号已设为本次编译注入：\(effectiveBuildNumber)（未修改源码文件）")
+            emit(.success, "本次编译注入 Build \(nextStr)，未修改源码")
         case .writeToSource:
-            let nextStr = String((Int(effectiveBuildNumber) ?? 0) + 1)
             let outcome = await ProjectScanner.updateVersionAndBuildDetailed(
                 projectRoot: request.projectRootPath,
                 xcodeprojPath: request.xcodeprojPath,
@@ -321,7 +364,7 @@ nonisolated enum BuildEngine {
                 effectiveBuildNumber = nextStr
                 emit(.success, "🔢 Build 号已自动自增并写回源码：\(effectiveBuildNumber)（\(outcome.storageSource)）")
             } else {
-                emit(.warning, "⚠️ 自动自增 Build 号跳过：\(outcome.message)")
+                return finishRecord(status: .failed, errorSummary: "Build 写回失败：\(outcome.message)")
             }
         case .none:
             break
@@ -339,7 +382,7 @@ nonisolated enum BuildEngine {
         try? fm.createDirectory(at: workTempDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: workTempDir) }
 
-        let archivePath = workTempDir.appendingPathComponent("\(request.scheme).xcarchive").path
+        let archivePath = workTempDir.appendingPathComponent("Application.xcarchive").path
 
         // 可选：打包前自定义 Shell 钩子脚本
         let hookBaseEnv: [String: String] = [
@@ -357,7 +400,7 @@ nonisolated enum BuildEngine {
         let trimmedPreScript = request.preBuildScript.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedPreScript.isEmpty {
             callbacks.onStageChange(.prepare, "正在执行打包前自定义脚本...")
-            emit(.command, "$ [pre-build hook] \(trimmedPreScript)")
+            emit(.command, "执行打包前脚本")
             let hookRes = await ShellRunner.stream(
                 executable: "/bin/zsh",
                 arguments: ["-c", trimmedPreScript],
@@ -401,7 +444,7 @@ nonisolated enum BuildEngine {
             activeSPMLease?.release()
         }
 
-        if request.derivedDataPolicy == .persistentIsolated {
+        if !isArchiveReexportRun && request.derivedDataPolicy == .persistentIsolated {
             if let lease = BuildCacheManager.acquireDerivedDataLease(at: persistentDDURL) {
                 activeDDLease = lease
                 activeDerivedDataPath = persistentDDURL.path
@@ -414,7 +457,7 @@ nonisolated enum BuildEngine {
             }
         }
 
-        if request.derivedDataPolicy == .persistentIsolated || request.useIsolatedSPMCache {
+        if !isArchiveReexportRun && (request.derivedDataPolicy == .persistentIsolated || request.useIsolatedSPMCache) {
             if let spmLease = BuildCacheManager.acquireSourcePackagesLease(at: persistentSPMURL) {
                 activeSPMLease = spmLease
                 activeSPMCachePath = persistentSPMURL.path
@@ -501,7 +544,7 @@ nonisolated enum BuildEngine {
             emit(.info, "⚡ 复用已有归档：\(URL(fileURLWithPath: existing).lastPathComponent)，跳过源码编译直达封装与分发")
             let cpRes = await ShellRunner.run(
                 executable: "/bin/cp",
-                arguments: ["-a", existing, archivePath]
+                arguments: ["-a", existing, archivePath], cancellationBox: cancellationBox
             )
             guard cpRes.succeeded, fm.fileExists(atPath: archivePath) else {
                 emit(.error, "❌ 复制复用 .xcarchive 失败：\(cpRes.stderr)")
@@ -599,9 +642,7 @@ nonisolated enum BuildEngine {
                 }
             }
 
-            for token in parseExtraArgs(request.extraXcodebuildArgs) where !archiveArgs.contains(token) {
-                archiveArgs.append(token)
-            }
+            archiveArgs += additionalArguments
 
             // 若勾选了 dSYM 自动上传，确保 Debug/自定义 Configuration 也强制生成 .dSYM 符号表
             if (request.forceDwarfWithDSYM || !enabledDSYMUploads.isEmpty),
@@ -728,41 +769,53 @@ nonisolated enum BuildEngine {
             emit(.success, "✅ Archive 编译归档成功")
         }
 
-        // 可选保留单份最新 .xcarchive（每个工程仅保留 1 份，防止磁盘膨胀）
-        var savedRetainedArchivePath: String? = reusedExistingArchive ? request.existingArchivePath : nil
-        if request.retainLatestXCArchive && !reusedExistingArchive {
-            let retainedDir = URL(fileURLWithPath: request.managedVaultDirectory)
-                .appendingPathComponent("RetainedArchives", isDirectory: true)
-            let destArchiveURL = retainedDir.appendingPathComponent("Latest.xcarchive")
-            try? fm.createDirectory(at: retainedDir, withIntermediateDirectories: true)
-            if fm.fileExists(atPath: destArchiveURL.path) {
-                try? fm.removeItem(at: destArchiveURL)
-            }
-            let cpKeep = await ShellRunner.run(
-                executable: "/bin/cp",
-                arguments: ["-a", archivePath, destArchiveURL.path]
-            )
-            if cpKeep.succeeded && fm.fileExists(atPath: destArchiveURL.path) {
-                savedRetainedArchivePath = destArchiveURL.path
-                emit(.info, "🗂️ 已保留本次 .xcarchive（后续可 15 秒免编译换渠道导出，每个工程仅留最新 1 份）")
-            }
+        guard !cancellationBox.isCancelled else { return finishRecord(status: .cancelled) }
+        let expected = BuildArtifactIdentity(identifier: request.bundleIdentifier, version: request.marketingVersion, build: effectiveBuildNumber)
+        guard let mainApp = findAppBundle(inArchive: archivePath) else {
+            return finishRecord(status: .failed, errorSummary: "归档缺少主应用")
         }
-
-        // 零源码触碰后处理：回读校验注入 Build 号 + 可选非 TestFlight 动态图标角标水印
-        var didStampIconBadge = false
-        if let appURL = findAppBundle(inArchive: archivePath) {
-            if let injectedBuild = injectedBuildNumber {
-                let infoURL = appURL.appendingPathComponent("Info.plist")
-                if let data = try? Data(contentsOf: infoURL),
-                   var plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-                   (plist["CFBundleVersion"] as? String) != injectedBuild {
-                    plist["CFBundleVersion"] = injectedBuild
-                    if let updated = try? PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0) {
-                        try? updated.write(to: infoURL, options: .atomic)
-                        emit(.info, "🔧 已自动兜底同步归档 Info.plist CFBundleVersion = \(injectedBuild)")
+        do {
+            let actual = try BuildArtifactValidator.identity(in: mainApp)
+            guard actual == expected else { throw ArtifactValidationError.mismatch(expected, actual) }
+            let plugins = mainApp.appendingPathComponent("PlugIns")
+            if fm.fileExists(atPath: plugins.path) {
+                for url in try fm.contentsOfDirectory(at: plugins, includingPropertiesForKeys: nil) where url.pathExtension == "appex" {
+                    let ext = try BuildArtifactValidator.identity(in: url)
+                    guard ext.identifier.hasPrefix(actual.identifier + "."), embedded.insert(ext.identifier).inserted else {
+                        throw ArtifactValidationError.extensions
                     }
                 }
             }
+            if !reusedExistingArchive && embedded != request.expectedExtensionIDs {
+                throw ArtifactValidationError.extensions
+            }
+            if request.signingMode == .manual && !embedded.isSubset(of: Set(request.extensionManualProfiles.keys)) {
+                throw ArtifactValidationError.extensions
+            }
+        } catch {
+            return finishRecord(status: .failed, errorSummary: error.localizedDescription)
+        }
+        delivery.archive = .succeeded
+        if request.retainLatestXCArchive && !reusedExistingArchive {
+            let retainedDir = URL(fileURLWithPath: request.managedVaultDirectory).appendingPathComponent("RetainedArchives")
+            let destination = retainedDir.appendingPathComponent("\(buildID.uuidString).xcarchive")
+            let temporary = retainedDir.appendingPathComponent(".\(UUID().uuidString).tmp")
+            defer { try? fm.removeItem(at: temporary) }
+            do {
+                try fm.createDirectory(at: retainedDir, withIntermediateDirectories: true)
+                let copy = await ShellRunner.run(executable: "/bin/cp", arguments: ["-a", archivePath, temporary.path], cancellationBox: cancellationBox)
+                guard copy.succeeded, !cancellationBox.isCancelled,
+                      archiveIssue(at: temporary.path, expected: expected.identifier) == nil else { throw ArtifactValidationError.malformed }
+                try fm.moveItem(at: temporary, to: destination)
+                savedRetainedArchivePath = destination.path
+            } catch {
+                packagingWarning = "归档副本保存失败，已保留原归档"
+                emit(.warning, "归档副本保存失败：\(error.localizedDescription)")
+            }
+        }
+
+        var didStampIconBadge = false
+        if let appURL = findAppBundle(inArchive: archivePath) {
             if request.iconBadge.enabled && request.packagingType != .testFlight {
                 didStampIconBadge = BuildGovernanceService.stampIconBadgeIfAllowed(
                     inArchiveAppURL: appURL,
@@ -793,7 +846,13 @@ nonisolated enum BuildEngine {
             branch: request.gitBranch,
             packType: request.packagingType
         )
-        let finalIPAPath = resolveUniqueIPAPath(in: request.managedVaultDirectory, preferredName: baseFileName)
+        let output = URL(fileURLWithPath: request.managedVaultDirectory)
+        let staging = output.appendingPathComponent(".\(buildID.uuidString).partial")
+        do { try fm.createDirectory(at: staging, withIntermediateDirectories: false) }
+        catch { return finishRecord(status: .failed, errorSummary: "产物暂存目录不可写：\(error.localizedDescription)") }
+        defer { try? fm.removeItem(at: staging) }
+        let stagedIPA = staging.appendingPathComponent("Package.ipa")
+        let finalIPAPath: String
 
         var exportedSuccessfully = false
 
@@ -803,7 +862,7 @@ nonisolated enum BuildEngine {
                 let embeddedProfile = appURL.appendingPathComponent("embedded.mobileprovision").path
                 let verifyRes = await ShellRunner.run(
                     executable: "/usr/bin/codesign",
-                    arguments: ["--verify", "--deep", "--strict", appURL.path]
+                    arguments: ["--verify", "--deep", "--strict", appURL.path], cancellationBox: cancellationBox
                 )
                 if fm.fileExists(atPath: embeddedProfile) && verifyRes.succeeded {
                     callbacks.onStageChange(.exportIPA, "签名校验通过，正在极速封装 Dev IPA...")
@@ -814,17 +873,17 @@ nonisolated enum BuildEngine {
 
                     let cpRes = await ShellRunner.run(
                         executable: "/bin/cp",
-                        arguments: ["-a", appURL.path, payloadDir.path + "/"]
+                        arguments: ["-a", appURL.path, payloadDir.path + "/"], cancellationBox: cancellationBox
                     )
                     if cpRes.succeeded {
                         let zipRes = await ShellRunner.run(
                             executable: "/usr/bin/zip",
-                            arguments: ["-qry", finalIPAPath, "Payload"],
-                            workingDirectory: payloadRoot.path
+                            arguments: ["-qry", stagedIPA.path, "Payload"],
+                            workingDirectory: payloadRoot.path, cancellationBox: cancellationBox
                         )
-                        if zipRes.succeeded && fm.fileExists(atPath: finalIPAPath) {
+                        if zipRes.succeeded && fm.fileExists(atPath: stagedIPA.path) {
                             exportedSuccessfully = true
-                            emit(.success, "⚡ 极速封装完成：\(URL(fileURLWithPath: finalIPAPath).lastPathComponent)")
+                            emit(.success, "⚡ 极速封装完成，正在校验安装包")
                         }
                     }
                 } else {
@@ -834,6 +893,7 @@ nonisolated enum BuildEngine {
         }
 
         // 标准 xcodebuild -exportArchive
+        guard !cancellationBox.isCancelled else { return finishRecord(status: .cancelled) }
         if !exportedSuccessfully {
             let exportOptionsURL = workTempDir.appendingPathComponent("ExportOptions.plist")
             let exportOutputDir = workTempDir.appendingPathComponent("Exported")
@@ -897,25 +957,25 @@ nonisolated enum BuildEngine {
                 return finishRecord(status: .failed, errorSummary: summary)
             }
 
-            if let producedIPA = findFirstIPA(in: exportOutputDir.path) {
-                try? fm.removeItem(atPath: finalIPAPath)
-                do {
-                    try fm.moveItem(atPath: producedIPA, toPath: finalIPAPath)
-                    exportedSuccessfully = true
-                    emit(.success, "📦 标准导出 IPA 完成：\(URL(fileURLWithPath: finalIPAPath).lastPathComponent)")
-                } catch {
-                    emit(.error, "❌ 保存 IPA 至软件产物目录失败：\(error.localizedDescription)")
-                    return finishRecord(status: .failed, errorSummary: "保存 IPA 文件失败")
-                }
-            } else {
-                emit(.error, "❌ 导出完成但未在输出目录找到 .ipa 文件")
-                return finishRecord(status: .failed, errorSummary: "未找到导出的 .ipa 文件")
+            do {
+                let produced = try BuildArtifactValidator.uniqueIPA(in: exportOutputDir)
+                if fm.fileExists(atPath: stagedIPA.path) { try fm.removeItem(at: stagedIPA) }
+                try fm.moveItem(at: produced, to: stagedIPA)
+            } catch {
+                return finishRecord(status: .failed, errorSummary: "IPA 导出失败：\(error.localizedDescription)")
             }
         }
-
         callbacks.onProgress(0.82)
-        let ipaSize: Int64 = (try? fm.attributesOfItem(atPath: finalIPAPath)[.size] as? Int64) ?? 0
-        let formattedSize = ByteCountFormatter.string(fromByteCount: ipaSize, countStyle: .file)
+        var ipaSize: Int64
+        do {
+            ipaSize = try await BuildArtifactValidator.validate(stagedIPA, expected: expected, expectedExtensions: embedded, cancellation: cancellationBox)
+            guard !cancellationBox.isCancelled else { return finishRecord(status: .cancelled) }
+            finalIPAPath = try ManagedArtifactExport.commit(stagedIPA, in: output, name: baseFileName).path
+        } catch {
+            return finishRecord(status: .failed, errorSummary: "未提交 IPA：\(error.localizedDescription)")
+        }
+        delivery.package = .succeeded
+        var formattedSize = ByteCountFormatter.string(fromByteCount: ipaSize, countStyle: .file)
         emit(.success, "🎉 IPA 已归档至软件沙盒目录：\(finalIPAPath) (\(formattedSize))")
 
         // 自动归档 .dSYM 符号表（与 IPA 同目录成对存放，并同步提取 DWARF UUID 供崩溃日志自动匹配符号化）
@@ -929,13 +989,13 @@ nonisolated enum BuildEngine {
             let ipaStem = URL(fileURLWithPath: finalIPAPath).deletingPathExtension().lastPathComponent
             let targetDSYMZip = URL(fileURLWithPath: request.managedVaultDirectory)
                 .appendingPathComponent("\(ipaStem).dSYM.zip").path
-            try? fm.removeItem(atPath: targetDSYMZip)
+            let temporarySymbols = staging.appendingPathComponent("Symbols.zip")
             let dsymZipRes = await ShellRunner.run(
                 executable: "/usr/bin/zip",
-                arguments: ["-qry", targetDSYMZip, "dSYMs"],
-                workingDirectory: archivePath
+                arguments: ["-qry", temporarySymbols.path, "dSYMs"],
+                workingDirectory: archivePath, cancellationBox: cancellationBox
             )
-            if dsymZipRes.succeeded && fm.fileExists(atPath: targetDSYMZip) {
+            if dsymZipRes.succeeded, !cancellationBox.isCancelled, (try? fm.moveItem(atPath: temporarySymbols.path, toPath: targetDSYMZip)) != nil {
                 archivedDSYMPath = targetDSYMZip
                 archivedDSYMSize = (try? fm.attributesOfItem(atPath: targetDSYMZip)[.size] as? Int64) ?? 0
                 let dsymSizeStr = ByteCountFormatter.string(fromByteCount: archivedDSYMSize ?? 0, countStyle: .file)
@@ -951,7 +1011,7 @@ nonisolated enum BuildEngine {
             var postEnv = hookBaseEnv
             postEnv["IPA_BUILDER_IPA_PATH"] = finalIPAPath
             postEnv["IPA_BUILDER_DSYM_PATH"] = archivedDSYMPath ?? ""
-            emit(.command, "$ [post-build hook] \(trimmedPostScript)")
+            emit(.command, "执行打包后脚本")
             let postRes = await ShellRunner.stream(
                 executable: "/bin/zsh",
                 arguments: ["-c", trimmedPostScript],
@@ -961,10 +1021,22 @@ nonisolated enum BuildEngine {
             ) { line, isErr in
                 emit(isErr ? .warning : .info, "[post-hook] \(line)")
             }
+            delivery.script = cancellationBox.isCancelled ? .cancelled : (postRes.succeeded ? .succeeded : .failed)
             if postRes.succeeded {
                 emit(.success, "✅ 打包后自定义脚本执行完成")
             } else {
+                packagingWarning = "打包后脚本失败，请检查日志"
                 emit(.warning, "⚠️ 打包后自定义脚本执行失败 (exit=\(postRes.exitCode))，IPA 与 dSYM 产物已保留")
+            }
+        }
+
+        if !trimmedPostScript.isEmpty && !cancellationBox.isCancelled {
+            do {
+                ipaSize = try await BuildArtifactValidator.validate(URL(fileURLWithPath: finalIPAPath), expected: expected, expectedExtensions: embedded, cancellation: cancellationBox)
+                formattedSize = ByteCountFormatter.string(fromByteCount: ipaSize, countStyle: .file)
+            } catch {
+                delivery.package = .failed
+                return finishRecord(status: .failed, errorSummary: "脚本执行后安装包校验失败：\(error.localizedDescription)")
             }
         }
 
@@ -984,6 +1056,7 @@ nonisolated enum BuildEngine {
             for (idx, dist) in enabledDists.enumerated() {
                 if cancellationBox.isCancelled { break }
                 callbacks.onStageChange(.distribute, "正在上传至 \(dist.name) (\(idx + 1)/\(enabledDists.count))...")
+                delivery.distribution = .unknown
                 let outcome = await DistributionService.distribute(
                     ipaPath: finalIPAPath,
                     bundleID: request.bundleIdentifier,
@@ -1000,6 +1073,7 @@ nonisolated enum BuildEngine {
                 }
             }
         }
+        if !cancellationBox.isCancelled { delivery.distribution = .result(distOutcomes.map(\.succeeded)) }
         callbacks.onProgress(0.89)
 
         // MARK: - Stage 4.5: dSYM 符号表自动上传（与 IPA 云端分发完全解耦，上传失败绝不丢弃本地 IPA 与 dSYM）
@@ -1019,6 +1093,7 @@ nonisolated enum BuildEngine {
                 for (idx, dsymConfig) in enabledDSYMUploads.enumerated() {
                     if cancellationBox.isCancelled { break }
                     callbacks.onStageChange(.distribute, "正在上传 dSYM 至 \(dsymConfig.name) (\(idx + 1)/\(enabledDSYMUploads.count))...")
+                    delivery.symbols = .unknown
                     let outcome = await DSYMUploadService.upload(
                         config: dsymConfig,
                         context: dsymContext,
@@ -1043,6 +1118,7 @@ nonisolated enum BuildEngine {
                 }
             }
         }
+        if !cancellationBox.isCancelled { delivery.symbols = .result(dsymUploadOutcomes.map(\.succeeded)) }
         callbacks.onProgress(0.92)
 
         // MARK: - Stage 5: 办公群机器人 & 邮件通知
@@ -1052,14 +1128,21 @@ nonisolated enum BuildEngine {
         let enabledBots = request.bots.filter { $0.isEnabled && $0.isConfigured }
         let enabledEmails = request.emails.filter { $0.isEnabled && $0.isConfigured }
 
-        if enabledBots.isEmpty && enabledEmails.isEmpty {
-            emit(.info, "🔕 未勾选群机器人或邮件通知，跳过消息推送")
+        let primaryLink = distOutcomes.lazy.compactMap(\.installationLink).first
+        let canNotify = distOutcomes.contains(where: \.supportsNotification)
+        if cancellationBox.isCancelled || !canNotify || (enabledBots.isEmpty && enabledEmails.isEmpty) {
+            if !canNotify && (!enabledBots.isEmpty || !enabledEmails.isEmpty) {
+                packagingWarning = "未获得有效安装链接，未发送通知"
+            }
+            if !enabledBots.isEmpty || !enabledEmails.isEmpty {
+                delivery.notifications = cancellationBox.isCancelled ? .cancelled : .skipped
+                emit(.warning, cancellationBox.isCancelled ? "已取消通知" : "未取得有效安装链接，跳过通知")
+            }
         } else {
             let durationSec = Int(max(0, Date().timeIntervalSince(startedAt)))
             let mins = durationSec / 60
             let secs = durationSec % 60
             let durationText = mins > 0 ? "\(mins)分\(secs)秒" : "\(secs)秒"
-            let primaryLink = distOutcomes.first(where: { $0.succeeded && ($0.downloadURL?.isEmpty == false) })?.downloadURL
 
             let context = BotMessageContext(
                 appName: request.appDisplayName,
@@ -1078,7 +1161,9 @@ nonisolated enum BuildEngine {
             )
 
             for bot in enabledBots {
+                if cancellationBox.isCancelled { break }
                 emit(.info, "🔔 正在向「\(bot.name)」(\(bot.platform.shortTitle)) 发送打包通知...")
+                delivery.notifications = .unknown
                 let outcome = await BotNotifierService.send(bot: bot, context: context)
                 botOutcomes.append(outcome)
                 if outcome.succeeded {
@@ -1089,7 +1174,9 @@ nonisolated enum BuildEngine {
             }
 
             for email in enabledEmails {
+                if cancellationBox.isCancelled { break }
                 emit(.info, "✉️ 正在通过「\(email.name)」向 \(email.parsedRecipients.count) 位收件人发送发版邮件...")
+                delivery.notifications = .unknown
                 let outcome = await EmailNotifierService.send(config: email, context: context)
                 emailOutcomes.append(outcome)
                 if outcome.succeeded {
@@ -1100,10 +1187,16 @@ nonisolated enum BuildEngine {
             }
         }
 
+        if !cancellationBox.isCancelled {
+            if delivery.notifications != .skipped {
+                delivery.notifications = .result(botOutcomes.map(\.succeeded) + emailOutcomes.map(\.succeeded))
+            }
+        }
         callbacks.onProgress(1.0)
         let anyDistFailed = distOutcomes.contains(where: { !$0.succeeded })
         let anyDSYMFailed = dsymUploadOutcomes.contains(where: { !$0.succeeded })
         let finalErrorSummary: String? = {
+            if cancellationBox.isCancelled { return "已取消后续操作，IPA 已保留。请先核对在途上传结果。" }
             if anyDistFailed && anyDSYMFailed {
                 return "IPA 已生成，但部分分发与 dSYM 符号表上传失败"
             } else if anyDistFailed {
@@ -1111,7 +1204,10 @@ nonisolated enum BuildEngine {
             } else if anyDSYMFailed {
                 return "IPA 已生成，但部分 dSYM 符号表上传失败（可在产物历史中一键补传）"
             }
-            return nil
+            if botOutcomes.contains(where: { !$0.succeeded }) || emailOutcomes.contains(where: { !$0.succeeded }) {
+                return "IPA 已生成，但部分通知发送失败"
+            }
+            return packagingWarning
         }()
         emit(
             finalErrorSummary != nil ? .warning : .success,
@@ -1138,25 +1234,6 @@ nonisolated enum BuildEngine {
     }
 
     // MARK: - Helpers
-
-    /// 若同名文件已存在，自动生成简洁序号后缀（如 App_1.0.0_dev_2.ipa），防止覆盖历史产物
-    private static func resolveUniqueIPAPath(in directory: String, preferredName: String) -> String {
-        let fm = FileManager.default
-        let dirURL = URL(fileURLWithPath: directory)
-        let candidate = dirURL.appendingPathComponent(preferredName)
-        if !fm.fileExists(atPath: candidate.path) {
-            return candidate.path
-        }
-        let stem = candidate.deletingPathExtension().lastPathComponent
-        let ext = candidate.pathExtension
-        for idx in 2...999 {
-            let next = dirURL.appendingPathComponent("\(stem)_\(idx).\(ext)")
-            if !fm.fileExists(atPath: next.path) {
-                return next.path
-            }
-        }
-        return candidate.path
-    }
 
     static func buildExportOptionsDictionary(
         for request: BuildRequest,
@@ -1217,16 +1294,6 @@ nonisolated enum BuildEngine {
         }
         guard let appName = entries.first(where: { $0.hasSuffix(".app") }) else { return nil }
         return appsDir.appendingPathComponent(appName)
-    }
-
-    private static func findFirstIPA(in dirPath: String) -> String? {
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dirPath) else { return nil }
-        guard let name = entries.first(where: { $0.lowercased().hasSuffix(".ipa") }) else { return nil }
-        return URL(fileURLWithPath: dirPath).appendingPathComponent(name).path
-    }
-
-    private static func parseExtraArgs(_ raw: String) -> [String] {
-        raw.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { !$0.isEmpty }
     }
 
     private static func classifyXcodebuildLine(_ line: String, isStdErr: Bool) -> BuildLogLevel {

@@ -6,6 +6,7 @@ struct BuildQueueSheet: View {
     @Bindable var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var confirmClear = false
     @State private var selectedProjectID: UUID?
     @State private var selectedPackType: PackagingType = .development
 
@@ -37,7 +38,7 @@ struct BuildQueueSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("多任务批量打包队列")
                         .font(AppFont.pageTitle)
-                    Text("编排多个工程或打包类型，按序串行构建并自动分发")
+                    Text("按顺序打包，只有选定上传渠道的任务才会分发")
                         .font(AppFont.secondary)
                         .foregroundStyle(.secondary)
                 }
@@ -134,7 +135,7 @@ struct BuildQueueSheet: View {
                         .foregroundStyle(.tertiary)
                     Text("当前打包队列为空")
                         .font(AppFont.sectionTitle)
-                    Text("可以在上方连续添加不同打包类型（例如 Development + Ad-Hoc）或多个工程，系统将自动依次执行")
+                    Text("添加工程与打包类型，再点“开始执行队列”。已有任务运行时，新任务会接在后面。")
                         .font(AppFont.secondary)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -173,7 +174,7 @@ struct BuildQueueSheet: View {
 
                 if store.pendingQueueCount > 0 {
                     Button("清空排队", role: .destructive) {
-                        store.clearPendingQueue()
+                        confirmClear = true
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -199,6 +200,10 @@ struct BuildQueueSheet: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .environment(\.colorScheme, store.resolvedColorScheme)
         .preferredColorScheme(store.resolvedColorScheme)
+        .confirmationDialog("清空 \(store.pendingQueueCount) 个待执行任务？", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("清空排队", role: .destructive) { store.clearPendingQueue() }
+            Button("取消", role: .cancel) {}
+        }
         .onAppear {
             selectedProjectID = store.selectedProjectID ?? store.projects.first?.id
             if let proj = targetProject {

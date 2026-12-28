@@ -121,15 +121,17 @@ struct MainWorkbenchView: View {
                     }
                     .buttonStyle(.bordered)
                     Button("忽略并继续") {
-                        let pid = alertCtx.projectID
-                        store.pendingASCBuildConflictAlert = nil
-                        store.startBuild(for: pid)
+                        store.resolveASCBuildConflictAndStart(alertCtx, increment: false)
                     }
                     .buttonStyle(.bordered)
-                    Button("自动升至 Build \(alertCtx.suggestedBuildNumber) 并打包") {
-                        store.resolveASCBuildConflictAndStart(alertCtx)
+                    if let next = alertCtx.suggestedBuildNumber {
+                        Button("写回 Build \(next) 并打包") {
+                            store.resolveASCBuildConflictAndStart(alertCtx)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Text("Build 号超出可递增范围").foregroundStyle(.red)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
             }
             .padding(18)

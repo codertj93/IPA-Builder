@@ -28,7 +28,7 @@ nonisolated struct BotMessageContext: Sendable {
             .replacingOccurrences(of: "{ipaSize}", with: ipaSize)
             .replacingOccurrences(of: "{duration}", with: duration)
             .replacingOccurrences(of: "{changelog}", with: changelog.isEmpty ? "常规版本更新与优化" : changelog)
-            .replacingOccurrences(of: "{downloadUrl}", with: downloadURL ?? "仅本地归档导出")
+            .replacingOccurrences(of: "{downloadUrl}", with: downloadURL ?? (succeeded && packType == PackagingType.testFlight.title ? "已提交至 TestFlight，等待处理" : "仅本地归档导出"))
     }
 
     static func sample() -> BotMessageContext {

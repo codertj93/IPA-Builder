@@ -27,7 +27,7 @@ struct BuildAdvancedOptionsSection: View {
     private var activeBadges: [String] {
         var badges: [String] = []
         if project.cleanBeforeBuild { badges.append("Clean") }
-        if project.autoIncrementBuild { badges.append("自增 Build") }
+        if project.buildIncrementStrategy != .none { badges.append(project.buildIncrementStrategy.shortTitle) }
         if project.retainLatestXCArchive { badges.append("保留 Archive") }
         if project.injectDisableUserScriptSandboxing { badges.append("绕过脚本沙盒") }
         if project.selectedPackagingType == .development && project.fastPackForDev {
@@ -180,19 +180,6 @@ struct BuildAdvancedOptionsSection: View {
                     isOn: Binding(
                         get: { project.cleanBeforeBuild },
                         set: { value in store.updateProject(project.id) { $0.cleanBeforeBuild = value } }
-                    ),
-                    compact: true,
-                    iconStyle: .quiet
-                )
-                SettingRowDivider()
-
-                SettingsToggleRow(
-                    icon: "number.circle.fill",
-                    title: "自动自增 Build 号",
-                    subtitle: "打包前自动递增 CFBundleVersion，避免 TestFlight 撞号",
-                    isOn: Binding(
-                        get: { project.autoIncrementBuild },
-                        set: { value in store.updateProject(project.id) { $0.autoIncrementBuild = value } }
                     ),
                     compact: true,
                     iconStyle: .quiet

@@ -10,8 +10,13 @@ nonisolated struct ASCBuildConflictAlertContext: Identifiable, Sendable, Equatab
     var localBuildNumber: Int
     var remoteLatestBuildNumber: Int
 
-    var suggestedBuildNumber: Int {
-        max(localBuildNumber, remoteLatestBuildNumber) + 1
+    var retry: BuildRetryOption? = nil
+    var originalProject: IOSProjectRecord? = nil
+
+    var suggestedBuildNumber: Int? {
+        let latest = max(localBuildNumber, remoteLatestBuildNumber)
+        guard latest >= 0, latest < Int.max else { return nil }
+        return latest + 1
     }
 }
 
@@ -57,18 +62,18 @@ extension AppStore {
 
     // MARK: - TestFlight 打包前 Build 号冲突预检
 
-    func runASCPreBuildCheckAndStart(for projectID: UUID) {
+    func runASCPreBuildCheckAndStart(for projectID: UUID, retry: BuildRetryOption? = nil) {
         guard let proj = projects.first(where: { $0.id == projectID }),
               let scan = proj.lastScan else {
-            startBuild(for: projectID)
+            startBuild(for: projectID, retry: retry)
             return
         }
         guard proj.selectedPackagingType == .testFlight,
-              !proj.autoIncrementBuild,
+              proj.buildIncrementStrategy == .none,
               let creds = activeASCCredentials(for: projectID),
               !scan.bundleIdentifier.isEmpty,
               let localBuild = Int(scan.buildNumber.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            startBuild(for: projectID)
+            startBuild(for: projectID, retry: retry)
             return
         }
 
@@ -92,6 +97,10 @@ extension AppStore {
             }
 
             self.isCheckingPreBuildGit = false
+            guard self.projects.first(where: { $0.id == projectID }) == proj else {
+                self.showToast("工程配置已变化，请复核后重新打包", isError: true)
+                return
+            }
             if let remoteLatest, remoteLatest >= localBuild {
                 self.pendingASCBuildConflictAlert = ASCBuildConflictAlertContext(
                     projectID: projectID,
@@ -99,30 +108,56 @@ extension AppStore {
                     bundleID: bundleID,
                     localVersion: localVersion,
                     localBuildNumber: localBuild,
-                    remoteLatestBuildNumber: remoteLatest
+                    remoteLatestBuildNumber: remoteLatest,
+                    retry: retry,
+                    originalProject: proj
                 )
             } else {
-                self.startBuild(for: projectID)
+                self.startBuild(for: projectID, retry: retry)
             }
         }
     }
 
-    func resolveASCBuildConflictAndStart(_ context: ASCBuildConflictAlertContext) {
+    /// 弹窗可能在配置已修改后才被确认，写源码前与启动前必须分别复核。
+    /// - Parameters:
+    ///   - context: 本次冲突的原始工程和云端构建号。
+    ///   - increment: 是否已明确选择写回建议构建号。
+    func resolveASCBuildConflictAndStart(_ context: ASCBuildConflictAlertContext, increment: Bool = true) {
+        guard pendingASCBuildConflictAlert == context else { return }
         pendingASCBuildConflictAlert = nil
-        Task {
-            await saveVersionAndBuild(
-                for: context.projectID,
-                version: context.localVersion,
-                build: String(context.suggestedBuildNumber)
-            )
-            activityCenter.record(
+        guard !isBuildLaunchBusy, let original = context.originalProject,
+              projects.first(where: { $0.id == context.projectID }) == original else {
+            showToast("工程配置已变化或已有任务在运行，请重新确认", isError: true)
+            return
+        }
+        guard increment else {
+            startBuild(for: context.projectID, retry: context.retry)
+            return
+        }
+        guard let next = context.suggestedBuildNumber else {
+            showToast("Build 号超出可递增范围，请手动调整", isError: true)
+            return
+        }
+        isResolvingBuildConflict = true
+        Task { [weak self] in
+            guard let self else { return }
+            await self.saveVersionAndBuild(for: context.projectID, version: context.localVersion, build: String(next))
+            self.isResolvingBuildConflict = false
+            var expected = original
+            expected.lastScan?.buildNumber = String(next)
+            guard let current = self.projects.first(where: { $0.id == context.projectID }),
+                  current.matchesBuildSelection(expected) else {
+                self.showToast("未确认 Build 写回成功或工程已变化，已停止打包", isError: true)
+                return
+            }
+            self.activityCenter.record(
                 category: .distribution,
                 status: .succeeded,
-                title: "已自动递增 Build 号至 \(context.suggestedBuildNumber)",
+                title: "已自动递增 Build 号至 \(next)",
                 detail: "避免与 App Store Connect 云端 Build \(context.remoteLatestBuildNumber) 冲突",
                 projectID: context.projectID
             )
-            startBuild(for: context.projectID)
+            self.startBuild(for: context.projectID, retry: context.retry == .increment ? nil : context.retry)
         }
     }
 

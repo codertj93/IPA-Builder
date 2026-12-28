@@ -2,11 +2,14 @@ import Foundation
 
 nonisolated enum ProjectScannerError: LocalizedError, Sendable {
     case inspectionTimedOut
+    case unresolvedExtensions([String])
     case invalidPath(String)
     case noXcodeProjectFound(String)
 
     var errorDescription: String? {
         switch self {
+        case .unresolvedExtensions(let names):
+            return "无法确定嵌入扩展的 Bundle ID，请检查对应配置并重扫：" + names.joined(separator: "、")
         case .inspectionTimedOut:
             return "读取工程配置超时。请在 Xcode 确认依赖包已解析后重新扫描。"
         case .invalidPath(let path):
@@ -37,11 +40,11 @@ nonisolated enum ProjectScanner {
         return dir.path
     }
 
-    static func managedProjectArchiveDirectory(projectName: String) -> String {
+    static func managedProjectArchiveDirectory(projectName: String, projectID: UUID? = nil) -> String {
         let safeSlug = projectName
             .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "._-"))
-        let folderName = safeSlug.isEmpty ? "iOSApp" : safeSlug
+        let folderName = projectID?.uuidString ?? (safeSlug.isEmpty ? "iOSApp" : safeSlug)
         let dir = URL(fileURLWithPath: managedArchivesRootDirectory()).appendingPathComponent(folderName, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.path
@@ -74,7 +77,9 @@ nonisolated enum ProjectScanner {
         }
 
         let resolvedRootPath = rootPath
-        let container = discoverContainers(in: resolvedRootPath, preferredContainerPath: preferredContainerPath)
+        try Task.checkCancellation()
+        let container = try await discoverWithDeadline(root: resolvedRootPath, preferred: preferredContainerPath)
+        try Task.checkCancellation()
         guard container.workspace != nil || container.xcodeproj != nil else {
             throw ProjectScannerError.noXcodeProjectFound(resolvedRootPath)
         }
@@ -200,6 +205,9 @@ nonisolated enum ProjectScanner {
         )
         try Task.checkCancellation()
         if parsedSettings.timedOut { throw ProjectScannerError.inspectionTimedOut }
+        if !parsedSettings.unresolvedExtensions.isEmpty {
+            throw ProjectScannerError.unresolvedExtensions(parsedSettings.unresolvedExtensions)
+        }
         let buildSettings = parsedSettings.appSettings
 
         let bundleID = buildSettings["PRODUCT_BUNDLE_IDENTIFIER"] ?? ""
@@ -373,7 +381,7 @@ nonisolated enum ProjectScanner {
         )
         let buildSettings = parsedSettings.appSettings
         // 新配置不可读时不能给旧签名信息换上新 Scheme 标签。
-        guard !Task.isCancelled, !buildSettings.isEmpty else { return nil }
+        guard !Task.isCancelled, !parsedSettings.timedOut, parsedSettings.unresolvedExtensions.isEmpty, !buildSettings.isEmpty else { return nil }
 
         let iosDir = existing.iosProjectDirectory
         let bundleID = buildSettings["PRODUCT_BUNDLE_IDENTIFIER"] ?? existing.bundleIdentifier
@@ -1234,6 +1242,7 @@ nonisolated enum ProjectScanner {
 
     struct ParsedBuildSettingsResult: Sendable {
         var timedOut = false
+        var unresolvedExtensions: [String] = []
         var appTargetName: String = ""
         var appSettings: [String: String] = [:]
         var extensionTargets: [AppExtensionTargetInfo] = []
@@ -1505,6 +1514,33 @@ nonisolated enum ProjectScanner {
         }
     }
 
+    /// 文件系统调用可能卡在挂载卷上，超时后丢弃迟到结果，避免等待不可取消的系统调用。
+    /// - Parameters:
+    ///   - root: 用户选择的工程根目录。
+    ///   - preferred: 上次选择的容器。
+    /// - Returns: 候选工程与工作区。
+    /// - Throws: 查询超时或调用方取消。
+    private static func discoverWithDeadline(root: String, preferred: String?) async throws -> ContainerDiscovery {
+        let (stream, continuation) = AsyncStream<ContainerDiscovery>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let worker = Task.detached(priority: .userInitiated) {
+            let result = discoverContainers(in: root, preferredContainerPath: preferred)
+            continuation.yield(result)
+            continuation.finish()
+        }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(12))
+            continuation.finish()
+        }
+        defer {
+            worker.cancel()
+            timeout.cancel()
+            continuation.finish()
+        }
+        for await result in stream { return result }
+        try Task.checkCancellation()
+        throw ProjectScannerError.inspectionTimedOut
+    }
+
     private static func discoverContainers(in rootPath: String, preferredContainerPath: String? = nil) -> ContainerDiscovery {
         let fm = FileManager.default
         let rootURL = URL(fileURLWithPath: rootPath)
@@ -1532,6 +1568,7 @@ nonisolated enum ProjectScanner {
         var firstProject: String?
 
         for dir in searchDirs {
+            if Task.isCancelled { break }
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue,
                   let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
@@ -1671,7 +1708,8 @@ nonisolated enum ProjectScanner {
     /// 纯函数：按 Target 分块解析 `xcodebuild -showBuildSettings` 输出，精准锁定主 Application Target 并分离所有 App Extension / Watch / AppClip Target
     static func parseBuildSettingsOutput(
         _ stdout: String,
-        preferredTargetName: String? = nil
+        preferredTargetName: String? = nil,
+        extensionsOnly: Bool = false
     ) -> ParsedBuildSettingsResult {
         struct TargetBlock {
             var targetName: String
@@ -1763,10 +1801,10 @@ nonisolated enum ProjectScanner {
 
         var extensions: [AppExtensionTargetInfo] = []
         var seenExtBundleIDs: Set<String> = []
-        for (idx, block) in blocks.enumerated() where idx != chosenIndex {
+        for (idx, block) in blocks.enumerated() where extensionsOnly || idx != chosenIndex {
             guard isExtensionOrCompanionBlock(block) else { continue }
             let extBundleID = block.settings["PRODUCT_BUNDLE_IDENTIFIER"] ?? ""
-            guard !extBundleID.isEmpty, extBundleID != mainBundleID, !seenExtBundleIDs.contains(extBundleID) else {
+            guard !extBundleID.isEmpty, !extBundleID.contains("$"), extensionsOnly || extBundleID != mainBundleID, !seenExtBundleIDs.contains(extBundleID) else {
                 continue
             }
             seenExtBundleIDs.insert(extBundleID)
@@ -1834,7 +1872,7 @@ nonisolated enum ProjectScanner {
             return parseBuildSettingsOutput(res.stdout, preferredTargetName: preferredTargetName)
         }
 
-        let finalResult: ParsedBuildSettingsResult
+        var finalResult: ParsedBuildSettingsResult
         if workspacePath != nil {
             let wsResult = await runQuery(useWorkspace: true)
             if wsResult.timedOut || !wsResult.appSettings.isEmpty {
@@ -1850,6 +1888,37 @@ nonisolated enum ProjectScanner {
         }
 
         if !finalResult.timedOut && !finalResult.appSettings.isEmpty {
+            if let path = finalResult.appSettings["PROJECT_FILE_PATH"] ?? xcodeprojPath {
+                var seen = Set(finalResult.extensionTargets.map(\.bundleIdentifier))
+                let embedded = EmbeddedTargetResolver.targets(path: path, application: finalResult.appTargetName, configuration: configuration)
+                let known = Set(finalResult.extensionTargets.map(\.name))
+                let missing = embedded.filter { !known.contains($0.name) }
+                for target in missing where !target.bundleIdentifier.isEmpty && seen.insert(target.bundleIdentifier).inserted {
+                    finalResult.extensionTargets.append(target)
+                }
+                // 仅为依赖变量或 xcconfig 的目标合并发起一次查询，避免逐个 Target 启动 Xcode。
+                let names = missing.filter { $0.bundleIdentifier.isEmpty }.map(\.name)
+                if !names.isEmpty {
+                    let args = ["-showBuildSettings", "-project", path, "-configuration", configuration,
+                                "-skipPackageUpdates", "-disableAutomaticPackageResolution"] + names.flatMap { ["-target", $0] }
+                    let result = await ShellRunner.inspect(executable: "/usr/bin/xcodebuild", arguments: args,
+                                                           extraEnv: extraEnv, timeout: .seconds(20))
+                    let requested = Set(names)
+                    var resolved = Set<String>()
+                    if result.succeeded {
+                        for target in parseBuildSettingsOutput(result.stdout, extensionsOnly: true).extensionTargets
+                            where requested.contains(target.name) && seen.insert(target.bundleIdentifier).inserted {
+                            finalResult.extensionTargets.append(target)
+                            resolved.insert(target.name)
+                        }
+                    }
+                    if resolved != requested {
+                        finalResult.timedOut = result.exitCode == 124
+                        finalResult.unresolvedExtensions = requested.subtracting(resolved).sorted()
+                        return finalResult
+                    }
+                }
+            }
             ProjectScanCache.shared.storeSettings(
                 ProjectScanCache.CachedBuildSettingsEntry(
                     appTargetName: finalResult.appTargetName,

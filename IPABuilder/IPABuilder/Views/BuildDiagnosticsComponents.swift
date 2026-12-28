@@ -84,6 +84,7 @@ struct BuildDiagnosticsPanel: View {
     let fallbackErrorText: String
     let project: IOSProjectRecord
     @Bindable var store: AppStore
+    @State private var confirmScriptPermission = false
     let quickActionTitle: (ReadinessQuickAction) -> String
 
     @Environment(\.colorScheme) private var colorScheme
@@ -131,6 +132,12 @@ struct BuildDiagnosticsPanel: View {
             RoundedRectangle(cornerRadius: AppRadius.innerCard, style: .continuous)
                 .strokeBorder(Color.red.opacity(0.24), lineWidth: AppStroke.hairline)
         )
+        .confirmationDialog("仅本次关闭脚本沙盒？", isPresented: $confirmScriptPermission, titleVisibility: .visible) {
+            Button("仅本次关闭并重试") { store.retryWithDisabledScriptSandboxing(for: project.id) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("构建脚本将能够访问声明范围之外的文件。请确认工程及脚本来源可信。")
+        }
     }
 
     @ViewBuilder
@@ -221,7 +228,7 @@ struct BuildDiagnosticsPanel: View {
 
                     if item.suggestDisableUserScriptSandboxingRetry {
                         Button {
-                            store.retryWithDisabledScriptSandboxing(for: project.id)
+                            confirmScriptPermission = true
                         } label: {
                             Label("临时关闭脚本沙盒并重试", systemImage: "shield.slash.fill")
                                 .font(AppFont.caption)

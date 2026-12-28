@@ -121,6 +121,7 @@ struct NetworkSessionDiffSheet: View {
                 HStack(spacing: 10) {
                     Text("基线").font(AppFont.caption).foregroundStyle(.secondary)
                     Picker("基线", selection: $baselineID) {
+                        Text("请选择基线").tag(UUID?.none)
                         ForEach(snapshots) { snap in
                             Text("\(snap.name) (\(snap.entries.count) 条)").tag(Optional(snap.id))
                         }
@@ -134,6 +135,7 @@ struct NetworkSessionDiffSheet: View {
 
                     Text("对比").font(AppFont.caption).foregroundStyle(.secondary)
                     Picker("对比", selection: $comparisonID) {
+                        Text("请选择对比").tag(UUID?.none)
                         ForEach(snapshots) { snap in
                             Text("\(snap.name) (\(snap.entries.count) 条)").tag(Optional(snap.id))
                         }

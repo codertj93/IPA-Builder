@@ -57,14 +57,15 @@ struct CommandPaletteSheet: View {
                     }
                 ))
             } else {
+                let ready = store.readinessReport(for: proj).canBuild
                 list.append(PaletteCommand(
                     id: "act-build",
-                    title: "开始一键打包（\(proj.displayTitle)）",
+                    title: ready ? "开始一键打包（\(proj.displayTitle)）" : "查看打包阻断（\(proj.displayTitle)）",
                     subtitle: [proj.selectedScheme, proj.selectedConfiguration, proj.selectedPackagingType.title]
                         .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                         .joined(separator: " · "),
-                    icon: "play.circle.fill",
-                    tint: .green,
+                    icon: ready ? "play.circle.fill" : "exclamationmark.triangle.fill",
+                    tint: ready ? .green : .orange,
                     keywords: "build package 打包 编译 archive ipa",
                     action: {
                         store.navigate(to: .build, projectID: proj.id)

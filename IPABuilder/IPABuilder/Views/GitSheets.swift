@@ -545,11 +545,8 @@ struct PreBuildGitAlertSheet: View {
                 Spacer()
 
                 Button {
-                    let pid = context.projectID
-                    store.pendingPreBuildGitAlert = nil
+                    store.confirmGitBuild(context, reviewed: currentStatus)
                     dismiss()
-                    // 跳过已确认的 Git 提醒，但仍执行 TestFlight Build 号冲突预检（非 TestFlight 渠道会直接启动打包）
-                    store.runASCPreBuildCheckAndStart(for: pid)
                 } label: {
                     Label(
                         currentStatus.needsPreBuildAttention ? "仍按当前本地代码继续打包" : "立即开始打包",

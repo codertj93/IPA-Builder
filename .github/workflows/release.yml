@@ -29,14 +29,20 @@ jobs:
 
       - name: Resolve release tag
         id: meta
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          elif [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            TAG="$GITHUB_REF_NAME"
           else
-            TAG="$(git describe --tags --abbrev=0)"
+            TAG="${REQUESTED_TAG:-$(git describe --tags --abbrev=0)}"
           fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag" >&2
+            exit 1
+          fi
+          git rev-parse --verify "refs/tags/${TAG}^{commit}" >/dev/null
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Resolved tag: ${TAG}"
 
@@ -51,41 +57,15 @@ jobs:
           rm -rf "$OUT_DIR"
           mkdir -p "$OUT_DIR"
 
-          fetch_asset() {
-            local rel_path="$1"
-            local dst_path="$2"
-            if git cat-file -e "${TAG}:${rel_path}" 2>/dev/null; then
-              git show "${TAG}:${rel_path}" > "$dst_path"
-              return 0
-            elif [ -f "$rel_path" ]; then
-              cp "$rel_path" "$dst_path"
-              return 0
-            fi
-            return 1
-          }
-
-          if ! fetch_asset "releases/${DMG_NAME}" "${OUT_DIR}/${DMG_NAME}"; then
-            echo "ERROR: Expected release DMG not found at releases/${DMG_NAME}"
-            exit 1
-          fi
-
-          if ! fetch_asset "releases/${ZIP_NAME}" "${OUT_DIR}/${ZIP_NAME}"; then
-            echo "ERROR: Expected macOS ditto ZIP not found at releases/${ZIP_NAME} (run build_release_dmg.sh locally first)"
-            exit 1
-          fi
-
-          if fetch_asset "releases/SHA256SUMS.txt" "${OUT_DIR}/SHA256SUMS.txt"; then
-            echo "Verifying precomputed SHA256SUMS.txt..."
-            (
-              cd "$OUT_DIR"
-              sha256sum -c SHA256SUMS.txt
-            )
-          else
-            (
-              cd "$OUT_DIR"
-              sha256sum "$DMG_NAME" "$ZIP_NAME" > SHA256SUMS.txt
-            )
-          fi
+          for name in "$DMG_NAME" "$ZIP_NAME" SHA256SUMS.txt; do
+            git show "refs/tags/${TAG}:releases/${name}" > "$OUT_DIR/$name"
+            test -s "$OUT_DIR/$name"
+          done
+          (
+            cd "$OUT_DIR"
+            sha256sum "$DMG_NAME" "$ZIP_NAME" | diff -u SHA256SUMS.txt -
+            sha256sum -c SHA256SUMS.txt
+          )
 
           ls -lh "$OUT_DIR"
           cat "${OUT_DIR}/SHA256SUMS.txt"
@@ -100,22 +80,8 @@ jobs:
           NOTES_REL="docs/release-notes/${TAG}.md"
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
 
-          if git cat-file -e "${TAG}:${NOTES_REL}" 2>/dev/null; then
-            git show "${TAG}:${NOTES_REL}" > "$NOTES_FILE"
-          elif [ -f "$NOTES_REL" ]; then
-            cp "$NOTES_REL" "$NOTES_FILE"
-          else
-            {
-              echo "# IPA Builder ${TAG}"
-              echo ""
-              echo "macOS 通用版安装包（支持 Apple Silicon & Intel，macOS 14.0+）。"
-              echo ""
-              echo "## 安装说明"
-              echo "- **DMG 安装**：下载 \`IPABuilder-${TAG}-macOS.dmg\`，双击并将 **IPA Builder** 拖入 \`Applications\`。"
-              echo "- **ZIP 便携包**：下载 \`IPABuilder-${TAG}-macOS.zip\` 解压即用。"
-              echo "- 首次打开如 macOS 提示「无法验证开发者」（开源未公证应用正常提示），可执行：\`xattr -cr \"/Applications/IPA Builder.app\"\`。"
-            } > "$NOTES_FILE"
-          fi
+          git show "refs/tags/${TAG}:${NOTES_REL}" > "$NOTES_FILE"
+          test -s "$NOTES_FILE"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \

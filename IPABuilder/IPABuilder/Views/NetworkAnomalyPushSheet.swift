@@ -57,6 +57,7 @@ struct NetworkAnomalyPushSheet: View {
                     Text("目标群机器人")
                         .font(AppFont.bodyMedium)
                     Picker("目标群机器人", selection: $selectedBotID) {
+                        Text("请选择目标群机器人").tag(UUID?.none)
                         ForEach(availableBots) { bot in
                             Text("\(bot.name)（\(bot.platform.title)）").tag(Optional(bot.id))
                         }

@@ -227,6 +227,7 @@ struct BuildHistoryView: View {
     @State private var scopeAllProjects = false
     @State private var statusFilter: String = "all" // all / succeeded / failed
     @State private var packTypeFilter: PackagingType? = nil
+    @State private var showTrends = false
     @State private var groupingMode: BuildHistoryGroupingMode = .byDate
     @State private var collapsedSectionIDs: Set<String> = []
     @State private var showPruneSheet = false
@@ -403,11 +404,16 @@ struct BuildHistoryView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
-                        BuildTrendChartsCard(
-                            records: records,
-                            accent: store.accentPalette.color,
-                            secondaryAccent: store.accentPalette.secondaryGradientColor
-                        )
+                        if records.lazy.filter({ $0.status == .succeeded }).prefix(2).count == 2,
+                           Set(records.lazy.filter { $0.status == .succeeded }.map(\.projectID)).count == 1 {
+                            DisclosureGroup("构建耗时与包体趋势", isExpanded: $showTrends) {
+                                BuildTrendChartsCard(
+                                    records: records,
+                                    accent: store.accentPalette.color,
+                                    secondaryAccent: store.accentPalette.secondaryGradientColor
+                                )
+                            }
+                        }
 
                         ForEach(BuildHistoryGrouper.group(
                             records: records, mode: groupingMode,
@@ -618,6 +624,7 @@ struct BuildHistoryView: View {
                         .font(AppFont.code(13, weight: .semibold))
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .help(record.ipaPath ?? record.projectName)
                     StatusPill(text: "v\(record.version) (\(record.buildNumber))", tint: .secondary)
                     StatusPill(text: record.packagingType.shortTitle, tint: .accentColor)
                     if !record.gitBranch.isEmpty {
@@ -649,6 +656,12 @@ struct BuildHistoryView: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
 
+                if let path = record.ipaPath, !fileExists {
+                    Label(store.fileAvailability.statuses[path] == nil ? "正在检查文件…" : "本地 IPA 已移动或删除",
+                          systemImage: "doc.badge.ellipsis")
+                        .font(AppFont.caption).foregroundStyle(.secondary)
+                }
+
                 if !record.changelog.isEmpty {
                     Text(record.changelog)
                         .font(.system(size: 12))
@@ -657,6 +670,13 @@ struct BuildHistoryView: View {
                         .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: AppRadius.input, style: .continuous))
+                }
+
+                if let report = record.deliveryReport {
+                    Text(report.summary)
+                        .font(AppFont.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if !record.stageTimings.isEmpty {
@@ -730,7 +750,7 @@ struct BuildHistoryView: View {
                                         Image(systemName: out.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill")
                                             .foregroundStyle(out.succeeded ? .green : .red)
                                         Text(out.profileName)
-                                        if let link = out.downloadURL, !link.isEmpty {
+                                        if let link = out.installationLink {
                                             Button("复制链接") {
                                                 ClipboardHelper.copy(link)
                                                 store.showToast("已复制分发链接")
@@ -921,6 +941,15 @@ struct BuildHistoryView: View {
                             }
 
                             Button {
+                                ClipboardHelper.copy(ipa)
+                                store.showToast("已复制 IPA 路径")
+                            } label: {
+                                Label("复制路径", systemImage: "doc.on.doc")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button {
                                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: ipa)])
                             } label: {
                                 Label("Finder", systemImage: "folder")
@@ -940,8 +969,7 @@ struct BuildHistoryView: View {
                             .help("恢复该次构建的 Scheme、配置环境与打包类型，并跳转至打包页")
                         }
 
-                        let hasCloudDist = record.primaryDownloadURL != nil
-                            || record.distributionOutcomes.contains(where: { $0.platform == .testFlight && $0.succeeded })
+                        let hasCloudDist = record.canNotifyDelivery
                         Button {
                             if let plan = store.notificationResendPlan(for: record) {
                                 resendPlan = plan
@@ -954,7 +982,7 @@ struct BuildHistoryView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(!hasCloudDist || store.isRedistributing || store.resendingNotificationRecordIDs.contains(record.id))
-                        .help(hasCloudDist ? "重新推送带在线安装链接的群机器人卡片与发版邮件" : "该历史产物仅本地归档、暂无在线安装链接，请先点击「补传分发」")
+                        .help(hasCloudDist ? "重发安装链接或 TestFlight 提交通知" : "该历史产物仅本地归档、暂无在线安装链接，请先点击「补传分发」")
 
                         Button {
                             inspectingLogRecord = record

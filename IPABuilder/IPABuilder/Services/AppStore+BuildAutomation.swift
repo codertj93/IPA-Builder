@@ -7,28 +7,12 @@ extension AppStore {
 
     func retryWithDisabledScriptSandboxing(for projectID: UUID) {
         guard !isBuildLaunchBusy else { return }
-        updateProject(projectID) { $0.injectDisableUserScriptSandboxing = true }
-        activityCenter.record(
-            category: .build,
-            status: .info,
-            title: "已启用无损脚本沙盒绕过并重新打包",
-            detail: "仅命令行注入 ENABLE_USER_SCRIPT_SANDBOXING=NO，不修改工程源码",
-            projectID: projectID
-        )
-        startBuild(for: projectID)
+        requestStartBuild(for: projectID, retry: .scriptPermission)
     }
 
     func retryWithIsolatedSPMCache(for projectID: UUID) {
         guard !isBuildLaunchBusy else { return }
-        updateProject(projectID) { $0.useIsolatedSPMCache = true }
-        activityCenter.record(
-            category: .build,
-            status: .info,
-            title: "已启用隔离 SwiftPM 缓存并重新打包",
-            detail: "规避与 Xcode IDE 的依赖缓存锁冲突",
-            projectID: projectID
-        )
-        startBuild(for: projectID)
+        requestStartBuild(for: projectID, retry: .packages)
     }
 
     func openKeychainAccessApp() {
@@ -48,11 +32,6 @@ extension AppStore {
                 showToast("该工程隔离缓存正被其他编译任务占用，已保护跳过", isError: true)
                 return
             }
-            updateProject(projectID) { proj in
-                if proj.derivedDataPolicy == .legacyUnset {
-                    proj.derivedDataPolicy = .persistentIsolated
-                }
-            }
             activityCenter.record(
                 category: .build,
                 status: .info,
@@ -60,7 +39,7 @@ extension AppStore {
                 detail: "释放 \(ByteCountFormatter.string(fromByteCount: res.reclaimedBytes, countStyle: .file))，保留 SwiftPM 依赖",
                 projectID: projectID
             )
-            startBuild(for: projectID)
+            requestStartBuild(for: projectID, retry: .isolated)
         }
     }
 

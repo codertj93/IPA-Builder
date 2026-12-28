@@ -6,7 +6,7 @@
 
 **原生 macOS 工艺 · 为 iOS 工程师打造的工程体检、多类型 IPA 打包、真机调试与网络抓包一体化工作台**
 
-[![Download macOS](https://img.shields.io/badge/Download-macOS%20DMG%20v1.6.0-0071E3?style=flat-square&logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/releases/download/v1.6.0/IPABuilder-v1.6.0-macOS.dmg)
+[![Download macOS](https://img.shields.io/badge/Download-macOS%20DMG%20v1.7.0-0071E3?style=flat-square&logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/releases/download/v1.7.0/IPABuilder-v1.7.0-macOS.dmg)
 [![macOS 14.0+](https://img.shields.io/badge/macOS-14.0%2B%20(Universal)-10B981?style=flat-square)](https://github.com/codertj93/IPA-Builder/releases/latest)
 [![SwiftUI](https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white)](https://developer.apple.com/xcode/swiftui/)
 [![License](https://img.shields.io/badge/License-MIT-6366F1?style=flat-square)](LICENSE)
@@ -23,6 +23,7 @@ https://github.com/user-attachments/assets/90930d11-b890-4b6a-bdad-ea338010eefb
 
 ## 核心能力
 
+- **IPA 打包与失败恢复**：打包前预览 Build 号，选择保持不变、仅本次注入或写回工程。支持从历史归档重新导出，按工程隔离保存并校验产物。上传失败可补传，通知失败可单独重发。
 - **独立「网络抓包工作台」（`⌘⇧N`）与高性能原生代理引擎**：纯 Swift `Network.framework` 共享异步连接池 + 背压流控实现，纯 Swift 内存 DER 零子进程签发单域名 X.509 证书（零 macOS 钥匙串密码弹窗），支持局域网真机免 USB 扫码配置、一键托管本机/模拟器系统代理与四步连通性实证诊断；完整覆盖 **HTTPS 明文解码、实时请求/响应断点（Breakpoints）、本地 API Mock、环境域名映射（Map Remote）、弱网限速、会话快照与批量接口 Diff、异常摘要严格白名单直推办公群、SSE 流式透传、WebSocket 帧解析、请求编辑重发、纯本地 JWT 解码与脱敏 HAR 1.2 导入导出**。
 - **多语言模型生成器**：在网络抓包工具栏直接粘贴 JSON 或 XML，无需启动代理。也可从请求或响应就地打开，关闭后继续查看当前请求。支持 **Swift**（`Codable` / `SmartCodable` / `HandyJSON` / `KakaJSON` / `ObjectMapper` / `SwiftyJSON`）、**Objective-C**（`YYModel` / `MJExtension` / `JSONModel` / 原生 `.h`+`.m` 双文件自适应预览）、**Kotlin**、**Dart / Flutter**（含 `json_serializable` / `Freezed`）、**ArkTS 鸿蒙**、**TypeScript**（含 `Zod`）、**JavaScript**、**Java**（含 `FastJSON2` / `Java Record`）、**Go**、**Python**、**Rust**、**C#**、**C++**、**PHP**、**Ruby**、**Protobuf** 与 **JSON Schema**；自动合并数组全量字段、去重同构嵌套类并支持按类型拆分多文件导出。
 - **全栈工程扫描、三态隔离构建缓存、双层热扫描缓存与 Git 安全流**：支持批量多选/拖放导入多个 iOS / Flutter / React Native 工程，内置**三态持久化隔离构建缓存**（独立 DerivedData 与跨进程租约锁保护 `SourcePackages`，告别与 Xcode 同开锁冲突）与**双层内容摘要热扫描缓存**（`⌥⌘R` 深度重扫强制绕过）；内置 **小白 3 步场景化打包向导（`⌘⇧W`）** 与专家模式（多 Xcode 绑定、环境色标、内测角标水印、编译耗时同条件同比洞察、「编完即装 + 聚焦抓包」快捷流、Git 代码卫士与多受众发版说明生成）。
@@ -94,7 +95,7 @@ https://github.com/user-attachments/assets/90930d11-b890-4b6a-bdad-ea338010eefb
 
 ### 直接下载安装包（推荐）
 - **macOS 通用版（Apple Silicon & Intel，macOS 14.0+）**：
-  👉 前往 [GitHub Releases（含 `.dmg` / `.zip` 与 `SHA256SUMS.txt`）](https://github.com/codertj93/IPA-Builder/releases/latest) 下载，或直接获取 [IPABuilder-v1.6.0-macOS.dmg](https://github.com/codertj93/IPA-Builder/releases/download/v1.6.0/IPABuilder-v1.6.0-macOS.dmg) / [IPABuilder-v1.6.0-macOS.zip](https://github.com/codertj93/IPA-Builder/releases/download/v1.6.0/IPABuilder-v1.6.0-macOS.zip)
+  👉 前往 [GitHub Releases（含 `.dmg` / `.zip` 与 `SHA256SUMS.txt`）](https://github.com/codertj93/IPA-Builder/releases/latest) 下载，或直接获取 [IPABuilder-v1.7.0-macOS.dmg](https://github.com/codertj93/IPA-Builder/releases/download/v1.7.0/IPABuilder-v1.7.0-macOS.dmg) / [IPABuilder-v1.7.0-macOS.zip](https://github.com/codertj93/IPA-Builder/releases/download/v1.7.0/IPABuilder-v1.7.0-macOS.zip)
 - 双击 `.dmg` 将 **IPA Builder** 拖入 `Applications` 即可使用。
   > 首次打开如提示「无法验证开发者」（开源未公证应用正常提示），可在「系统设置 → 隐私与安全性」点击 **仍要打开**，或在终端执行：`xattr -cr "/Applications/IPA Builder.app"`。
 
@@ -109,6 +110,7 @@ open IPABuilder/IPABuilder.xcodeproj
 
 ## 更新日志
 
+- **[v1.7.0 (Build 16)](docs/release-notes/v1.7.0.md)**：预览 Build 号策略，改进签名预检、历史归档重导、产物校验和失败重试，优化窄窗口操作与长日志刷新。
 - **v1.6.0 (Build 15)**：全局性能与稳定性架构重构——以共享异步背压代理池、纯 Swift 内存 X.509 叶子证书、2,000 条记忆化缓存与两阶段异步语法高亮全面提速网络抓包；新增**实时请求/响应断点（Breakpoints）**、**四步连通性实证诊断**、**纯内存会话快照与批量接口 Diff**及**严格白名单异常摘要直推办公群**；落地**三态持久化隔离构建缓存**（租约锁保护且不触碰 Xcode 共享 DerivedData）与**双层内容摘要热扫描缓存**；新增**「编完即装 + 聚焦抓包」快捷流**、**编译耗时同条件同比洞察与就地自愈**、签名三态防误改投、构建长日志脱敏外置归档与保险箱跨代配对校验，并升级 `⌘K` 全域中枢与侧边栏辅助工具精简定制。
 - **v1.5.1 (Build 14)** 改进抓包详情布局和握手异常提示，支持就地生成模型、粘贴 JSON 或 XML、保留草稿和同时预览 Objective-C 双文件。
 - **v1.5.0 (Build 13)**：新增独立原生 **「网络抓包工作台」（`⌘⇧N`）**（纯 Swift `Network.framework` 代理引擎、扫码免 USB 配置、纯内存 `SecIdentity` 零弹窗 HTTPS 解码、本机/模拟器系统代理一键托管与退出自动还原、本地 API Mock / Map Remote / 弱网限速 / SSE 流式转发 / WebSocket 帧解析 / 请求重发 / 双请求 Diff / 纯本地 JWT 解码 / 脱敏 HAR 1.2 导入导出）与 **17 语言 × 40 框架 JSON 模型生成器**（协议化 Builder 引擎，覆盖 Swift 7 大框架、OC 4 大框架双文件预览、Kotlin、Flutter/Freezed、鸿蒙 ArkTS、TS/Zod、Java/FastJSON2/Record、Go、Python、Rust、C#、C++、PHP、Ruby、Protobuf 与 JSON Schema，支持同构类去重与按类型拆分导出）；新增多工程批量导入与有界侧边栏快切浮层、全局活动中心、TestFlight 驾驶舱与真机 UDID 一键云端授权、Universal Links 校验、多受众发版说明与版本增量归因报告，并完成全站 UI 细节精修、文案规范化与开源领域化模块重构。

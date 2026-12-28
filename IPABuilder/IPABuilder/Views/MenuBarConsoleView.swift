@@ -404,7 +404,7 @@ struct MenuBarConsoleView: View {
                         store.requestStartBuild(for: project.id)
                         bringMainWindowToFront()
                     } else {
-                        miniFeedback = "已在后台静默启动打包，不打断当前窗口"
+                        miniFeedback = "已请求打包，请留意工程检查结果"
                     }
                 } label: {
                     Label("一键打包", systemImage: "play.fill")
@@ -437,14 +437,8 @@ struct MenuBarConsoleView: View {
 
     private func presetLaunchButton(_ preset: BuildPreset, for project: IOSProjectRecord) -> some View {
         Button {
-            store.applyPreset(preset, for: project.id)
-            if !store.startSilentBuildIfGreenLight(for: project.id) {
-                store.navigate(to: .build, projectID: project.id)
-                store.requestStartBuild(for: project.id)
-                bringMainWindowToFront()
-            } else {
-                miniFeedback = "已静默启动「\(preset.name)」"
-            }
+            store.applyPreset(preset, for: project.id, startAfterRefresh: true)
+            miniFeedback = "已请求按「\(preset.name)」打包"
         } label: {
             Text("\(preset.name)")
                 .font(AppFont.ui(10.5, weight: .medium))

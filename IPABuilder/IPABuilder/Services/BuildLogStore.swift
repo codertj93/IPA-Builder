@@ -11,6 +11,8 @@ nonisolated final class BuildLogBatchBuffer: @unchecked Sendable {
 
     func append(level: BuildLogLevel, text: String) -> Bool {
         lock.lock()
+        // 主线程繁忙期间按块裁剪，避免短时突发日志耗尽内存。
+        if pending.count >= 8_000 { pending.removeFirst(4_000) }
         pending.append(BuildLogLine(level: level, text: text))
         let shouldSchedule = !flushScheduled
         if shouldSchedule {
@@ -74,6 +76,11 @@ final class BuildLogStore {
     func flushBufferedLines() {
         let batch = buffer.drain(resetSchedule: true)
         guard !batch.isEmpty else { return }
+        if batch.count >= Self.maxRetainedLines {
+            lines = Array(batch.suffix(Self.maxRetainedLines))
+            revision &+= 1
+            return
+        }
         lines.append(contentsOf: batch)
         if lines.count > Self.maxRetainedLines {
             let overflow = lines.count - Self.maxRetainedLines

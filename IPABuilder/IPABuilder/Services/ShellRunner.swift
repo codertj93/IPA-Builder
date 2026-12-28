@@ -23,7 +23,7 @@ nonisolated final class ProcessCancellationBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if isCancelledFlag {
-            if proc.isRunning { proc.terminate() }
+            Self.stop(proc)
         } else {
             process = proc
         }
@@ -40,8 +40,20 @@ nonisolated final class ProcessCancellationBox: @unchecked Sendable {
         isCancelledFlag = true
         let proc = process
         lock.unlock()
-        if let proc, proc.isRunning {
-            proc.terminate()
+        if let proc { Self.stop(proc) }
+    }
+
+    /// 自定义脚本可能忽略终止信号，宽限期后只结束仍在运行的原进程。
+    /// - Parameter process: 当前任务实际启动的子进程。
+    static func stop(_ process: Process) {
+        guard process.isRunning else { return }
+        let pid = process.processIdentifier
+        process.terminate()
+        Task.detached(priority: .utility) {
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            if pid > 0, process.isRunning, process.processIdentifier == pid {
+                kill(pid, SIGKILL)
+            }
         }
     }
 
@@ -149,11 +161,7 @@ nonisolated enum ShellRunner {
             let deadline = ContinuousClock.now.advanced(by: timeout)
             while process.isRunning {
                 if Task.isCancelled || ContinuousClock.now >= deadline {
-                    process.terminate()
-                    let pid = process.processIdentifier
-                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
-                        if process.isRunning { kill(pid, SIGKILL) }
-                    }
+                    ProcessCancellationBox.stop(process)
                     return Task.isCancelled ? cancelled : ShellResult(exitCode: 124, stdout: "", stderr: "查询超时")
                 }
                 try? await Task.sleep(for: .milliseconds(40))
@@ -171,7 +179,8 @@ nonisolated enum ShellRunner {
         executable: String,
         arguments: [String],
         workingDirectory: String? = nil,
-        extraEnv: [String: String] = [:]
+        extraEnv: [String: String] = [:],
+        cancellationBox: ProcessCancellationBox? = nil
     ) async -> ShellResult {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -193,7 +202,10 @@ nonisolated enum ShellRunner {
                 let errBuffer = DataCollector()
 
                 do {
+                    if cancellationBox?.isCancelled == true { throw CancellationError() }
                     try proc.run()
+                    cancellationBox?.attach(proc)
+                    defer { cancellationBox?.detach() }
                     // 每条管道只有一个读取者；等两个读取者都收到 EOF 后才能快照，
                     // 避免短命令结束时与尚未追加数据的 readabilityHandler 竞态。
                     let readers = DispatchGroup()
@@ -352,8 +364,13 @@ nonisolated private final class LineStreamer: @unchecked Sendable {
     func feed(_ chunk: Data) {
         var linesToEmit: [String] = []
         lock.lock()
+        // 保留末尾诊断与时间摘要，避免长构建在内存中无限重复保存原始输出。
         full.append(chunk)
+        if full.count > 8_388_608 { full = Data(full.suffix(4_194_304)) }
         partial.append(chunk)
+        if partial.count > 1_048_576, !partial.contains(0x0A) {
+            partial = Data(partial.suffix(524_288))
+        }
         while let newlineIndex = partial.firstIndex(of: 0x0A) {
             let lineData = partial.subdata(in: partial.startIndex..<newlineIndex)
             partial.removeSubrange(partial.startIndex...newlineIndex)
@@ -388,6 +405,6 @@ nonisolated private final class LineStreamer: @unchecked Sendable {
     func allText() -> String {
         lock.lock()
         defer { lock.unlock() }
-        return String(data: full, encoding: .utf8) ?? ""
+        return String(decoding: full, as: UTF8.self)
     }
 }

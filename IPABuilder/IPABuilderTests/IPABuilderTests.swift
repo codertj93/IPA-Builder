@@ -892,6 +892,17 @@ final class IPABuilderTests: XCTestCase {
         let changed = store.pruneVault(policy: .orphanedSandboxFilesOnly, customVaultRoot: tempDir.path, confirmed: stale)
         XCTAssertEqual(changed.removedCount, 0)
         XCTAssertTrue(fm.fileExists(atPath: added))
+        let equalSize = store.previewVaultPrune(policy: .orphanedSandboxFilesOnly, customVaultRoot: tempDir.path)
+        try Data(repeating: 0x42, count: 32).write(to: URL(fileURLWithPath: added), options: .atomic)
+        XCTAssertEqual(store.pruneVault(policy: .orphanedSandboxFilesOnly, customVaultRoot: tempDir.path, confirmed: equalSize).removedCount, 0)
+        XCTAssertTrue(fm.fileExists(atPath: added))
+        var cancelled = makeRec(proj: projA, status: .cancelled, ipa: added)
+        cancelled.deliveryReport = BuildDeliveryReport(archive: .succeeded, package: .succeeded)
+        var recoverable = makeRec(proj: projB, status: .failed, ipa: nil)
+        recoverable.retainedArchivePath = tempDir.appendingPathComponent("Saved.xcarchive").path
+        store.buildHistory.append(contentsOf: [cancelled, recoverable])
+        XCTAssertTrue(store.previewVaultPrune(policy: .failedAndCancelledOnly).recordsToRemove.isEmpty)
+        store.buildHistory.removeLast(2)
         let folder = tempDir.appendingPathComponent("Folder.ipa")
         try fm.createDirectory(at: folder, withIntermediateDirectories: false)
         let files = store.previewVaultPrune(policy: .orphanedSandboxFilesOnly, customVaultRoot: tempDir.path)
@@ -3912,6 +3923,164 @@ final class IPABuilderTests: XCTestCase {
             XCTAssertTrue(text.contains("The Inter Project Authors"))
             XCTAssertTrue(text.contains("The JetBrains Mono Project Authors"))
         }
+    }
+
+    @MainActor
+    func testURLBuildRejectsAmbiguousProjectsAndUnknownPresets() throws {
+        let store = makeDemoShowcaseStore()
+        let original = try XCTUnwrap(store.projects.first)
+        var copy = original
+        copy.id = UUID()
+        store.projects.append(copy)
+        var launches = 0
+        store.buildRequestInterceptor = { _ in launches += 1; return true }
+        store.handleIncomingURL(try XCTUnwrap(URL(string: "ipabuilder://build?project=CloudNotes")))
+        store.handleIncomingURL(try XCTUnwrap(URL(string: "ipabuilder://build?project=\(original.id.uuidString)&preset=missing")))
+        XCTAssertEqual(launches, 0)
+        XCTAssertFalse(store.isBuildLaunchBusy)
+    }
+
+    @MainActor
+    func testQueuedToolchainChangeRequiresSuccessfulRefreshEvenWithSameScheme() async throws {
+        let store = makeDemoShowcaseStore()
+        var project = try XCTUnwrap(store.projects.first)
+        project.lastScan?.activeScheme = project.selectedScheme
+        project.lastScan?.activeConfiguration = project.selectedConfiguration
+        project.lastScan?.gitInfo.isGitRepo = false
+        project.presets[0].customXcodeDeveloperDir = "/tmp/test-toolchain"
+        store.projects = [project]
+        store.buildContextRefreshLoader = { _, _, _ in nil }
+        var launches = 0
+        store.buildRequestInterceptor = { _ in launches += 1; return true }
+        XCTAssertNotNil(store.enqueuePreset(project.presets[0], for: project.id))
+        store.dequeueAndStartNextBuildIfNeeded()
+        for _ in 0..<100 where store.isBuildLaunchBusy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(store.buildQueue.first?.status, .failed)
+        XCTAssertTrue(store.buildQueue.first?.note.contains("工具链") == true)
+        XCTAssertEqual(launches, 0)
+    }
+
+    @MainActor
+    func testPresetLaunchWaitsForFailedContextAndNeverUsesOldSigning() async throws {
+        let store = makeDemoShowcaseStore()
+        var preset = try XCTUnwrap(store.projects[0].presets.first)
+        preset.scheme = "NewScheme"
+        store.projects[0].presets = [preset]
+        store.buildContextRefreshLoader = { _, _, _ in nil }
+        var launches = 0
+        store.buildRequestInterceptor = { _ in launches += 1; return true }
+        store.applyPreset(preset, for: store.projects[0].id, startAfterRefresh: true)
+        XCTAssertTrue(store.isBuildLaunchBusy)
+        for _ in 0..<100 where store.isBuildLaunchBusy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(store.isBuildLaunchBusy)
+        XCTAssertEqual(launches, 0)
+        XCTAssertEqual(store.projects[0].selectedScheme, store.projects[0].lastScan?.activeScheme)
+    }
+
+    @MainActor
+    func testGitConfirmationRejectsChangedDeliveryAndStaleDialogs() throws {
+        let store = makeDemoShowcaseStore()
+        let project = try XCTUnwrap(store.projects.first)
+        let status = GitWorkingTreeStatus(isGitRepo: true, currentBranch: "main", hasUncommittedChanges: true)
+        let context = PreBuildGitAlertContext(originalProject: project, projectID: project.id,
+                                              projectName: project.displayTitle, rootPath: project.rootPath, status: status)
+        var newer = context
+        newer.id = UUID()
+        store.pendingPreBuildGitAlert = newer
+        XCTAssertFalse(store.startSilentBuildIfGreenLight(for: project.id))
+        store.confirmGitBuild(context, reviewed: status)
+        XCTAssertEqual(store.pendingPreBuildGitAlert, newer)
+        store.projects[0].selectedDistributionID = nil
+        store.confirmGitBuild(newer, reviewed: status)
+        XCTAssertNil(store.pendingPreBuildGitAlert)
+        XCTAssertFalse(store.isBuildLaunchBusy)
+    }
+
+    @MainActor
+    func testConflictConfirmationRejectsChangedSelectionAndPreservesRetry() throws {
+        let store = makeDemoShowcaseStore()
+        let project = try XCTUnwrap(store.projects.first)
+        let scan = try XCTUnwrap(project.lastScan)
+        let context = ASCBuildConflictAlertContext(
+            projectID: project.id, projectName: project.displayTitle, bundleID: scan.bundleIdentifier,
+            localVersion: scan.marketingVersion, localBuildNumber: 108, remoteLatestBuildNumber: 109,
+            retry: .clean, originalProject: project
+        )
+        var launches: [BuildRequest] = []
+        store.buildRequestInterceptor = { launches.append($0); return true }
+        store.pendingASCBuildConflictAlert = context
+        store.projects[0].postBuildScript = "exit 1"
+        XCTAssertFalse(store.projects[0].matchesBuildSelection(project))
+        store.resolveASCBuildConflictAndStart(context, increment: false)
+        XCTAssertTrue(launches.isEmpty)
+        store.projects = [project]
+        store.pendingASCBuildConflictAlert = context
+        store.resolveASCBuildConflictAndStart(context, increment: false)
+        store.resolveASCBuildConflictAndStart(context, increment: false)
+        XCTAssertEqual(launches.count, 1)
+        XCTAssertEqual(launches.first?.cleanBeforeBuild, true)
+        XCTAssertEqual(store.projects.first?.cleanBeforeBuild, project.cleanBeforeBuild)
+    }
+
+    @MainActor
+    func testEnqueueWhileIdleRequiresExplicitStart() throws {
+        let store = makeDemoShowcaseStore()
+        let project = try XCTUnwrap(store.projects.first)
+        var launches = 0
+        store.buildRequestInterceptor = { _ in launches += 1; return true }
+        let item = try XCTUnwrap(store.enqueueBuild(projectID: project.id))
+        XCTAssertEqual(store.buildQueue.first?.id, item.id)
+        XCTAssertEqual(store.buildQueue.first?.status, .queued)
+        XCTAssertEqual(launches, 0)
+    }
+
+    @MainActor
+    func testRetryReusesWrittenBuildOnlyForMatchingSource() throws {
+        let store = makeDemoShowcaseStore()
+        var project = try XCTUnwrap(store.projects.first)
+        let scan = try XCTUnwrap(project.lastScan)
+        project.buildIncrementStrategy = .writeToSource
+        var record = try XCTUnwrap(store.latestBuildRecord)
+        record.version = scan.marketingVersion
+        record.buildNumber = scan.buildNumber
+        record.gitBranch = scan.gitInfo.currentBranch
+        record.didWriteBuild = true
+        record.status = .failed
+        record.ipaPath = nil
+        store.buildHistory = [record]
+        XCTAssertEqual(store.effectiveIncrement(for: project), .none)
+        store.buildHistory[0].gitBranch = "another-branch"
+        XCTAssertEqual(store.effectiveIncrement(for: project), .writeToSource)
+        store.buildHistory = [record]
+        store.buildHistory[0].didWriteBuild = nil
+        XCTAssertEqual(store.effectiveIncrement(for: project), .writeToSource)
+    }
+
+    @MainActor
+    func testTestFlightSubmissionCanNotifyWithoutOfferingInstallation() throws {
+        let store = makeDemoShowcaseStore()
+        var record = try XCTUnwrap(store.latestBuildRecord)
+        record.packagingType = .testFlight
+        var outcome = DistributionOutcome(profileName: "测试", platform: .testFlight, succeeded: true, message: "已提交")
+        for link in [nil, "https://appstoreconnect.apple.com"] {
+            outcome.downloadURL = link
+            record.distributionOutcomes = [outcome]
+            store.buildHistory = [record]
+            XCTAssertNil(record.primaryDownloadURL)
+            XCTAssertNotNil(store.notificationResendPlan(for: record))
+        }
+        var message = BotMessageContext.sample()
+        message.packType = PackagingType.testFlight.title
+        message.downloadURL = nil
+        XCTAssertTrue(message.render("{downloadUrl}").contains("已提交至 TestFlight"))
+        outcome.succeeded = false
+        record.distributionOutcomes = [outcome]
+        store.buildHistory = [record]
+        XCTAssertNil(store.notificationResendPlan(for: record))
+        outcome.platform = .customHTTP
+        outcome.succeeded = true
+        outcome.downloadURL = nil
+        XCTAssertFalse(outcome.supportsNotification)
     }
 
     @MainActor

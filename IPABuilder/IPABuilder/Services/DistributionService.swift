@@ -332,7 +332,7 @@ nonisolated enum DistributionService {
                 profileName: profile.name,
                 platform: .testFlight,
                 succeeded: true,
-                downloadURL: "https://appstoreconnect.apple.com",
+                downloadURL: nil,
                 message: "已上传至 TestFlight / App Store Connect"
             )
         } else {
@@ -358,7 +358,7 @@ nonisolated enum DistributionService {
             return DistributionOutcome(profileName: profile.name, platform: .customHTTP, succeeded: false, message: "自定义上传 URL 无效")
         }
 
-        onLog(.info, "🌐 [自定义分发] 正在上传至 \(url.absoluteString)...")
+        onLog(.info, "🌐 [自定义分发] 正在上传至 \(url.host ?? profile.name)...")
         var headers: [String: String] = [:]
         if !profile.customAuthHeaderName.isEmpty && !profile.customAuthHeaderValue.isEmpty {
             headers[profile.customAuthHeaderName] = profile.customAuthHeaderValue
@@ -381,7 +381,7 @@ nonisolated enum DistributionService {
             if let json = try? JSONSerialization.jsonObject(with: respData) as? [String: Any] {
                 downloadURL = extractNestedString(from: json, keyPath: profile.customDownloadURLJSONKey)
             }
-            onLog(.success, "✅ [自定义分发] 上传成功\(downloadURL.map { "：\($0)" } ?? "")")
+            onLog(.success, "✅ [自定义分发] 上传成功")
             return DistributionOutcome(
                 profileName: profile.name,
                 platform: .customHTTP,
@@ -435,6 +435,7 @@ nonisolated enum DistributionService {
         let inHandle = try FileHandle(forReadingFrom: URL(fileURLWithPath: filePath))
         defer { try? inHandle.close() }
         while true {
+            try Task.checkCancellation()
             guard let chunk = try inHandle.read(upToCount: 1024 * 1024), !chunk.isEmpty else { break }
             try outHandle.write(contentsOf: chunk)
         }
@@ -450,6 +451,7 @@ nonisolated enum DistributionService {
             request.setValue(v, forHTTPHeaderField: k)
         }
 
+        try Task.checkCancellation()
         let (data, response) = try await BusinessNetwork.session.upload(for: request, fromFile: tempBodyURL)
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
         return (statusCode, data)

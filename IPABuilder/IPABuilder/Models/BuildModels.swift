@@ -313,6 +313,7 @@ nonisolated struct BuildRequest: Sendable {
     var manualProfile: ProvisioningProfileInfo?
     var extensionManualProfiles: [String: ProvisioningProfileInfo] = [:]
     var hasExtensionTargets: Bool = false
+    var expectedExtensionIDs: Set<String> = []
     var infoPlistPath: String = ""
 
     var fastPackForDev: Bool
@@ -355,6 +356,7 @@ nonisolated struct BuildRequest: Sendable {
     // 极速再导出与自愈式构建参数
     var retainLatestXCArchive: Bool = false
     var existingArchivePath: String? = nil
+    var reusesWrittenBuild: Bool = false
     var injectDisableUserScriptSandboxing: Bool = false
 }
 
@@ -403,6 +405,9 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
     var usedCleanBuild: Bool? = nil
     var developerDirUsed: String? = nil
     var isArchiveReexport: Bool? = nil
+    var didWriteBuild: Bool? = nil
+    var deliveryReport: BuildDeliveryReport? = nil
+    var embeddedIdentifiers: Set<String>? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, projectID, projectName, bundleIdentifier, scheme, configuration
@@ -413,7 +418,7 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         case stageTimings, diagnostics, dsymUUIDs, dsymUploadOutcomes
         case ascProcessingState, ascBuildID, buildTimingTopTasks, sizeDeltaFromPreviousBytes
         case dartSymbolsPath, jsSourceMapPath, environmentTag, iconBadged, retainedArchivePath
-        case hasExternalLogFile, usedCleanBuild, developerDirUsed, isArchiveReexport
+        case hasExternalLogFile, usedCleanBuild, developerDirUsed, isArchiveReexport, didWriteBuild, deliveryReport, embeddedIdentifiers
     }
 
     init(
@@ -541,6 +546,9 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         hasExternalLogFile = try c.decodeIfPresent(Bool.self, forKey: .hasExternalLogFile) ?? false
         usedCleanBuild = try c.decodeIfPresent(Bool.self, forKey: .usedCleanBuild)
         developerDirUsed = try c.decodeIfPresent(String.self, forKey: .developerDirUsed)
+        deliveryReport = try c.decodeIfPresent(BuildDeliveryReport.self, forKey: .deliveryReport)
+        embeddedIdentifiers = try c.decodeIfPresent(Set<String>.self, forKey: .embeddedIdentifiers)
+        didWriteBuild = try c.decodeIfPresent(Bool.self, forKey: .didWriteBuild)
         isArchiveReexport = try c.decodeIfPresent(Bool.self, forKey: .isArchiveReexport)
     }
 
@@ -570,8 +578,12 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         return URL(fileURLWithPath: ipaPath).lastPathComponent
     }
 
+    var canNotifyDelivery: Bool {
+        distributionOutcomes.contains(where: \.supportsNotification)
+    }
+
     var primaryDownloadURL: String? {
-        distributionOutcomes.first(where: { $0.succeeded && ($0.downloadURL?.isEmpty == false) })?.downloadURL
+        distributionOutcomes.lazy.compactMap(\.installationLink).first
     }
 }
 
@@ -605,6 +617,7 @@ nonisolated struct BuildQueueItem: Identifiable, Sendable, Hashable {
     var presetID: UUID? = nil
     var presetName: String? = nil
     var queuedPreset: BuildPreset? = nil
+    var sourceBranch: String = ""
     var status: BuildQueueItemStatus = .queued
     var enqueuedAt: Date = Date()
     var note: String = ""

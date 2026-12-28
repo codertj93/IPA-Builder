@@ -117,6 +117,9 @@ final class AppStoreConnectAndDeliveryTests: XCTestCase {
             remoteLatestBuildNumber: 15
         )
         XCTAssertEqual(ctx.suggestedBuildNumber, 16)
+        var limit = ctx
+        limit.remoteLatestBuildNumber = Int.max
+        XCTAssertNil(limit.suggestedBuildNumber)
 
         // 验证 Apple 描述文件命名长度上限（<= 96 字符）与去重后缀能力
         let veryLongName = String(repeating: "EnterpriseAdHocProfile", count: 6) + " (UDID 1215-1000)"

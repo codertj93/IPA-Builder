@@ -414,6 +414,19 @@ extension AppStore {
 
         pendingPersistWorkItem = nil
         if outcome.saved {
+            // 仅在对应状态成功落盘后回收，失败时继续保留磁盘上旧状态引用的归档。
+            if !supersededArchives.isEmpty {
+                let referenced = Set(buildHistory.compactMap(\.retainedArchivePath))
+                let obsolete = supersededArchives.filter { !referenced.contains($0.path) }
+                supersededArchives.removeAll()
+                Task.detached(priority: .utility) {
+                    for url in obsolete {
+                        guard url.resolvingSymlinksInPath().path == url.path else { continue }
+                        do { try FileManager.default.removeItem(at: url) }
+                        catch { Logger(subsystem: "IPABuilder", category: "Vault").error("回收旧归档失败，错误码 \((error as NSError).code)") }
+                    }
+                }
+            }
             pendingPersistState = nil
             pendingPersistStagedLogs = [:]
 

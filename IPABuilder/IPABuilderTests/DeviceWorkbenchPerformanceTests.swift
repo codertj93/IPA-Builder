@@ -627,34 +627,37 @@ final class DeviceWorkbenchPerformanceTests: XCTestCase {
         ]
 
         func render<V: View>(_ view: V, name: String, mode: AppThemeMode, size: NSSize) {
-            store.themeMode = mode
-            let scheme: ColorScheme = (mode == .dark ? .dark : .light)
-            let appearance = NSAppearance(named: mode == .dark ? .darkAqua : .aqua)
-            let wrapped = view
-                .background(mode == .dark ? Color(red: 0.08, green: 0.09, blue: 0.12) : Color(red: 0.94, green: 0.95, blue: 0.97))
-                .environment(\.colorScheme, scheme)
-                .environment(\.isGlassBackdropEnabled, true)
-                .frame(width: size.width, height: size.height)
-            let host = NSHostingView(rootView: wrapped)
-            host.appearance = appearance
-            host.frame = NSRect(origin: .zero, size: size)
-            let win = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
-            win.isReleasedWhenClosed = false
-            win.appearance = appearance
-            win.contentView = host
-            host.layoutSubtreeIfNeeded()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.12))
-            host.layoutSubtreeIfNeeded()
-            do {
-                let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds), name)
-                host.cacheDisplay(in: host.bounds, to: rep)
-                let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]), name)
-                try png.write(to: URL(fileURLWithPath: "\(outDir)/\(name).png"), options: .atomic)
-            } catch {
-                XCTFail("无法生成审计图 \(name) · \(error.localizedDescription)")
+            // 每张审计图独立释放窗口和位图，避免批量截图时累积上百个 AppKit 窗口。
+            autoreleasepool {
+                store.themeMode = mode
+                let scheme: ColorScheme = (mode == .dark ? .dark : .light)
+                let appearance = NSAppearance(named: mode == .dark ? .darkAqua : .aqua)
+                let wrapped = view
+                    .background(mode == .dark ? Color(red: 0.08, green: 0.09, blue: 0.12) : Color(red: 0.94, green: 0.95, blue: 0.97))
+                    .environment(\.colorScheme, scheme)
+                    .environment(\.isGlassBackdropEnabled, true)
+                    .frame(width: size.width, height: size.height)
+                let host = NSHostingView(rootView: wrapped)
+                host.appearance = appearance
+                host.frame = NSRect(origin: .zero, size: size)
+                let win = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+                win.isReleasedWhenClosed = false
+                win.appearance = appearance
+                win.contentView = host
+                host.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+                host.layoutSubtreeIfNeeded()
+                do {
+                    let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds), name)
+                    host.cacheDisplay(in: host.bounds, to: rep)
+                    let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]), name)
+                    try png.write(to: URL(fileURLWithPath: "\(outDir)/\(name).png"), options: .atomic)
+                } catch {
+                    XCTFail("无法生成审计图 \(name) · \(error.localizedDescription)")
+                }
+                win.contentView = nil
+                win.close()
             }
-            win.contentView = nil
-            win.orderOut(nil)
         }
 
         let std = NSSize(width: 1280, height: 820)

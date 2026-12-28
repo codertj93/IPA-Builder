@@ -1771,6 +1771,8 @@ final class PersistenceAndSigningGovernanceTests: XCTestCase {
         XCTAssertEqual(executedReq.existingArchivePath, archiveA.path)
         XCTAssertEqual(executedReq.packagingType, .adHoc)
         XCTAssertEqual(executedReq.manualProfile?.uuid, profAdHoc.uuid)
+        XCTAssertEqual(store.projects.first?.selectedPackagingType, proj.selectedPackagingType)
+        XCTAssertEqual(store.projects.first?.selectedDistributionID, proj.selectedDistributionID)
         XCTAssertNil(store.pendingReexportRequest)
     }
 
