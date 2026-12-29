@@ -487,15 +487,12 @@ struct BuildHistoryView: View {
         .sheet(item: $installTarget) { target in
             DeviceInstallSheet(store: store, target: target)
         }
-        .alert(item: $resendPlan) { plan in
-            Alert(
-                title: Text("重发 \(plan.record.projectName) \(plan.record.version) (\(plan.record.buildNumber)) 的通知？"),
-                message: Text("将发送给该工程当前勾选的对象，可能与上次不同。\n\n" + plan.summary),
-                primaryButton: .default(Text("确认重发")) {
-                    Task { await store.resendBotNotifications(confirmed: plan) }
-                },
-                secondaryButton: .cancel(Text("取消"))
-            )
+        .onChange(of: resendPlan) { _, plan in
+            guard let plan else { return }
+            resendPlan = nil
+            let detail = "将发送给该工程当前勾选的对象，可能与上次不同（随后逐目标审批）。\n\n" + plan.summary
+            guard AppStore.review("重发 \(plan.record.projectName) \(plan.record.version) (\(plan.record.buildNumber)) 的通知", detail) else { return }
+            Task { await store.resendBotNotifications(confirmed: plan) }
         }
         .sheet(item: $redistributingRecord) { rec in
             redistributeSheet(record: rec)
@@ -637,6 +634,55 @@ struct BuildHistoryView: View {
                         .fixedSize()
                 }
 
+                if let evidence = record.evidence {
+                    Text(evidence.summary).foregroundStyle(.orange).textSelection(.enabled)
+                    DisclosureGroup("核对来源与产物摘要") {
+                        Text(evidence.details).font(.caption.monospaced()).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if let count = evidence.monitoredPaths {
+                        Text("归档监测 \(count) 项 · \(evidence.monitorComplete == true ? "工作树已枚举" : "覆盖不完整")")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let digest = evidence.ipaDigest { Text("IPA · " + digest).font(.caption).textSelection(.enabled) }
+                }
+                let recordAttempts = store.deliveryState.attempts.filter { $0.recordID == record.id }
+                let uniqueBaselineKeys: [String] = {
+                    var seen = Set<String>()
+                    return recordAttempts.compactMap { attempt in
+                        guard let baseline = store.deliveryState.baselines?[attempt.key],
+                              baseline.latestRecord == record.id,
+                              seen.insert(attempt.key).inserted else { return nil }
+                        return attempt.key
+                    }
+                }()
+                ForEach(uniqueBaselineKeys, id: \.self) { targetKey in
+                    if let baseline = store.deliveryState.baselines?[targetKey] {
+                        HStack(spacing: 8) {
+                            Text("当前目标最近成功 #\(baseline.latestSequence) · \(baseline.requiresReview ? "比较起点待复核（修订 #\(baseline.revision)）" : "已核准起点")")
+                                .font(.caption).foregroundStyle(baseline.requiresReview ? Color.orange : Color.secondary)
+                            if baseline.requiresReview {
+                                Button("核对比较起点") {
+                                    store.reviewDeliveryBaseline(
+                                        targetKey: targetKey,
+                                        recordID: record.id,
+                                        expectedRevision: baseline.revision,
+                                        trusted: false
+                                    )
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                }
+                ForEach(recordAttempts) { attempt in
+                    if let deliveryID = attempt.deliveryID {
+                        Text("交付 " + deliveryID.uuidString).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                    Text("\(attempt.action) #\(attempt.sequence) · \(attempt.confirmed ? "已确认" : (attempt.rejected == true ? "已拒绝，可重新审批" : "待核对，禁止重发"))")
+                        .font(.caption).foregroundStyle(attempt.confirmed ? Color.green : Color.orange)
+                }
                 HStack(spacing: 16) {
                     Label("体积：\(record.formattedFileSize)", systemImage: "internaldrive")
                     Label("耗时：\(record.formattedDuration)", systemImage: "timer")
@@ -834,9 +880,14 @@ struct BuildHistoryView: View {
 
                 HStack(alignment: .center, spacing: 8) {
                     FlowLayout(spacing: 7) {
+                        if let archivePath = record.retainedArchivePath,
+                           store.fileAvailability.exists(atPath: archivePath) {
+                            archiveReexportMenu(for: record, archivePath: archivePath)
+                        }
+
                         if let ipa = record.ipaPath, fileExists {
                             Button {
-                                store.exportIPA(at: ipa)
+                                store.exportIPA(at: ipa, record: record)
                             } label: {
                                 Label("导出 IPA", systemImage: "square.and.arrow.up")
                             }
@@ -879,14 +930,9 @@ struct BuildHistoryView: View {
                             .fixedSize()
                             .help("通过系统隔空投送（AirDrop）或共享面板发送 IPA")
 
-                            if let archivePath = record.retainedArchivePath,
-                               store.fileAvailability.exists(atPath: archivePath) {
-                                archiveReexportMenu(for: record, archivePath: archivePath)
-                            }
-
                             if let dsym = record.dsymZipPath, store.fileAvailability.exists(atPath: dsym) {
                                 Button {
-                                    store.exportDSYM(at: dsym)
+                                    store.exportDSYM(at: dsym, record: record)
                                 } label: {
                                     Label("导出 dSYM", systemImage: "doc.zipper")
                                 }
@@ -1023,7 +1069,8 @@ struct BuildHistoryView: View {
                     store.reexportFromArchive(
                         archivePath: archivePath,
                         for: record.projectID,
-                        targetPackagingType: targetType
+                        targetPackagingType: targetType,
+                        parentRecordID: record.id
                     )
                 } label: {
                     let suffix = targetType == record.packagingType ? "（同渠道）" : ""
@@ -1045,12 +1092,19 @@ struct BuildHistoryView: View {
         .help("直接复用已保留的 .xcarchive 仅重新签名导出 IPA，跳过完整编译")
     }
 
+    private func draftKey(_ record: BuildRecord, _ id: UUID) -> String? {
+        guard let profile = store.distributionProfiles.first(where: { $0.id == id }),
+              let target = try? DeliveryState.destination(record, profile) else { return nil }
+        return record.id.uuidString + target
+    }
+
     private func prepareRedistribution(for record: BuildRecord) {
         redistChangelog = record.changelog
         let compatible = store.distributionProfiles.filter {
             $0.isEnabled && $0.isConfigured && $0.platform.compatibility(with: record.packagingType).compatible
         }
         selectedRedistID = compatible.first?.id
+        if let profile = compatible.first, let key = draftKey(record, profile.id) { redistChangelog = store.deliveryState.drafts[key] ?? record.changelog }
         if let proj = store.projects.first(where: { $0.id == record.projectID }) {
             selectedRedistBotIDs = Set(proj.selectedBotIDs)
             selectedRedistEmailIDs = Set(proj.selectedEmailIDs)
@@ -1102,6 +1156,7 @@ struct BuildHistoryView: View {
                             let selected = selectedRedistID == dist.id
                             Button {
                                 selectedRedistID = dist.id
+                                if let key = draftKey(record, dist.id) { redistChangelog = store.deliveryState.drafts[key] ?? record.changelog }
                             } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: selected ? "largecircle.fill.circle" : "circle")
@@ -1124,9 +1179,14 @@ struct BuildHistoryView: View {
                 }
             }
 
+            if let profile = compatibleDists.first(where: { $0.id == selectedRedistID }) {
+                Text(store.deliverySummary(record, profile: profile)).font(.caption).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if !configuredBots.isEmpty && !compatibleDists.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("上传成功后同时通知群机器人（可选）")
+                    Text("上传成功后逐个审批群机器人通知（可选）")
                         .font(AppFont.bodySemibold)
                     FlowLayout(spacing: 8) {
                         ForEach(configuredBots) { bot in
@@ -1160,7 +1220,7 @@ struct BuildHistoryView: View {
 
             if !configuredEmails.isEmpty && !compatibleDists.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("上传成功后同时发送发版邮件（可选）")
+                    Text("上传成功后单独审批发版邮件（可选）")
                         .font(AppFont.bodySemibold)
                     FlowLayout(spacing: 8) {
                         ForEach(configuredEmails) { email in
@@ -1197,7 +1257,17 @@ struct BuildHistoryView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("本次分发更新说明")
                     .font(AppFont.bodySemibold)
+                if let project = store.projects.first(where: { $0.id == record.projectID }),
+                   let id = selectedRedistID, let key = draftKey(record, id) {
+                    RangeDraftEditor(root: project.rootPath, key: key, store: store, text: $redistChangelog).id(key)
+                }
                 TextEditor(text: $redistChangelog)
+                    .onChange(of: redistChangelog) { _, value in
+                        if let id = selectedRedistID, let key = draftKey(record, id) {
+                            store.deliveryState.drafts[key] = value
+                            store.persist()
+                        }
+                    }
                     .font(AppFont.body)
                     .frame(height: 76)
                     .padding(5)
@@ -1440,7 +1510,7 @@ private struct BuildLogInspectionSheet: View {
                     .font(AppFont.display(15, weight: .bold))
                 Spacer()
                 Button("复制日志") {
-                    let toCopy = loadedText.isEmpty ? BuildLogArchiveStore.sanitize(record.logSnippet) : loadedText
+                    let toCopy = loadedText.isEmpty ? store.sanitizeLogTextForDisplay(record.logSnippet) : loadedText
                     ClipboardHelper.copy(toCopy)
                     store.showToast(missingExternalFile ? "外置日志已缺失，已复制保留摘要" : "已复制构建日志")
                 }

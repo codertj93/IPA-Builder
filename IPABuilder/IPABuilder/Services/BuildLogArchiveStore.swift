@@ -125,8 +125,17 @@ nonisolated enum BuildLogArchiveStore {
     private static let truncationNotice = "\n... [日志超过上限，已按安全边界截断]"
 
     private static let userPathRegex = try? NSRegularExpression(pattern: #"/Users/[^/\s"'`}\]]+/"#)
+    private static let urlUserinfoRegex = try? NSRegularExpression(
+        pattern: #"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@"'`<>]+@"#
+    )
+    private static let urlSensitiveQueryRegex = try? NSRegularExpression(
+        pattern: #"(?i)([?&](?:access[_-]?token|token|api[_-]?key|apikey|key|secret|password|passwd|pwd|sig|signature|auth|authorization|credential|x-amz-credential|x-amz-signature|x-amz-security-token)=)[^&\s"'`<>#]+"#
+    )
+    private static let webhookPathTokenRegex = try? NSRegularExpression(
+        pattern: #"(?i)(https?://[^\s"'`<>]+/(?:open-apis/bot/v\d+/hook|services/[A-Za-z0-9]+/[A-Za-z0-9]+|api/webhooks/[0-9]+|webhooks?|hooks?)/)[^\s/?#"'`<>]+"#
+    )
     private static let wholeLineSensitiveHeaderRegex = try? NSRegularExpression(
-        pattern: #"(?im)(\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-access-token)\s*:\s*)[^\r\n]*"#
+        pattern: #"(?im)(\b(?:authorization|proxy-authorization|cookie|set-cookie|x-[a-z0-9_-]*(?:token|key|secret|auth|api|company|signature)[a-z0-9_-]*)\s*:\s*)[^\r\n]*"#
     )
     private static let authHeaderRegex = try? NSRegularExpression(
         pattern: #"(?i)\b(Bearer|Basic)\s+[^\s"'`,;}\]]+"#
@@ -191,8 +200,14 @@ nonisolated enum BuildLogArchiveStore {
         return outText
     }
 
-    /// 脱敏构建日志中的本机用户名路径、整行 Cookie/鉴权头、平台令牌与键值/结构化 JSON 敏感凭据（适用于长日志与短日志）。
-    static func sanitize(_ raw: String) -> String {
+    /// 脱敏构建日志中的本机用户名路径、URL 凭据/查询令牌/Webhook 路径、整行 Cookie/自定义鉴权头、平台令牌、键值/结构化 JSON 及当前已配置的全部秘密值。
+    /// - Parameter exactSecrets: 本次外发前冻结的敏感凭据（含可能短于 4 字符的安装密码），不受普通构建日志 4 字符阈值限制。
+    static func sanitize(
+        _ raw: String,
+        knownSecrets: [String] = [],
+        exactSecrets: [String] = [],
+        customHeaderNames: [String] = []
+    ) -> String {
         guard !raw.isEmpty else { return "" }
         var result: String
         if let scrubbedWholeJSON = redactStructuredJSONIfValid(raw) {
@@ -214,9 +229,57 @@ nonisolated enum BuildLogArchiveStore {
             result = raw
         }
 
+        // 先按已配置的真实秘密值精确脱敏（按长度降序，覆盖原始值与百分号编码形式；exactSecrets 不跳过短密码）
+        if !knownSecrets.isEmpty || !exactSecrets.isEmpty {
+            var expanded = Set<String>()
+            for rawSecret in knownSecrets {
+                let trimmed = rawSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.count >= 4 else { continue }
+                expanded.insert(trimmed)
+                if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                   encoded != trimmed, encoded.count >= 4 {
+                    expanded.insert(encoded)
+                }
+            }
+            for rawSecret in exactSecrets {
+                let trimmed = rawSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                expanded.insert(trimmed)
+                if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                   encoded != trimmed, !encoded.isEmpty {
+                    expanded.insert(encoded)
+                }
+            }
+            for secret in expanded.sorted(by: { $0.count > $1.count }) {
+                if result.contains(secret) {
+                    result = result.replacingOccurrences(of: secret, with: "<REDACTED>")
+                }
+            }
+        }
+        // 按已配置的自定义鉴权请求头名称脱敏整行头值
+        for headerName in Set(customHeaderNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }) where !headerName.isEmpty {
+            let escaped = NSRegularExpression.escapedPattern(for: headerName)
+            if let regex = try? NSRegularExpression(pattern: "(?im)(\\b\(escaped)\\s*:\\s*)[^\\r\\n]*") {
+                let range = NSRange(result.startIndex..., in: result)
+                result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1<REDACTED>")
+            }
+        }
+
         if let regex = userPathRegex {
             let range = NSRange(result.startIndex..., in: result)
             result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "/Users/<user>/")
+        }
+        if let regex = urlUserinfoRegex {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1<REDACTED>@")
+        }
+        if let regex = urlSensitiveQueryRegex {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1<REDACTED>")
+        }
+        if let regex = webhookPathTokenRegex {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1<REDACTED>")
         }
         if let regex = wholeLineSensitiveHeaderRegex {
             let range = NSRange(result.startIndex..., in: result)
@@ -268,9 +331,11 @@ nonisolated enum BuildLogArchiveStore {
     static func inlinePreview(
         from rawText: String,
         externalized: Bool = true,
-        includeWriteFailureNotice: Bool = false
+        includeWriteFailureNotice: Bool = false,
+        knownSecrets: [String] = [],
+        customHeaderNames: [String] = []
     ) -> String {
-        let sanitized = sanitize(rawText)
+        let sanitized = sanitize(rawText, knownSecrets: knownSecrets, customHeaderNames: customHeaderNames)
         let maxBytes = maxInlinePreviewBytes
 
         if !externalized && !includeWriteFailureNotice {
@@ -339,6 +404,8 @@ nonisolated enum BuildLogArchiveStore {
         _ rawText: String,
         for recordID: UUID,
         in storageDirectory: URL,
+        knownSecrets: [String] = [],
+        customHeaderNames: [String] = [],
         closeOp: (Int32) -> Int32 = { Darwin.close($0) },
         renameOp: (Int32, String, Int32, String) -> Int32 = { fromDir, fromName, toDir, toName in
             Darwin.renameat(fromDir, fromName, toDir, toName)
@@ -347,7 +414,7 @@ nonisolated enum BuildLogArchiveStore {
         let dirFD = try openVerifiedLogsDirectory(in: storageDirectory, createIfMissing: true)
         defer { Darwin.close(dirFD) }
 
-        let sanitized = sanitize(rawText)
+        let sanitized = sanitize(rawText, knownSecrets: knownSecrets, customHeaderNames: customHeaderNames)
         let bounded = truncateUTF8(sanitized, maxBytes: maxPersistedLogBytes, appendNotice: truncationNotice).text
         let payload = Data(bounded.utf8)
 

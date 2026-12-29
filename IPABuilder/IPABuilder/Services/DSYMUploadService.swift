@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 nonisolated struct DSYMUploadContext: Sendable {
     var dsymZipPath: String
@@ -133,22 +134,19 @@ nonisolated enum DSYMUploadService {
                 fileURL: zipURL,
                 mimeType: "application/zip"
             )
-            let bodyText = String(data: data, encoding: .utf8) ?? ""
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 let rtcode = (json["rtcode"] as? Int) ?? Int(json["rtcode"] as? String ?? "")
-                let msg = (json["msg"] as? String) ?? ""
-                if rtcode == 0 || (httpResp.statusCode == 200 && rtcode == nil && msg.isEmpty) {
+                if rtcode == 0 || (httpResp.statusCode == 200 && rtcode == nil && ((json["msg"] as? String) ?? "").isEmpty) {
                     return (true, "Bugly OpenAPI 符号表上传成功 (HTTP \(httpResp.statusCode))")
                 }
-                let detail = msg.isEmpty ? "rtcode=\(rtcode ?? httpResp.statusCode)" : "\(msg) (rtcode=\(rtcode ?? httpResp.statusCode))"
-                return (false, "Bugly 返回错误：\(detail)")
+                return (false, "Bugly OpenAPI 上传失败（HTTP \(httpResp.statusCode)，rtcode=\(rtcode ?? -1)）")
             }
             if (200...299).contains(httpResp.statusCode) {
                 return (true, "Bugly OpenAPI 符号表上传成功 (HTTP \(httpResp.statusCode))")
             }
-            return (false, "Bugly HTTP \(httpResp.statusCode)：\(String(bodyText.prefix(200)))")
+            return (false, "Bugly OpenAPI 上传失败（HTTP \(httpResp.statusCode)）")
         } catch {
-            return (false, "Bugly 网络上传失败：\(error.localizedDescription)")
+            return (false, "Bugly 网络上传失败，请检查网络连接后重试")
         }
     }
 
@@ -362,8 +360,7 @@ nonisolated enum DSYMUploadService {
                 return (false, "友盟 OpenAPI 响应异常")
             }
             guard let json = try? JSONSerialization.jsonObject(with: tokenData) as? [String: Any] else {
-                let text = String(data: tokenData, encoding: .utf8) ?? ""
-                return (false, "友盟 OpenAPI 返回非 JSON (HTTP \(httpResp.statusCode))：\(String(text.prefix(160)))")
+                return (false, "友盟 OpenAPI 响应格式异常（HTTP \(httpResp.statusCode)）")
             }
 
             let payload = (json["data"] as? [String: Any]) ?? json
@@ -377,11 +374,7 @@ nonisolated enum DSYMUploadService {
             guard !uploadAddress.isEmpty,
                   let ossURL = URL(string: uploadAddress),
                   !ossKey.isEmpty, !policy.isEmpty, !accessKeyId.isEmpty, !ossSignature.isEmpty else {
-                let errMsg = (json["msg"] as? String)
-                    ?? (json["error_message"] as? String)
-                    ?? (json["message"] as? String)
-                    ?? "未返回有效 OSS 上传参数（请核对 AppKey、OpenAPI Key 与 Secret）"
-                return (false, "友盟 OpenAPI 鉴权失败：\(errMsg)")
+                return (false, "友盟 OpenAPI 鉴权失败（HTTP \(httpResp.statusCode)），请核对 AppKey、OpenAPI Key 与 Secret")
             }
 
             // Step 2: 按阿里云 OSS PostObject 规范直传 .dSYM.zip（file 字段必须在末尾）
@@ -396,7 +389,7 @@ nonisolated enum DSYMUploadService {
                 ossFields.append(("callback", callback))
             }
 
-            let (ossData, ossResp) = try await performStreamingMultipartUpload(
+            let (_, ossResp) = try await performStreamingMultipartUpload(
                 to: ossURL,
                 headers: [:],
                 fields: ossFields,
@@ -407,10 +400,9 @@ nonisolated enum DSYMUploadService {
             if (200...299).contains(ossResp.statusCode) {
                 return (true, "友盟+ U-APM dSYM 符号表上传成功 (HTTP \(ossResp.statusCode))")
             }
-            let ossText = String(data: ossData, encoding: .utf8) ?? ""
-            return (false, "友盟 OSS 上传失败 (HTTP \(ossResp.statusCode))：\(String(ossText.prefix(200)))")
+            return (false, "友盟 OSS 上传失败（HTTP \(ossResp.statusCode)）")
         } catch {
-            return (false, "友盟 U-APM 网络请求失败：\(error.localizedDescription)")
+            return (false, "友盟 U-APM 网络请求失败，请检查网络连接后重试")
         }
     }
 
@@ -422,6 +414,9 @@ nonisolated enum DSYMUploadService {
         onLog: @escaping @Sendable (BuildLogLevel, String) -> Void
     ) async -> (succeeded: Bool, message: String) {
         let urlStr = config.customUploadURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let warning = DistributionProfile.validateCustomUploadURL(urlStr) {
+            return (false, warning)
+        }
         guard let url = URL(string: urlStr) else {
             return (false, "自定义上传 URL 无效")
         }
@@ -444,7 +439,7 @@ nonisolated enum DSYMUploadService {
             ("uuids", context.dsymUUIDs.joined(separator: ","))
         ]
         let zipURL = URL(fileURLWithPath: context.dsymZipPath)
-        onLog(.info, "📡 自定义 HTTP 上传：POST \(urlStr) (field=\(fieldName))")
+        onLog(.info, "📡 自定义 HTTP 上传：POST \(url.host ?? config.name) (field=\(fieldName))")
 
         do {
             let (data, httpResp) = try await performStreamingMultipartUpload(
@@ -458,10 +453,13 @@ nonisolated enum DSYMUploadService {
             if (200...299).contains(httpResp.statusCode) {
                 return (true, "自定义接口 dSYM 上传成功 (HTTP \(httpResp.statusCode))")
             }
-            let bodyText = String(data: data, encoding: .utf8) ?? ""
-            return (false, "自定义接口返回 HTTP \(httpResp.statusCode)：\(String(bodyText.prefix(200)))")
+            return (false, DistributionService.safeCustomHTTPErrorSummary(
+                statusCode: httpResp.statusCode,
+                headers: httpResp.allHeaderFields,
+                data: data
+            ))
         } catch {
-            return (false, "自定义 HTTP 上传失败：\(error.localizedDescription)")
+            return (false, "自定义 HTTP 上传网络异常，请检查连接后重试")
         }
     }
 
@@ -479,7 +477,7 @@ nonisolated enum DSYMUploadService {
 
         let tempDir = fm.temporaryDirectory.appendingPathComponent("IPABuilder-dSYM-\(UUID().uuidString)", isDirectory: true)
         do {
-            try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: tempDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         } catch {
             return (false, "无法创建临时解压目录：\(error.localizedDescription)")
         }
@@ -520,7 +518,7 @@ nonisolated enum DSYMUploadService {
         return nil
     }
 
-    /// 通过临时文件流式拼接 multipart/form-data 并上传，避免大体积 .dSYM.zip 占满内存
+    /// 内存管道流式构造 multipart/form-data 并附精确 Content-Length，避免将凭据字段写入明文临时文件
     private static func performStreamingMultipartUpload(
         to url: URL,
         headers: [String: String],
@@ -530,49 +528,62 @@ nonisolated enum DSYMUploadService {
         mimeType: String
     ) async throws -> (Data, HTTPURLResponse) {
         let boundary = "IPABuilder-dSYM-\(UUID().uuidString)"
-        let fm = FileManager.default
-        let bodyFileURL = fm.temporaryDirectory.appendingPathComponent("dsym-upload-\(UUID().uuidString).multipart")
-        defer { try? fm.removeItem(at: bodyFileURL) }
-
-        fm.createFile(atPath: bodyFileURL.path, contents: nil)
-        let writeHandle = try FileHandle(forWritingTo: bodyFileURL)
-        defer { try? writeHandle.close() }
-
-        func writeString(_ text: String) throws {
-            try writeHandle.write(contentsOf: Data(text.utf8))
+        let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        guard let fileSize = (attrs[.size] as? NSNumber)?.int64Value, fileSize >= 0 else {
+            throw RepositoryIssue("无法读取 dSYM 压缩包体积")
         }
 
+        var prefixData = Data()
         for (key, value) in fields {
-            try writeString("--\(boundary)\r\n")
-            try writeString("Content-Disposition: form-data; name=\"\(key)\"\r\n\r\n")
-            try writeString("\(value)\r\n")
+            prefixData.append(Data("--\(boundary)\r\n".utf8))
+            prefixData.append(Data("Content-Disposition: form-data; name=\"\(key)\"\r\n\r\n".utf8))
+            prefixData.append(Data("\(value)\r\n".utf8))
+        }
+        let safeFilename = fileURL.lastPathComponent
+            .replacingOccurrences(of: "\"", with: "_")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        prefixData.append(Data("--\(boundary)\r\n".utf8))
+        prefixData.append(Data("Content-Disposition: form-data; name=\"\(fileFieldName)\"; filename=\"\(safeFilename)\"\r\n".utf8))
+        prefixData.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
+        let suffixData = Data("\r\n--\(boundary)--\r\n".utf8)
+        let totalLength = Int64(prefixData.count) + fileSize + Int64(suffixData.count)
+
+        var inputStream: InputStream?
+        var outputStream: OutputStream?
+        Stream.getBoundStreams(withBufferSize: 65_536, inputStream: &inputStream, outputStream: &outputStream)
+        guard let bodyStream = inputStream, let outStream = outputStream else {
+            throw RepositoryIssue("无法初始化 dSYM 内存上传流")
         }
 
-        let safeFilename = fileURL.lastPathComponent.replacingOccurrences(of: "\"", with: "_")
-        try writeString("--\(boundary)\r\n")
-        try writeString("Content-Disposition: form-data; name=\"\(fileFieldName)\"; filename=\"\(safeFilename)\"\r\n")
-        try writeString("Content-Type: \(mimeType)\r\n\r\n")
-
-        let readHandle = try FileHandle(forReadingFrom: fileURL)
-        defer { try? readHandle.close() }
-        while true {
-            let chunk = try readHandle.read(upToCount: 256 * 1024) ?? Data()
-            if chunk.isEmpty { break }
-            try writeHandle.write(contentsOf: chunk)
+        let producerPrefix = prefixData
+        let producerSuffix = suffixData
+        let producerPath = fileURL.path
+        let cancelledFlag = OSAllocatedUnfairLock(initialState: false)
+        let streamBox = UncheckedOutputStreamBox(outStream)
+        // 使用独立 DispatchQueue 执行阻塞式 OutputStream 写入，绝不在 Swift Concurrency 协作线程池调用 Thread.sleep
+        DispatchQueue.global(qos: .utility).async {
+            DistributionService.pumpMultipartStream(
+                stream: streamBox.stream,
+                prefix: producerPrefix,
+                filePath: producerPath,
+                suffix: producerSuffix,
+                cancelledFlag: cancelledFlag
+            )
         }
-
-        try writeString("\r\n--\(boundary)--\r\n")
-        try writeHandle.synchronize()
+        defer { cancelledFlag.withLock { $0 = true } }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 300
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue("\(totalLength)", forHTTPHeaderField: "Content-Length")
         for (k, v) in headers {
             request.setValue(v, forHTTPHeaderField: k)
         }
+        request.httpBodyStream = bodyStream
 
-        let (data, response) = try await BusinessNetwork.session.upload(for: request, fromFile: bodyFileURL)
+        let (data, response) = try await BusinessNetwork.session.data(for: request)
         guard let httpResp = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }

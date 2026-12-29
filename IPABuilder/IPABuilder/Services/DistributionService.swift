@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 nonisolated enum DistributionService {
     static func distribute(
@@ -68,10 +69,11 @@ nonisolated enum DistributionService {
 
     // MARK: - 蒲公英 API v2 (getCOSToken -> COS Upload -> buildInfo)
 
-    private static func uploadToPgyer(
+    static func uploadToPgyer(
         ipaPath: String,
         changelog: String,
         profile: DistributionProfile,
+        apiBaseURL: String = "https://www.pgyer.com",
         onLog: @escaping @Sendable (BuildLogLevel, String) -> Void
     ) async -> DistributionOutcome {
         let apiKey = profile.pgyerAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -81,8 +83,9 @@ nonisolated enum DistributionService {
 
         onLog(.info, "☁️ [蒲公英] 正在向 Pgyer API v2 申请 COS 上传凭证...")
 
+        let trimmedBase = apiBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         // Step 1: getCOSToken
-        guard let tokenURL = URL(string: "https://www.pgyer.com/apiv2/app/getCOSToken") else {
+        guard let tokenURL = URL(string: "\(trimmedBase)/apiv2/app/getCOSToken") else {
             return DistributionOutcome(profileName: profile.name, platform: .pgyer, succeeded: false, message: "无效的蒲公英接口地址")
         }
 
@@ -102,9 +105,21 @@ nonisolated enum DistributionService {
         tokenReq.httpBody = formURLEncoded(formPairs).data(using: .utf8)
 
         do {
-            let (tokenData, _) = try await BusinessNetwork.session.data(for: tokenReq)
+            let (tokenData, tokenResp) = try await BusinessNetwork.session.data(for: tokenReq)
+            let tokenHTTP = tokenResp as? HTTPURLResponse
+            let tokenStatus = tokenHTTP?.statusCode ?? -1
             guard let json = try JSONSerialization.jsonObject(with: tokenData) as? [String: Any] else {
-                return DistributionOutcome(profileName: profile.name, platform: .pgyer, succeeded: false, message: "无法解析蒲公英凭证响应")
+                return DistributionOutcome(
+                    profileName: profile.name,
+                    platform: .pgyer,
+                    succeeded: false,
+                    message: Self.safePgyerErrorSummary(
+                        stage: "获取上传凭证",
+                        statusCode: tokenStatus,
+                        json: nil,
+                        headers: tokenHTTP?.allHeaderFields ?? [:]
+                    )
+                )
             }
             let code = json["code"] as? Int ?? -1
             guard code == 0,
@@ -113,7 +128,12 @@ nonisolated enum DistributionService {
                   let uploadKey = dataObj["key"] as? String,
                   let params = dataObj["params"] as? [String: Any],
                   let uploadURL = URL(string: endpoint) else {
-                let errMsg = json["message"] as? String ?? "获取 COS Token 失败 (code=\(code))"
+                let errMsg = Self.safePgyerErrorSummary(
+                    stage: "获取上传凭证",
+                    statusCode: tokenStatus,
+                    json: json,
+                    headers: tokenHTTP?.allHeaderFields ?? [:]
+                )
                 return DistributionOutcome(profileName: profile.name, platform: .pgyer, succeeded: false, message: errMsg)
             }
 
@@ -143,13 +163,14 @@ nonisolated enum DistributionService {
             onLog(.info, "⏳ [蒲公英] IPA 上传完成，正在等待云端解析安装包...")
             for attempt in 1...15 {
                 try await Task.sleep(for: .seconds(2))
-                guard var comps = URLComponents(string: "https://www.pgyer.com/apiv2/app/buildInfo") else { continue }
+                guard var comps = URLComponents(string: "\(trimmedBase)/apiv2/app/buildInfo") else { continue }
                 comps.queryItems = [
                     URLQueryItem(name: "_api_key", value: apiKey),
                     URLQueryItem(name: "buildKey", value: uploadKey)
                 ]
                 guard let pollURL = comps.url else { continue }
-                let (infoData, _) = try await BusinessNetwork.session.data(from: pollURL)
+                let (infoData, infoResp) = try await BusinessNetwork.session.data(from: pollURL)
+                let infoHTTP = infoResp as? HTTPURLResponse
                 if let infoJson = try? JSONSerialization.jsonObject(with: infoData) as? [String: Any],
                    let infoCode = infoJson["code"] as? Int {
                     if infoCode == 0, let buildData = infoJson["data"] as? [String: Any] {
@@ -172,7 +193,12 @@ nonisolated enum DistributionService {
                         }
                         continue
                     } else {
-                        let msg = infoJson["message"] as? String ?? "云端解析失败 (code=\(infoCode))"
+                        let msg = Self.safePgyerErrorSummary(
+                            stage: "云端解析",
+                            statusCode: infoHTTP?.statusCode ?? -1,
+                            json: infoJson,
+                            headers: infoHTTP?.allHeaderFields ?? [:]
+                        )
                         return DistributionOutcome(profileName: profile.name, platform: .pgyer, succeeded: false, message: msg)
                     }
                 }
@@ -188,7 +214,8 @@ nonisolated enum DistributionService {
                 message: "已上传（云端处理中）"
             )
         } catch {
-            return DistributionOutcome(profileName: profile.name, platform: .pgyer, succeeded: false, message: error.localizedDescription)
+            let errCode = (error as NSError).code
+            return DistributionOutcome(profileName: profile.name, platform: .pgyer, succeeded: false, message: "蒲公英上传网络异常（错误码 \(errCode)），请检查网络连接")
         }
     }
 
@@ -225,7 +252,8 @@ nonisolated enum DistributionService {
         certReq.httpBody = try? JSONSerialization.data(withJSONObject: certPayload)
 
         do {
-            let (certData, _) = try await BusinessNetwork.session.data(for: certReq)
+            let (certData, certResp) = try await BusinessNetwork.session.data(for: certReq)
+            let certHTTPStatus = (certResp as? HTTPURLResponse)?.statusCode ?? -1
             guard let json = try JSONSerialization.jsonObject(with: certData) as? [String: Any],
                   let cert = json["cert"] as? [String: Any],
                   let binary = cert["binary"] as? [String: Any],
@@ -233,8 +261,8 @@ nonisolated enum DistributionService {
                   let uploadKey = binary["key"] as? String,
                   let uploadToken = binary["token"] as? String,
                   let uploadURL = URL(string: uploadURLStr) else {
-                let errText = String(data: certData, encoding: .utf8) ?? "获取 fir.im 上传凭证失败"
-                return DistributionOutcome(profileName: profile.name, platform: .firIm, succeeded: false, message: errText)
+                let safeMessage = Self.safeFirErrorSummary(data: certData, statusCode: certHTTPStatus)
+                return DistributionOutcome(profileName: profile.name, platform: .firIm, succeeded: false, message: safeMessage)
             }
 
             let shortCode = json["short"] as? String ?? ""
@@ -270,7 +298,8 @@ nonisolated enum DistributionService {
                 message: "上传成功"
             )
         } catch {
-            return DistributionOutcome(profileName: profile.name, platform: .firIm, succeeded: false, message: error.localizedDescription)
+            let errCode = (error as NSError).code
+            return DistributionOutcome(profileName: profile.name, platform: .firIm, succeeded: false, message: "fir.im 上传网络异常（错误码 \(errCode)），请检查网络连接")
         }
     }
 
@@ -294,18 +323,49 @@ nonisolated enum DistributionService {
             )
         }
 
-        // xcrun altool 会自动从 ~/.appstoreconnect/private_keys/AuthKey_<KEYID>.p8 查找密钥
+        // 使用隔离 0700 临时私钥目录并通过 API_PRIVATE_KEYS_DIR 传入，绝不复制 .p8 残留到 ~/.appstoreconnect/private_keys
         let fm = FileManager.default
-        let privateKeysDir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".appstoreconnect/private_keys")
-        let expectedKeyURL = privateKeysDir.appendingPathComponent("AuthKey_\(keyID).p8")
+        let tempKeyDir = fm.temporaryDirectory.appendingPathComponent("ipabuilder-asc-key-\(UUID().uuidString)", isDirectory: true)
         do {
-            try fm.createDirectory(at: privateKeysDir, withIntermediateDirectories: true)
-            if !fm.fileExists(atPath: expectedKeyURL.path) {
-                try fm.copyItem(at: URL(fileURLWithPath: p8Path), to: expectedKeyURL)
-                onLog(.info, "🔑 [TestFlight] 已同步 API Key 至 ~/.appstoreconnect/private_keys/AuthKey_\(keyID).p8")
+            try fm.createDirectory(at: tempKeyDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        } catch {
+            return DistributionOutcome(
+                profileName: profile.name,
+                platform: .testFlight,
+                succeeded: false,
+                message: "无法创建隔离私钥目录：\(error.localizedDescription)"
+            )
+        }
+        defer { try? fm.removeItem(at: tempKeyDir) }
+
+        let ephemeralKeyURL = tempKeyDir.appendingPathComponent("AuthKey_\(keyID).p8")
+        do {
+            let p8Data = try Data(contentsOf: URL(fileURLWithPath: p8Path))
+            let fd = Darwin.open(ephemeralKeyURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else {
+                throw RepositoryIssue("无法独占写入隔离私钥文件")
+            }
+            defer { Darwin.close(fd) }
+            guard Darwin.fchmod(fd, 0o600) == 0 else {
+                throw RepositoryIssue("无法设置隔离私钥文件 0600 权限")
+            }
+            try p8Data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                var written = 0
+                while written < p8Data.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), p8Data.count - written)
+                    if n > 0 { written += n }
+                    else if n < 0 && errno == EINTR { continue }
+                    else { throw RepositoryIssue("写入隔离私钥文件失败") }
+                }
             }
         } catch {
-            onLog(.warning, "⚠️ [TestFlight] 同步 .p8 密钥至默认目录失败：\(error.localizedDescription)")
+            return DistributionOutcome(
+                profileName: profile.name,
+                platform: .testFlight,
+                succeeded: false,
+                message: "准备隔离 .p8 私钥失败：\(error.localizedDescription)"
+            )
         }
 
         onLog(.info, "✈️ [TestFlight] 正在通过 xcrun altool 上传至 App Store Connect...")
@@ -316,14 +376,17 @@ nonisolated enum DistributionService {
             "--apiKey", keyID,
             "--apiIssuer", issuerID
         ]
-        onLog(.command, "$ xcrun \(args.joined(separator: " "))")
+        // 严禁把完整 Key ID / Issuer ID 参数命令落入日志
+        onLog(.command, "$ xcrun altool --upload-app --type ios -f <ipa> --apiKey <REDACTED> --apiIssuer <REDACTED>")
 
         let res = await ShellRunner.stream(
             executable: "/usr/bin/xcrun",
-            arguments: args
+            arguments: args,
+            extraEnv: ["API_PRIVATE_KEYS_DIR": tempKeyDir.path]
         ) { line, isErr in
-            let level: BuildLogLevel = isErr && line.lowercased().contains("error") ? .error : .info
-            onLog(level, "[altool] \(line)")
+            let scrubbed = BuildLogArchiveStore.sanitize(line, knownSecrets: [keyID, issuerID])
+            let level: BuildLogLevel = isErr && scrubbed.lowercased().contains("error") ? .error : .info
+            onLog(level, "[altool] \(scrubbed)")
         }
 
         if res.succeeded {
@@ -336,12 +399,11 @@ nonisolated enum DistributionService {
                 message: "已上传至 TestFlight / App Store Connect"
             )
         } else {
-            let errDetail = res.combinedOutput.split(separator: "\n").suffix(4).joined(separator: " | ")
             return DistributionOutcome(
                 profileName: profile.name,
                 platform: .testFlight,
                 succeeded: false,
-                message: "altool 上传失败 (code=\(res.exitCode))：\(errDetail)"
+                message: "altool 上传失败（退出码 \(res.exitCode)），请核对 ASC 凭据、包体签名与网络状态"
             )
         }
     }
@@ -354,7 +416,11 @@ nonisolated enum DistributionService {
         profile: DistributionProfile,
         onLog: @escaping @Sendable (BuildLogLevel, String) -> Void
     ) async -> DistributionOutcome {
-        guard let url = URL(string: profile.customUploadURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+        let trimmedURL = profile.customUploadURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let warning = DistributionProfile.validateCustomUploadURL(trimmedURL) {
+            return DistributionOutcome(profileName: profile.name, platform: .customHTTP, succeeded: false, message: warning)
+        }
+        guard let url = URL(string: trimmedURL) else {
             return DistributionOutcome(profileName: profile.name, platform: .customHTTP, succeeded: false, message: "自定义上传 URL 无效")
         }
 
@@ -365,7 +431,7 @@ nonisolated enum DistributionService {
         }
 
         do {
-            let (status, respData) = try await uploadMultipartFile(
+            let (status, respData, respHeaders) = try await uploadMultipartFileWithHeaders(
                 to: url,
                 fields: [("changelog", changelog)],
                 fileFieldName: profile.customFileFieldName.isEmpty ? "file" : profile.customFileFieldName,
@@ -373,8 +439,8 @@ nonisolated enum DistributionService {
                 headers: headers
             )
             guard (200...299).contains(status) else {
-                let bodyText = String(data: respData, encoding: .utf8) ?? ""
-                return DistributionOutcome(profileName: profile.name, platform: .customHTTP, succeeded: false, message: "HTTP \(status): \(bodyText.prefix(200))")
+                let safeMessage = Self.safeCustomHTTPErrorSummary(statusCode: status, headers: respHeaders, data: respData)
+                return DistributionOutcome(profileName: profile.name, platform: .customHTTP, succeeded: false, message: safeMessage)
             }
 
             var downloadURL: String? = nil
@@ -390,71 +456,160 @@ nonisolated enum DistributionService {
                 message: "上传成功 (HTTP \(status))"
             )
         } catch {
-            return DistributionOutcome(profileName: profile.name, platform: .customHTTP, succeeded: false, message: error.localizedDescription)
+            return DistributionOutcome(profileName: profile.name, platform: .customHTTP, succeeded: false, message: "自定义上传网络异常，请检查连接后重试")
         }
     }
 
-    // MARK: - Multipart File Upload Helper (Streamed via Temp File to Avoid RAM Bloat on Large IPAs)
+    // MARK: - 严格白名单脱敏错误摘要（彻底禁止回显任何服务端原始响应体、message 或服务端请求编号，仅保留本地生成关联编号）
 
-    private static func uploadMultipartFile(
+    private static func makeLocalCorrelationID() -> String {
+        "LOC-\(UUID().uuidString.prefix(8))"
+    }
+
+    static func safePgyerErrorSummary(
+        stage: String,
+        statusCode: Int,
+        json: [String: Any]?,
+        headers: [AnyHashable: Any],
+        correlationID: String? = nil
+    ) -> String {
+        _ = headers
+        var parts = ["蒲公英\(stage)失败"]
+        if statusCode > 0 { parts.append("HTTP \(statusCode)") }
+        if let json {
+            if let code = json["code"] as? Int {
+                parts.append("错误码 \(code)")
+            }
+        } else {
+            parts.append("响应格式异常")
+        }
+        parts.append("本地编号 \(correlationID ?? makeLocalCorrelationID())")
+        return parts.joined(separator: " · ")
+    }
+
+    static func safeFirErrorSummary(data: Data, statusCode: Int, correlationID: String? = nil) -> String {
+        var parts = ["获取 fir.im 上传凭证失败"]
+        if statusCode > 0 { parts.append("HTTP \(statusCode)") }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let code = json["code"] as? Int {
+                parts.append("错误码 \(code)")
+            }
+            if json["cert"] != nil {
+                parts.append("凭证字段不完整")
+            }
+        } else {
+            parts.append("响应格式异常")
+        }
+        parts.append("本地编号 \(correlationID ?? makeLocalCorrelationID())")
+        return parts.joined(separator: " · ")
+    }
+
+    static func safeCustomHTTPErrorSummary(
+        statusCode: Int,
+        headers: [AnyHashable: Any],
+        data: Data,
+        correlationID: String? = nil
+    ) -> String {
+        _ = headers
+        var parts = ["自定义上传失败"]
+        if statusCode > 0 { parts.append("HTTP \(statusCode)") }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let code = json["code"] as? Int {
+                parts.append("错误码 \(code)")
+            }
+        }
+        parts.append("本地编号 \(correlationID ?? makeLocalCorrelationID())")
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - 内存流式 Multipart 上传（令牌与表单字段仅驻留内存管道，绝不以明文临时文件落盘）
+
+    static func uploadMultipartFile(
         to url: URL,
         fields: [(String, String)],
         fileFieldName: String,
         filePath: String,
         headers: [String: String]
     ) async throws -> (Int, Data) {
+        let (status, data, _) = try await uploadMultipartFileWithHeaders(
+            to: url,
+            fields: fields,
+            fileFieldName: fileFieldName,
+            filePath: filePath,
+            headers: headers
+        )
+        return (status, data)
+    }
+
+    private static func uploadMultipartFileWithHeaders(
+        to url: URL,
+        fields: [(String, String)],
+        fileFieldName: String,
+        filePath: String,
+        headers: [String: String]
+    ) async throws -> (Int, Data, [AnyHashable: Any]) {
         let boundary = "IPABuilderBoundary-\(UUID().uuidString)"
-        let tempBodyURL = FileManager.default.temporaryDirectory.appendingPathComponent("upload-\(UUID().uuidString).multipart")
-        defer { try? FileManager.default.removeItem(at: tempBodyURL) }
-
-        FileManager.default.createFile(atPath: tempBodyURL.path, contents: nil)
-        let outHandle = try FileHandle(forWritingTo: tempBodyURL)
-        defer { try? outHandle.close() }
-
-        func writeString(_ str: String) throws {
-            if let d = str.data(using: .utf8) {
-                try outHandle.write(contentsOf: d)
-            }
+        let fileURL = URL(fileURLWithPath: filePath)
+        let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        guard let fileSize = (attrs[.size] as? NSNumber)?.int64Value, fileSize >= 0 else {
+            throw RepositoryIssue("无法获取上传文件大小")
         }
 
+        var prefixData = Data()
         for (name, value) in fields {
-            try writeString("--\(boundary)\r\n")
-            try writeString("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n")
-            try writeString("\(value)\r\n")
+            prefixData.append(Data("--\(boundary)\r\n".utf8))
+            prefixData.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+            prefixData.append(Data("\(value)\r\n".utf8))
         }
-
-        let fileName = URL(fileURLWithPath: filePath).lastPathComponent
+        let fileName = fileURL.lastPathComponent
             .replacingOccurrences(of: "\"", with: "_")
             .replacingOccurrences(of: "\r", with: "")
             .replacingOccurrences(of: "\n", with: "")
-        try writeString("--\(boundary)\r\n")
-        try writeString("Content-Disposition: form-data; name=\"\(fileFieldName)\"; filename=\"\(fileName)\"\r\n")
-        try writeString("Content-Type: application/octet-stream\r\n\r\n")
+        prefixData.append(Data("--\(boundary)\r\n".utf8))
+        prefixData.append(Data("Content-Disposition: form-data; name=\"\(fileFieldName)\"; filename=\"\(fileName)\"\r\n".utf8))
+        prefixData.append(Data("Content-Type: application/octet-stream\r\n\r\n".utf8))
+        let suffixData = Data("\r\n--\(boundary)--\r\n".utf8)
+        let totalLength = Int64(prefixData.count) + fileSize + Int64(suffixData.count)
 
-        // 分块流式写入 IPA 文件，防止几百 MB 的安装包撑爆内存
-        let inHandle = try FileHandle(forReadingFrom: URL(fileURLWithPath: filePath))
-        defer { try? inHandle.close() }
-        while true {
-            try Task.checkCancellation()
-            guard let chunk = try inHandle.read(upToCount: 1024 * 1024), !chunk.isEmpty else { break }
-            try outHandle.write(contentsOf: chunk)
+        var inputStream: InputStream?
+        var outputStream: OutputStream?
+        Stream.getBoundStreams(withBufferSize: 65_536, inputStream: &inputStream, outputStream: &outputStream)
+        guard let bodyStream = inputStream, let outStream = outputStream else {
+            throw RepositoryIssue("无法初始化内存上传流")
         }
 
-        try writeString("\r\n--\(boundary)--\r\n")
-        try outHandle.synchronize()
+        let producerPrefix = prefixData
+        let producerSuffix = suffixData
+        let producerPath = fileURL.path
+        let cancelledFlag = OSAllocatedUnfairLock(initialState: false)
+        let streamBox = UncheckedOutputStreamBox(outStream)
+        // 使用独立 DispatchQueue 执行阻塞式 OutputStream 写入，绝不在 Swift Concurrency 协作线程池调用 Thread.sleep
+        DispatchQueue.global(qos: .utility).async {
+            Self.pumpMultipartStream(
+                stream: streamBox.stream,
+                prefix: producerPrefix,
+                filePath: producerPath,
+                suffix: producerSuffix,
+                cancelledFlag: cancelledFlag
+            )
+        }
+        defer { cancelledFlag.withLock { $0 = true } }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue("\(totalLength)", forHTTPHeaderField: "Content-Length")
         request.timeoutInterval = 600
         for (k, v) in headers {
             request.setValue(v, forHTTPHeaderField: k)
         }
+        request.httpBodyStream = bodyStream
 
         try Task.checkCancellation()
-        let (data, response) = try await BusinessNetwork.session.upload(for: request, fromFile: tempBodyURL)
-        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
-        return (statusCode, data)
+        let (data, response) = try await BusinessNetwork.session.data(for: request)
+        let httpResp = response as? HTTPURLResponse
+        let statusCode = httpResp?.statusCode ?? -1
+        return (statusCode, data, httpResp?.allHeaderFields ?? [:])
     }
 
     private static func formURLEncoded(_ pairs: [(String, String)]) -> String {
@@ -476,4 +631,50 @@ nonisolated enum DistributionService {
         }
         return current as? String
     }
+
+    static func pumpMultipartStream(
+        stream: OutputStream,
+        prefix: Data,
+        filePath: String,
+        suffix: Data,
+        cancelledFlag: OSAllocatedUnfairLock<Bool>
+    ) {
+        stream.open()
+        defer { stream.close() }
+        func writeAll(_ chunk: Data) -> Bool {
+            chunk.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return true }
+                var offset = 0
+                while offset < chunk.count {
+                    if cancelledFlag.withLock({ $0 }) { return false }
+                    let n = stream.write(base.advanced(by: offset), maxLength: chunk.count - offset)
+                    if n > 0 {
+                        offset += n
+                    } else if n == 0 {
+                        return false
+                    } else {
+                        if stream.streamStatus == .closed || stream.streamStatus == .error {
+                            return false
+                        }
+                        Thread.sleep(forTimeInterval: 0.002)
+                    }
+                }
+                return true
+            }
+        }
+        guard writeAll(prefix) else { return }
+        guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: filePath)) else { return }
+        defer { try? handle.close() }
+        while !cancelledFlag.withLock({ $0 }) {
+            guard let chunk = try? handle.read(upToCount: 65_536), !chunk.isEmpty else { break }
+            if !writeAll(chunk) { return }
+        }
+        _ = writeAll(suffix)
+    }
+}
+
+/// 专用于将单生产者独占的 `OutputStream` 移交至独立 DispatchQueue 写入线程（生产端全程独占访问）。
+nonisolated final class UncheckedOutputStreamBox: @unchecked Sendable {
+    let stream: OutputStream
+    init(_ stream: OutputStream) { self.stream = stream }
 }

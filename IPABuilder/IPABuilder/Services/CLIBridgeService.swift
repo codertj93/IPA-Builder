@@ -17,12 +17,18 @@ nonisolated enum CLIBridgeService {
         guard url.scheme?.lowercased() == urlScheme else { return nil }
         let host = (url.host ?? "").lowercased()
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let queryMap: [String: String] = Dictionary(
-            uniqueKeysWithValues: (comps?.queryItems ?? []).compactMap { item in
-                guard let val = item.value else { return nil }
-                return (item.name.lowercased(), val)
-            }
-        )
+        guard let comps, comps.fragment == nil, comps.user == nil, comps.password == nil,
+              comps.port == nil, comps.path.isEmpty || comps.path == "/" else { return nil }
+        var queryMap = [String: String]()
+        let fields: [String: Set<String>] = ["build": ["project", "preset"], "inspect": ["path"], "resign": ["path"], "theme": ["mode"], "tab": ["name"]]
+        for item in comps.queryItems ?? [] {
+            let key = item.name.lowercased()
+            if key.isEmpty && item.value == nil { continue }
+            guard fields[host]?.contains(key) == true, queryMap[key] == nil,
+                  let value = item.value, !value.isEmpty, value.utf8.count <= 4096,
+                  value.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+            queryMap[key] = value
+        }
 
         switch host {
         case "build":
@@ -68,9 +74,9 @@ nonisolated enum CLIBridgeService {
             preset=""
             while [[ $# -gt 0 ]]; do
               case "$1" in
-                --project|-p) project="${2:-}"; shift 2 ;;
-                --preset|-l) preset="${2:-}"; shift 2 ;;
-                *) shift ;;
+                --project|-p) [[ $# -ge 2 && -z "$project" && -n "$2" && "$2" != -* ]] || exit 2; project="$2"; shift 2 ;;
+                --preset|-l) [[ $# -ge 2 && -z "$preset" && -n "$2" && "$2" != -* ]] || exit 2; preset="$2"; shift 2 ;;
+                *) echo "未知参数"; exit 2 ;;
               esac
             done
             url="ipabuilder://build?"
@@ -80,14 +86,16 @@ nonisolated enum CLIBridgeService {
             ;;
           inspect)
             target="${1:-}"
-            [[ -z "$target" ]] && { echo "Usage: ipabuilder inspect <path/to/app.ipa>"; exit 1; }
-            abs="$(cd "$(dirname "$target")" && pwd)/$(basename "$target")"
+            [[ -n "$target" && -f "$target" ]] || { echo "Usage: ipabuilder inspect <existing/path/to/app.ipa>"; exit 1; }
+            dir="$(cd -- "$(dirname -- "$target")" && pwd)" || exit 1
+            abs="${dir}/$(basename -- "$target")"
             open "ipabuilder://inspect?path=$(urlencode "$abs")"
             ;;
           resign)
             target="${1:-}"
-            [[ -z "$target" ]] && { echo "Usage: ipabuilder resign <path/to/app.ipa>"; exit 1; }
-            abs="$(cd "$(dirname "$target")" && pwd)/$(basename "$target")"
+            [[ -n "$target" && -f "$target" ]] || { echo "Usage: ipabuilder resign <existing/path/to/app.ipa>"; exit 1; }
+            dir="$(cd -- "$(dirname -- "$target")" && pwd)" || exit 1
+            abs="${dir}/$(basename -- "$target")"
             open "ipabuilder://resign?path=$(urlencode "$abs")"
             ;;
           devices)
@@ -95,10 +103,14 @@ nonisolated enum CLIBridgeService {
             ;;
           theme)
             mode="${1:-system}"
-            open "ipabuilder://theme?mode=${mode}"
+            case "$mode" in
+              system|light|dark) ;;
+              *) echo "Usage: ipabuilder theme <system|light|dark>"; exit 2 ;;
+            esac
+            open "ipabuilder://theme?mode=$(urlencode "$mode")"
             ;;
           *)
-            echo "IPA Builder CLI Bridge"
+            echo "IPA Builder CLI Bridge · 构建仅创建桌面待审请求，分发与通知需要分别确认"
             echo "  ipabuilder build [--project <name>] [--preset <lane>]"
             echo "  ipabuilder inspect <file.ipa>"
             echo "  ipabuilder resign <file.ipa>"

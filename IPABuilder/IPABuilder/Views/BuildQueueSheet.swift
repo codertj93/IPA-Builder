@@ -6,7 +6,7 @@ struct BuildQueueSheet: View {
     @Bindable var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var confirmClear = false
+    @State private var templates = false
     @State private var selectedProjectID: UUID?
     @State private var selectedPackType: PackagingType = .development
 
@@ -38,14 +38,22 @@ struct BuildQueueSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("多任务批量打包队列")
                         .font(AppFont.pageTitle)
-                    Text("按顺序打包，只有选定上传渠道的任务才会分发")
+                    Text("逐项确认本地构建，分发和通知在历史中单独审批")
                         .font(AppFont.secondary)
                         .foregroundStyle(.secondary)
                 }
 
                 Spacer()
 
+                Button("有序模板") { templates = true }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .sheet(isPresented: $templates) { BuildTemplateSheet(store: store) }
                 Button("关闭") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
                     .keyboardShortcut(.cancelAction)
             }
 
@@ -174,7 +182,16 @@ struct BuildQueueSheet: View {
 
                 if store.pendingQueueCount > 0 {
                     Button("清空排队", role: .destructive) {
-                        confirmClear = true
+                        let frozen = store.buildQueue.filter { $0.status == .queued }
+                        guard !frozen.isEmpty else { return }
+                        let listText = frozen.enumerated().map { idx, item in
+                            "\(idx + 1). \(item.projectName) · \(item.packagingType.title) · \(item.scheme) / \(item.configuration)"
+                        }.joined(separator: "\n")
+                        guard AppStore.review(
+                            "清空 \(frozen.count) 个待执行任务",
+                            "仅清理以下已确认快照内且仍处于待执行状态的任务（不影响运行中或后续新增任务）：\n\n" + listText
+                        ) else { return }
+                        store.clearPendingQueue(onlyIDs: Set(frozen.map(\.id)))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -196,14 +213,10 @@ struct BuildQueueSheet: View {
             }
         }
         .padding(22)
-        .frame(width: 640, height: 500)
+        .frame(minWidth: 660, idealWidth: 700, maxWidth: 740, minHeight: 500, idealHeight: 500, maxHeight: 520)
         .background(Color(nsColor: .windowBackgroundColor))
         .environment(\.colorScheme, store.resolvedColorScheme)
         .preferredColorScheme(store.resolvedColorScheme)
-        .confirmationDialog("清空 \(store.pendingQueueCount) 个待执行任务？", isPresented: $confirmClear, titleVisibility: .visible) {
-            Button("清空排队", role: .destructive) { store.clearPendingQueue() }
-            Button("取消", role: .cancel) {}
-        }
         .onAppear {
             selectedProjectID = store.selectedProjectID ?? store.projects.first?.id
             if let proj = targetProject {
@@ -268,10 +281,37 @@ struct BuildQueueSheet: View {
                         .foregroundStyle(store.accentPalette.color)
                 }
                 .fixedSize()
+            } else if item.status == .queued && store.isCapturingQueueInput(for: item.id) {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text("采集输入中")
+                        .font(AppFont.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize()
             } else {
                 StatusPill(text: item.status.title, tint: tint)
             }
 
+            if item.status == .failed || item.status == .cancelled {
+                Button("重新入队") {
+                    if item.presetID != nil, let preset = item.queuedPreset {
+                        _ = store.enqueuePreset(preset, for: item.projectID, autoStart: false)
+                    } else {
+                        _ = store.enqueueBuild(
+                            projectID: item.projectID,
+                            packagingType: item.packagingType,
+                            scheme: item.scheme,
+                            configuration: item.configuration,
+                            autoStart: false
+                        )
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                .help("创建新尝试并重新进入待审队列，不会自动启动")
+            }
             if item.status != .running {
                 Button {
                     store.removeQueueItem(id: item.id)
@@ -287,6 +327,8 @@ struct BuildQueueSheet: View {
                 .help("从队列移除")
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("队列第 \(index) 项，\(item.projectName)，\(item.packagingType.shortTitle)，状态 \(item.status.title)")
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(

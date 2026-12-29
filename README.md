@@ -4,9 +4,9 @@
 
 # IPA Builder
 
-**原生 macOS 工艺 · 为 iOS 工程师打造的工程体检、多类型 IPA 打包、真机调试与网络抓包一体化工作台**
+**原生 macOS 工艺 · 为 iOS 工程师打造的原生 Git 安全管理、工程体检、多类型 IPA 打包、真机调试与网络抓包一体化工作台**
 
-[![Download macOS](https://img.shields.io/badge/Download-macOS%20DMG%20v1.7.0-0071E3?style=flat-square&logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/releases/download/v1.7.0/IPABuilder-v1.7.0-macOS.dmg)
+[![Download macOS](https://img.shields.io/badge/Download-macOS%20DMG%20v1.8.0-0071E3?style=flat-square&logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/releases/download/v1.8.0/IPABuilder-v1.8.0-macOS.dmg)
 [![macOS 14.0+](https://img.shields.io/badge/macOS-14.0%2B%20(Universal)-10B981?style=flat-square)](https://github.com/codertj93/IPA-Builder/releases/latest)
 [![SwiftUI](https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white)](https://developer.apple.com/xcode/swiftui/)
 [![License](https://img.shields.io/badge/License-MIT-6366F1?style=flat-square)](LICENSE)
@@ -23,14 +23,16 @@ https://github.com/user-attachments/assets/90930d11-b890-4b6a-bdad-ea338010eefb
 
 ## 核心能力
 
-- **IPA 打包与失败恢复**：打包前预览 Build 号，选择保持不变、仅本次注入或写回工程。支持从历史归档重新导出，按工程隔离保存并校验产物。上传失败可补传，通知失败可单独重发。
-- **独立「网络抓包工作台」（`⌘⇧N`）与高性能原生代理引擎**：纯 Swift `Network.framework` 共享异步连接池 + 背压流控实现，纯 Swift 内存 DER 零子进程签发单域名 X.509 证书（零 macOS 钥匙串密码弹窗），支持局域网真机免 USB 扫码配置、一键托管本机/模拟器系统代理与四步连通性实证诊断；完整覆盖 **HTTPS 明文解码、实时请求/响应断点（Breakpoints）、本地 API Mock、环境域名映射（Map Remote）、弱网限速、会话快照与批量接口 Diff、异常摘要严格白名单直推办公群、SSE 流式透传、WebSocket 帧解析、请求编辑重发、纯本地 JWT 解码与脱敏 HAR 1.2 导入导出**。
-- **多语言模型生成器**：在网络抓包工具栏直接粘贴 JSON 或 XML，无需启动代理。也可从请求或响应就地打开，关闭后继续查看当前请求。支持 **Swift**（`Codable` / `SmartCodable` / `HandyJSON` / `KakaJSON` / `ObjectMapper` / `SwiftyJSON`）、**Objective-C**（`YYModel` / `MJExtension` / `JSONModel` / 原生 `.h`+`.m` 双文件自适应预览）、**Kotlin**、**Dart / Flutter**（含 `json_serializable` / `Freezed`）、**ArkTS 鸿蒙**、**TypeScript**（含 `Zod`）、**JavaScript**、**Java**（含 `FastJSON2` / `Java Record`）、**Go**、**Python**、**Rust**、**C#**、**C++**、**PHP**、**Ruby**、**Protobuf** 与 **JSON Schema**；自动合并数组全量字段、去重同构嵌套类并支持按类型拆分多文件导出。
-- **全栈工程扫描、三态隔离构建缓存、双层热扫描缓存与 Git 安全流**：支持批量多选/拖放导入多个 iOS / Flutter / React Native 工程，内置**三态持久化隔离构建缓存**（独立 DerivedData 与跨进程租约锁保护 `SourcePackages`，告别与 Xcode 同开锁冲突）与**双层内容摘要热扫描缓存**（`⌥⌘R` 深度重扫强制绕过）；内置 **小白 3 步场景化打包向导（`⌘⇧W`）** 与专家模式（多 Xcode 绑定、环境色标、内测角标水印、编译耗时同条件同比洞察、「编完即装 + 聚焦抓包」快捷流、Git 代码卫士与多受众发版说明生成）。
-- **全页式「真机工作台」（`⌘⇧D`）、USB 原生实况与有线桌面操控**：基于原生 IOKit Apple USB 硬件热插拔实时监听（0% 空闲 CPU），内置 **USB 原生实况画面（VideoToolbox 零拷贝 + 全屏查看 + 按需 Mac 音频回放）** 与 **有线桌面操控（点按、拖动和触控板双指滚动，iOS 17+）**；支持多机目录快切、并发批量装机、UDID 一键云端授权与准入矩阵、沙盒文件浏览、纯 AppKit `NSTableView` 120Hz 应用管理、截屏灯箱、`.ips` 崩溃日志、描述文件管理及一键导出 **Apple Developer Portal 设备登记表 (`.txt`)**。
-- **IPA 体检仪 2.0 与深度重签名工作台（`⌘4`）**：5 页签分层深度剖析（总览 / 包体分析 / 提审与安全 / 签名与 SDK / 包内探索），支持已连接真机装机兼容预检、Treemap 体积分布、`Assets.car` 图集穿透与可量化瘦身清单、`PlugIns/*.appex` 扩展与 `PrivacyInfo.xcprivacy` 提审自检、敏感密钥防泄露扫描、`codesign --verify --strict` 验签、资产一键提取，以及支持钥匙串/临时 `.p12` 的多扩展一键重签名与直装。
-- **多类型打包、TestFlight 驾驶舱、私有云 OTA 分发与 5 平台 dSYM 上传**：支持 Development / Ad-Hoc / TestFlight / Enterprise 批量队列打包（`⌘⇧Q`）、全局活动中心、12 类结构化构建失败诊断、版本增量归因报告与 5 阶段流光流水线；支持蒲公英 / fir.im / TestFlight（含 ASC 驾驶舱与云端状态追踪）/ **私有云 HTTPS OTA（OSS / COS / R2 / S3 SigV4 自动生成 `manifest.plist`）** / 自定义 HTTP 分发，联动 5 大群机器人与多邮箱 SMTP，并独立支持 Bugly / Firebase / Sentry / 友盟+ / 自定义 HTTP 符号表隔离上传。
-- **Apple 精工液态玻璃美学、CLI 自动化与 120Hz 原生流畅度**：**Obsidian Glass Studio × Warm Ceramic** 双模式全宽对称 Bento 布局、8 张 2K Retina 原创工作室壁纸、多态感知顶部菜单栏控制台、演示隐私遮蔽（`⌘⇧P`）、`ipabuilder` CLI / URL Scheme 集成，以及原生 AppKit 分离式 Tab 缓存与有界 LRU 图像缓存引擎。
+> **v1.8.0 升级与安全提示**：本版本起，本地构建与云端上传/通知彻底解耦，CLI 与 URL Scheme 请求仅创建桌面待审工作台，构建、分发与通知均需在桌面逐项确认；首次从旧版本升级时自动创建同代受限备份以支持安全回退。详见 [v1.8.0 发布说明与回退指南](docs/release-notes/v1.8.0.md)。
+
+- **原生 Git 源码安全管理面板**：完整覆盖仓库初始化与克隆（信任预览、独占暂存目录、磁盘空间检查与受限残留清理）、远端读写端核验（HTTPS 与受控 SSH 均支持只读/Fetch/克隆，生产原子推送要求支持 `--receive-pack` 约束的受控 SSH 远端，当前版本不启用 HTTPS 推送）、多 worktree 占用租约锁、工作区/暂存区双栏逐文件与按块暂存、标签与按 OID 精准贮藏管理、反向提交、冲突备份与双确认中止恢复；推送前执行唯一写端校验、`--force-with-lease` 旧值原子比较与快进双约束，丢回执时保留待核对账本并支持「核对写端」与双确认人工结案。
+- **工程环境预检、多工程有序构建模板与队列（`⌘⇧Q`）**：支持原生 iOS / Flutter / React Native 工程扫描与主应用/扩展（含嵌套扩展与 `project.xcproj`）手动签名能力核验，拦截高危 `xcodebuild` 覆盖参数并支持就地修复；支持跨工程有序构建模板（副本预检、差异提示、失效重绑、按序入队）与批量队列（入队/出队双核输入与工具链摘要、失败还原、中断恢复）。
+- **构建隔离缓存、「交付核验」模式与历史归档重导**：日常增量采用三态持久化隔离缓存，不触碰 Xcode 共享 DerivedData；交付前可切换「交付核验」模式，以只读工程副本、独立生成目录与全新 DerivedData 隔离构建并输出可审计的来源与产物摘要；支持保留 `.xcarchive` 仅重新签名导出（严格父记录与摘要继承），按工程隔离保存并校验产物。
+- **多渠道独立基线、旧记录受控补传与 TestFlight 驾驶舱**：v1.8.0 将本地构建与外部外发彻底解耦，对**新归档及重导产物（带来源证据记录）**当前保守暂停自动上传、IPA 补传与 dSYM 上传（待真实环境归档读取闭包与外发专项验证完成后开放）；**升级前既有的历史旧记录**支持经桌面逐目标审批补传至蒲公英 / fir.im / **私有云 HTTPS OTA（OSS / COS / R2 / S3 SigV4 自动生成 `manifest.plist`）** / 自定义 HTTP（TestFlight 新包上传当前暂停），并支持补发 5 大群机器人与多邮箱 SMTP 通知及旧记录 5 平台 dSYM 上传；按渠道维护独立比较基线与手选提交范围草稿，**TestFlight 驾驶舱**用于经桌面逐项审批管理 App Store Connect 中**已有云端构建**（账号/Bundle ID 代次隔离、完整分页与逐组可用性只读对账、出口合规声明、逐语言测试说明与外测审核），与新包上传分属两条独立链路。
+- **独立「网络抓包工作台」（`⌘⇧N`）与 17 语言模型生成器**：纯 Swift `Network.framework` 共享异步连接池 + 背压流控代理引擎，内存 DER 零子进程签发单域名 X.509 证书（零钥匙串弹窗），支持局域网真机免 USB 扫码配置、本机/模拟器系统代理一键托管、HTTPS 明文解码、实时断点（Breakpoints）、本地 Mock、Map Remote、弱网限速、会话快照与批量接口 Diff、SSE/WebSocket 解析、请求重发、纯本地 JWT 解码与脱敏 HAR 1.2 导入导出；内置支持 JSON/XML 的 17 语言 × 40 框架模型生成器。
+- **全页式「真机工作台」（`⌘⇧D`）、USB 原生实况与有线桌面操控**：基于原生 IOKit Apple USB 硬件热插拔零轮询监听，内置 **USB 原生实况画面（VideoToolbox 零拷贝 + 全屏查看 + 按需 Mac 音频回放）** 与 **有线桌面操控（iOS 17+）**；支持多机快切、并发批量装机、UDID 云端授权与准入矩阵、沙盒文件浏览、纯 AppKit `NSTableView` 应用管理、截屏灯箱、`.ips` 崩溃日志、描述文件管理与设备登记表导出。
+- **IPA 体检仪 2.0 与深度重签名工作台（`⌘4`）**：5 页签深度剖析（总览 / 包体分析 / 提审与安全 / 签名与 SDK / 包内探索），支持真机装机兼容预检、Treemap 体积分布、`Assets.car` 图集穿透、`PlugIns/*.appex` 与 `PrivacyInfo.xcprivacy` 提审自检、敏感密钥扫描、`codesign --verify --strict` 验签、资产提取与多扩展一键重签名。
+- **Apple 精工液态玻璃美学、安全凭据托管与原生 CLI 集成**：**Obsidian Glass Studio × Warm Ceramic** 双模式设计系统、8 张 2K Retina 原创工作室壁纸、小白 3 步打包向导（`⌘⇧W`）、全局快捷命令面板（`⌘K`）、演示隐私遮蔽（`⌘⇧P`）与本机 AES-256-GCM 独立加密保险箱（`0700`/`0600` 原子落盘、零明文临时凭据文件、日志全链路脱敏）。
 
 ---
 
@@ -95,9 +97,20 @@ https://github.com/user-attachments/assets/90930d11-b890-4b6a-bdad-ea338010eefb
 
 ### 直接下载安装包（推荐）
 - **macOS 通用版（Apple Silicon & Intel，macOS 14.0+）**：
-  👉 前往 [GitHub Releases（含 `.dmg` / `.zip` 与 `SHA256SUMS.txt`）](https://github.com/codertj93/IPA-Builder/releases/latest) 下载，或直接获取 [IPABuilder-v1.7.0-macOS.dmg](https://github.com/codertj93/IPA-Builder/releases/download/v1.7.0/IPABuilder-v1.7.0-macOS.dmg) / [IPABuilder-v1.7.0-macOS.zip](https://github.com/codertj93/IPA-Builder/releases/download/v1.7.0/IPABuilder-v1.7.0-macOS.zip)
+  👉 前往 [GitHub Releases（含 `.dmg` / `.zip` 与 `SHA256SUMS.txt`）](https://github.com/codertj93/IPA-Builder/releases/latest) 下载，或直接获取 [IPABuilder-v1.8.0-macOS.dmg](https://github.com/codertj93/IPA-Builder/releases/download/v1.8.0/IPABuilder-v1.8.0-macOS.dmg) / [IPABuilder-v1.8.0-macOS.zip](https://github.com/codertj93/IPA-Builder/releases/download/v1.8.0/IPABuilder-v1.8.0-macOS.zip)
 - 双击 `.dmg` 将 **IPA Builder** 拖入 `Applications` 即可使用。
   > 首次打开如提示「无法验证开发者」（开源未公证应用正常提示），可在「系统设置 → 隐私与安全性」点击 **仍要打开**，或在终端执行：`xattr -cr "/Applications/IPA Builder.app"`。
+
+### 命令行集成（`ipabuilder` CLI）
+可在应用设置中安装 `ipabuilder` 命令行包装脚本（所有构建、分发与通知均在桌面逐项确认执行）：
+
+```bash
+ipabuilder build [--project <name>] [--preset <lane>]   # 打开桌面待审构建工作台
+ipabuilder inspect <existing/path/to/app.ipa>           # 在 IPA 体检仪中打开指定安装包
+ipabuilder resign <existing/path/to/app.ipa>            # 打开指定安装包的重签名工作台
+ipabuilder devices                                      # 打开真机工作台
+ipabuilder theme <system|light|dark>                    # 切换外观主题
+```
 
 ### 从源码编译
 ```bash
@@ -110,6 +123,7 @@ open IPABuilder/IPABuilder.xcodeproj
 
 ## 更新日志
 
+- **[v1.8.0 (Build 17)](docs/release-notes/v1.8.0.md)**：新增原生 Git 源码安全管理面板（初始化/克隆、双栏按块暂存、多 worktree 租约锁、冲突备份与双确认中止、原子推送与丢回执对账结案）、跨工程有序构建模板与队列输入/工具链双核校验、「交付核验」只读副本隔离构建与历史来源摘要、多渠道独立基线与手选提交范围草稿、TestFlight 驾驶舱代次隔离与逐组对账、本地构建与外发解耦的桌面分段审批，并全面升级凭据托管（Webhook URL 与 ASC Issuer ID 入加密库、`0700`/`0600` 原子落盘、匿名管道/内存流式上传、全链路日志脱敏）及主线程并发 I/O 隔离。
 - **[v1.7.0 (Build 16)](docs/release-notes/v1.7.0.md)**：预览 Build 号策略，改进签名预检、历史归档重导、产物校验和失败重试，优化窄窗口操作与长日志刷新。
 - **v1.6.0 (Build 15)**：全局性能与稳定性架构重构——以共享异步背压代理池、纯 Swift 内存 X.509 叶子证书、2,000 条记忆化缓存与两阶段异步语法高亮全面提速网络抓包；新增**实时请求/响应断点（Breakpoints）**、**四步连通性实证诊断**、**纯内存会话快照与批量接口 Diff**及**严格白名单异常摘要直推办公群**；落地**三态持久化隔离构建缓存**（租约锁保护且不触碰 Xcode 共享 DerivedData）与**双层内容摘要热扫描缓存**；新增**「编完即装 + 聚焦抓包」快捷流**、**编译耗时同条件同比洞察与就地自愈**、签名三态防误改投、构建长日志脱敏外置归档与保险箱跨代配对校验，并升级 `⌘K` 全域中枢与侧边栏辅助工具精简定制。
 - **v1.5.1 (Build 14)** 改进抓包详情布局和握手异常提示，支持就地生成模型、粘贴 JSON 或 XML、保留草稿和同时预览 Objective-C 双文件。
@@ -131,6 +145,6 @@ open IPABuilder/IPABuilder.xcodeproj
 
 ## 隐私与开源协议
 
-所有工程配置均保存在本地 `~/Library/Application Support/IPABuilder/`，敏感凭据采用本机硬件绑定密钥的 **AES-256-GCM 独立加密文件（`chmod 0600`）**安全托管，团队导出默认自动脱敏，无任何云端统计或上报。
+所有工程配置均保存在本地 `~/Library/Application Support/IPABuilder/`（目录权限 `0700`，状态与保险箱文件权限 `0600`），敏感凭据（含群机器人完整 Webhook URL、App Store Connect Issuer ID、各平台 API Key/Token 与 SMTP 密码）采用本机硬件绑定密钥的 **AES-256-GCM 独立加密文件**安全托管，团队导出默认自动脱敏，实时/归档/导出日志全链路清洗，无任何云端统计或上报。
 
 本项目源码基于 [MIT License](LICENSE) 开源；内置开源字体遵循 SIL Open Font License 1.1，详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。

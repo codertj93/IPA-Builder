@@ -60,63 +60,7 @@ extension AppStore {
         return nil
     }
 
-    // MARK: - TestFlight 打包前 Build 号冲突预检
-
-    func runASCPreBuildCheckAndStart(for projectID: UUID, retry: BuildRetryOption? = nil) {
-        guard let proj = projects.first(where: { $0.id == projectID }),
-              let scan = proj.lastScan else {
-            startBuild(for: projectID, retry: retry)
-            return
-        }
-        guard proj.selectedPackagingType == .testFlight,
-              proj.buildIncrementStrategy == .none,
-              let creds = activeASCCredentials(for: projectID),
-              !scan.bundleIdentifier.isEmpty,
-              let localBuild = Int(scan.buildNumber.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            startBuild(for: projectID, retry: retry)
-            return
-        }
-
-        isCheckingPreBuildGit = true
-        let bundleID = scan.bundleIdentifier
-        let projectName = proj.displayTitle
-        let localVersion = scan.marketingVersion
-
-        Task {
-            let remoteLatest = await withTaskGroup(of: Int?.self) { group -> Int? in
-                group.addTask {
-                    await AppStoreConnectAPIService.fetchLatestBuildNumber(bundleID: bundleID, credentials: creds)
-                }
-                group.addTask {
-                    try? await Task.sleep(for: .seconds(4.5))
-                    return nil
-                }
-                let first = await group.next() ?? nil
-                group.cancelAll()
-                return first
-            }
-
-            self.isCheckingPreBuildGit = false
-            guard self.projects.first(where: { $0.id == projectID }) == proj else {
-                self.showToast("工程配置已变化，请复核后重新打包", isError: true)
-                return
-            }
-            if let remoteLatest, remoteLatest >= localBuild {
-                self.pendingASCBuildConflictAlert = ASCBuildConflictAlertContext(
-                    projectID: projectID,
-                    projectName: projectName,
-                    bundleID: bundleID,
-                    localVersion: localVersion,
-                    localBuildNumber: localBuild,
-                    remoteLatestBuildNumber: remoteLatest,
-                    retry: retry,
-                    originalProject: proj
-                )
-            } else {
-                self.startBuild(for: projectID, retry: retry)
-            }
-        }
-    }
+    // MARK: - TestFlight 打包前 Build 号冲突处理（历史弹窗回调兼容入口）
 
     /// 弹窗可能在配置已修改后才被确认，写源码前与启动前必须分别复核。
     /// - Parameters:
@@ -174,7 +118,11 @@ extension AppStore {
         )
         let groups: [String]
         if let appID = res.appID {
-            groups = await AppStoreConnectAPIService.fetchBetaGroupNames(appID: appID, credentials: credentials)
+            guard let token = try? AppStoreConnectAPIService.makeAuthorizationToken(credentials: credentials),
+                  let reviewed = try? await AppStoreConnectAPIService.reviewedGroups(appID: appID, token: token) else {
+                return (false, appID, res.builds, [], "无法读取完整测试组，未发送请求")
+            }
+            groups = reviewed.map { $0.attributes.name }
         } else {
             groups = []
         }
@@ -183,17 +131,34 @@ extension AppStore {
 
     func cockpitSetExportCompliance(
         buildID: String,
+        appLabel: String = "",
+        bundleID: String = "",
+        version: String = "",
+        buildNumber: String = "",
         credentials: ASCCredentials
     ) async -> (Bool, String) {
         guard let token = try? AppStoreConnectAPIService.makeAuthorizationToken(credentials: credentials) else {
             return (false, "ASC 鉴权令牌生成失败，请核对 .p8 密钥")
         }
-        let ok = await AppStoreConnectAPIService.setExportCompliance(
+        let summary = Self.formatCockpitApprovalSummary(
+            appLabel: appLabel,
+            bundleID: bundleID,
+            version: version,
+            buildNumber: buildNumber,
+            buildID: buildID,
+            detail: "确认已核实应用出口合规依据，声明本构建不使用非豁免加密算法。"
+        )
+        guard let permit = authorize("声明不使用非豁免加密", recordID: nil, target: credentials.issuerID + buildID,
+                                     body: summary) else { return (false, "未获批准") }
+        let accepted = await AppStoreConnectAPIService.setExportCompliance(
             buildID: buildID,
             usesNonExemptEncryption: false,
             token: token
         )
-        let msg = ok ? "已声明免出口合规（usesNonExemptEncryption = false）" : "更新出口合规状态失败"
+        let observed = accepted ? try? await AppStoreConnectAPIService.readGroupBuild(buildID, token: token) : nil
+        let ok = observed?.data.attributes.usesNonExemptEncryption == false
+        completeAttempt(permit, success: ok)
+        let msg = ok ? "已声明免出口合规（不使用非豁免加密）" : "更新出口合规状态失败"
         activityCenter.record(
             category: .distribution,
             status: ok ? .succeeded : .failed,
@@ -204,20 +169,60 @@ extension AppStore {
         return (ok, msg)
     }
 
+    nonisolated static func formatCockpitApprovalSummary(
+        appLabel: String,
+        bundleID: String,
+        version: String,
+        buildNumber: String,
+        buildID: String,
+        detail: String
+    ) -> String {
+        var lines: [String] = []
+        let cleanApp = appLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBundle = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanApp.isEmpty && !cleanBundle.isEmpty && cleanApp != cleanBundle {
+            lines.append("应用：\(cleanApp)（\(cleanBundle)）")
+        } else if !cleanBundle.isEmpty {
+            lines.append("应用：\(cleanBundle)")
+        } else if !cleanApp.isEmpty {
+            lines.append("应用：\(cleanApp)")
+        }
+        if !version.isEmpty || !buildNumber.isEmpty {
+            let verText = version.isEmpty ? "Build \(buildNumber)" : "v\(version) (Build \(buildNumber))"
+            lines.append("版本：\(verText)")
+        }
+        lines.append("构建标识：\(buildID)")
+        lines.append(detail)
+        return lines.joined(separator: "\n")
+    }
+
     func cockpitSyncWhatsNew(
         buildID: String,
         whatsNew: String,
+        locale: String = "zh-Hans",
         credentials: ASCCredentials
     ) async -> (Bool, String) {
         guard let token = try? AppStoreConnectAPIService.makeAuthorizationToken(credentials: credentials) else {
             return (false, "ASC 鉴权令牌生成失败")
         }
+        let text = whatsNew.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard UUID(uuidString: buildID) != nil, !text.isEmpty, text.count <= 4000,
+              locale.range(of: #"^[a-z]{2,3}(-[a-zA-Z]{2,4})?$"#, options: .regularExpression) != nil else {
+            return (false, "构建、语言代码或说明长度无效")
+        }
+        let previous: AppStoreConnectAPIService.Localization?
+        do { previous = try await AppStoreConnectAPIService.localization(buildID: buildID, locale: locale, token: token) }
+        catch { return (false, "未能确认旧说明，未发送") }
+        if previous?.attributes.whatsNew == text { return (true, "平台正文一致，无需写入") }
+        guard let permit = authorize("同步测试说明", recordID: nil, target: credentials.issuerID + buildID + locale.lowercased(),
+                                     body: "\(credentials.issuerID) · \(buildID) · \(locale)\n旧稿\n\(previous?.attributes.whatsNew ?? "无")\n新稿\n\(text)") else { return (false, "未获批准") }
         let ok = await AppStoreConnectAPIService.syncWhatToTest(
             buildID: buildID,
-            locale: "zh-Hans",
-            whatsNew: whatsNew,
-            token: token
+            locale: locale,
+            whatsNew: text,
+            token: token, previous: previous
         )
+        completeAttempt(permit, success: ok)
         let msg = ok ? "已将测试说明写入 TestFlight（What to Test）" : "写入 TestFlight 测试说明失败"
         activityCenter.record(
             category: .distribution,
@@ -229,6 +234,41 @@ extension AppStore {
         return (ok, msg)
     }
 
+    /// 查询仅保存观测，不补记上次写入成功，也不会触发分组或通知。
+    func reconcileGroups(buildID: String, appID: String, credentials: ASCCredentials) async {
+        do {
+            let token = try AppStoreConnectAPIService.makeAuthorizationToken(credentials: credentials)
+            let groups = try await AppStoreConnectAPIService.reviewedGroups(appID: appID, token: token)
+            let labels = groups.map { "\($0.attributes.name) · \($0.id)" }
+            guard Self.review("只读核对测试组", "\(appID) · \(buildID)\n" + labels.joined(separator: "\n")) else { return }
+            let key = [credentials.issuerID, appID, buildID].joined(separator: "/")
+            let generation = UUID()
+            if deliveryState.groupQueries == nil { deliveryState.groupQueries = [:] }
+            deliveryState.groupQueries?[key] = generation
+            guard await AppStoreConnectAPIService.belongsToApp(buildID: buildID, appID: appID, token: token) else {
+                throw RepositoryIssue("无法确认构建所属应用")
+            }
+            let build = try await AppStoreConnectAPIService.readGroupBuild(buildID, token: token)
+            var observations = [String: DeliveryState.GroupObservation]()
+            var rows = [String]()
+            for group in groups {
+                try Task.checkCancellation()
+                let linked = await AppStoreConnectAPIService.associated(groupID: group.id, buildID: buildID, token: token)
+                let status = linked == .unknown ? "关系未知" : build.status(internalGroup: group.attributes.isInternalGroup, linked: linked == .present, now: Date())
+                observations[key + "/" + group.id] = .init(checkedAt: Date(), member: linked == .unknown ? nil : linked == .present,
+                                                            available: status == "可测试", detail: status)
+                rows.append("\(group.attributes.name) · \(group.id) · \(status)")
+            }
+            guard deliveryState.groupQueries?[key] == generation, !Task.isCancelled else { return }
+            if deliveryState.groupRelations == nil { deliveryState.groupRelations = [:] }
+            deliveryState.groupRelations?.merge(observations) { _, latest in latest }
+            if deliveryState.groupObservations == nil { deliveryState.groupObservations = [:] }
+            deliveryState.groupObservations?[key] = ["核对时间 " + Date().formatted()] + rows
+            deliveryState.capGroupObservations()
+            persist(immediately: true)
+        } catch { showToast("组状态未更新，请核对权限及连接", isError: true) }
+    }
+
     func cockpitDispatchBetaGroups(
         buildID: String,
         appID: String,
@@ -238,32 +278,80 @@ extension AppStore {
         guard let token = try? AppStoreConnectAPIService.makeAuthorizationToken(credentials: credentials) else {
             return (false, "ASC 鉴权令牌生成失败")
         }
-        let count = await AppStoreConnectAPIService.dispatchToBetaGroups(
-            buildID: buildID,
-            appID: appID,
-            groupNames: groupNames,
-            token: token
-        )
-        let ok = count > 0
-        let msg = ok ? "已分发至 \(count) 个 TestFlight 测试组" : "未匹配到指定测试组，请检查组名拼写"
-        activityCenter.record(
-            category: .distribution,
-            status: ok ? .succeeded : .failed,
-            title: ok ? "TestFlight 测试组分发完成" : "TestFlight 测试组分发未命中",
-            detail: msg
-        )
-        showToast(msg, isError: !ok)
-        return (ok, msg)
+        do {
+            let groups = try await AppStoreConnectAPIService.reviewedGroups(appID: appID, token: token)
+            var results = [String]()
+            var verified = 0
+            for name in Set(groupNames).sorted() {
+                let matches = groups.filter { $0.attributes.name == name }
+                guard matches.count == 1, let group = matches.first else { results.append("\(name) · 名称不唯一或已移除"); continue }
+                let label = "\(name) · \(group.id)"
+                switch await AppStoreConnectAPIService.associated(groupID: group.id, buildID: buildID, token: token) {
+                case .unknown:
+                    results.append(label + " · 关系未知，未发送")
+                    continue
+                case .absent: break
+                case .present:
+                    results.append(label + " · 已有关联，未确认可用性")
+                    verified += 1
+                    continue
+                }
+                guard group.attributes.publicLinkEnabled == false, group.attributes.autoNotifyEnabled == false, group.attributes.hasAccessToAllBuilds == false else {
+                    results.append(label + " · 无法排除公开链接、自动通知或自动分组")
+                    continue
+                }
+                let kind = group.attributes.isInternalGroup ? "内部" : "外部"
+                guard let permit = authorize("关联测试组", recordID: nil, target: credentials.issuerID + buildID + group.id,
+                                             body: "\(credentials.issuerID) · \(appID) · \(buildID)\n\(kind) · \(label)\n公开链接、自动通知、全量分组均已关闭") else {
+                    results.append(label + " · 未批准或待核对")
+                    continue
+                }
+                let response = await AppStoreConnectAPIService.associate(group, appID: appID, buildID: buildID, token: token)
+                guard response.sent else {
+                    if let index = deliveryState.attempts.firstIndex(where: { $0.id == permit }) {
+                        deliveryState.attempts[index].rejected = true
+                        persist(immediately: true)
+                    }
+                    results.append(label + " · 审批后条件变化或查询失败，未提交，请重新核对")
+                    continue
+                }
+                let ok = response.linked
+                deliveryState.recordGroupResponse(id: permit, code: response.code, membership: ok)
+                persist(immediately: true)
+                if deliveryState.attempts.contains(where: { $0.id == permit && $0.rejected == true }) {
+                    results.append(label + " · 请求明确被拒，请核对权限后重新审批")
+                    continue
+                }
+                if ok { verified += 1 }
+                results.append(label + (ok ? " · 已关联，未确认可用性" : " · 待核对"))
+            }
+            return (verified > 0 && verified == results.count, results.joined(separator: "\n"))
+        } catch { return (false, error.localizedDescription) }
     }
 
     func cockpitSubmitExternalReview(
         buildID: String,
+        appLabel: String = "",
+        bundleID: String = "",
+        version: String = "",
+        buildNumber: String = "",
         credentials: ASCCredentials
     ) async -> (Bool, String) {
+        let summary = Self.formatCockpitApprovalSummary(
+            appLabel: appLabel,
+            bundleID: bundleID,
+            version: version,
+            buildNumber: buildNumber,
+            buildID: buildID,
+            detail: "确认提交该构建至 TestFlight 外部测试审核。"
+        )
+        guard let permit = authorize("提交外部审核", recordID: nil, target: credentials.issuerID + buildID,
+                                     body: summary) else { return (false, "未获批准") }
         let res = await AppStoreConnectAPIService.submitBuildForExternalBetaReview(
             buildID: buildID,
             credentials: credentials
         )
+        completeAttempt(permit, success: res.succeeded)
         activityCenter.record(
             category: .distribution,
             status: res.succeeded ? .succeeded : .failed,

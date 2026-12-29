@@ -319,15 +319,15 @@ struct BuildWorkbenchView: View {
                             }
                         }
 
-                        if git.behindCount > 0 {
+                        Group {
                             HStack(spacing: 8) {
                                 Text(git.hasUncommittedChanges
                                      ? "存在本地未提交修改，请先提交或暂存后再拉取远端最新代码。"
-                                     : "建议先拉取远端最新代码后再开始打包。")
+                                     : "拉取将先抓取上游，再确认快进。")
                                     .font(AppFont.captionRegular)
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                if !git.hasUncommittedChanges && !git.hasOngoingGitOperation {
+                                Group {
                                     Button {
                                         Task { _ = await store.pullLatestGit(for: project.id) }
                                     } label: {
@@ -460,7 +460,9 @@ struct BuildWorkbenchView: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 6)
-                        if let action = item.quickAction {
+                        if item.id == "build-input" {
+                            BuildInputRepair(store: store, project: project)
+                        } else if let action = item.quickAction {
                             Button(quickActionTitle(action)) {
                                 store.performQuickAction(action, for: project.id)
                             }
@@ -1128,7 +1130,7 @@ struct BuildWorkbenchView: View {
         let isLocalOnly = activeDist == nil
 
         let sectionTitle = "分发与通知（可选）"
-        let sectionSubtitle = "默认仅本地打包，按需单选云端上传并联动群机器人或邮件通知"
+        let sectionSubtitle = "构建仅保存本地产物。上传与通知需要在历史中分别审批。"
 
         return SurfaceCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
@@ -1238,7 +1240,7 @@ struct BuildWorkbenchView: View {
                             }
                             .buttonStyle(.plain)
                             .opacity(selectable ? 1.0 : 0.72)
-                            .help(profile.configurationWarning ?? "打包完成后自动上传至 \(profile.name)")
+                            .help(profile.configurationWarning ?? "保存为分发偏好，另行审批后上传至 \(profile.name)")
                         }
                     }
 
@@ -1247,9 +1249,9 @@ struct BuildWorkbenchView: View {
                         HStack(spacing: 8) {
                             Text(compatibleProfiles.isEmpty
                                  ? (packType == .testFlight
-                                    ? "未配置 TestFlight 上传通道，无法自动上传（不影响本地打 App Store 包）。"
-                                    : "未配置蒲公英 / fir.im 等分发项，无法自动上传（不影响本地打 \(packType.shortTitle) 包）。")
-                                 : "已添加的兼容分发项参数尚未完善，完善保存后即可启用自动上传。")
+                                    ? "未配置 TestFlight 上传通道，暂不可上传（不影响本地打 App Store 包）。"
+                                    : "未配置蒲公英 / fir.im 等分发项，暂不可上传（不影响本地打 \(packType.shortTitle) 包）。")
+                                 : "已添加的兼容分发项参数尚未完善，完善后可申请上传。")
                                 .font(AppFont.captionRegular)
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -1327,7 +1329,7 @@ struct BuildWorkbenchView: View {
                                     .buttonStyle(.plain)
                                     .disabled(!interactive)
                                     .opacity(interactive ? 1.0 : 0.5)
-                                    .help(notifyAvailable ? (bot.isConfigured ? "上传完成后自动通知「\(bot.name)」" : "请先完善该机器人 Webhook URL") : "请先在上方选择云端分发渠道后再启用群机器人通知")
+                                    .help(notifyAvailable ? (bot.isConfigured ? "上传后单独审批通知「\(bot.name)」" : "请先完善该机器人 Webhook URL") : "请先在上方选择云端分发渠道后再启用群机器人通知")
                                 }
                             }
                         }
@@ -1477,7 +1479,7 @@ struct BuildWorkbenchView: View {
                                 .buttonStyle(.plain)
                                 .disabled(!interactive)
                                 .opacity(interactive ? 1.0 : 0.65)
-                                .help(cfg.configurationWarning ?? "打包完成后自动上传 .dSYM 至「\(cfg.name)」(\(cfg.scopeSummary))")
+                                .help(cfg.configurationWarning ?? "单独审批后上传 .dSYM 至「\(cfg.name)」(\(cfg.scopeSummary))")
                             }
                         }
                     } else if otherAppDSYMCount > 0 {
@@ -1503,7 +1505,7 @@ struct BuildWorkbenchView: View {
                             .fixedSize()
                         }
                     } else if unconfiguredDetectedSDKs.isEmpty {
-                        Text("尚未配置 Bugly / Firebase / Sentry / 友盟 U-APM 符号表通道；按 Bundle ID 独立配置后，打包完成即可安全上传。")
+                        Text("尚未配置 Bugly / Firebase / Sentry / 友盟 U-APM 符号表通道；按 Bundle ID 独立配置后，在历史中单独审批上传。")
                             .font(AppFont.captionRegular)
                             .foregroundStyle(.secondary)
                     }
@@ -1768,7 +1770,7 @@ struct BuildWorkbenchView: View {
                                 }
 
                                 Button {
-                                    store.exportIPA(at: ipaPath)
+                                    store.exportIPA(at: ipaPath, record: rec)
                                 } label: {
                                     Label("导出 IPA", systemImage: "square.and.arrow.up")
                                         .font(AppFont.caption)
@@ -1778,7 +1780,7 @@ struct BuildWorkbenchView: View {
 
                                 if let dsym = rec.dsymZipPath, store.fileAvailability.exists(atPath: dsym) {
                                     Button {
-                                        store.exportDSYM(at: dsym)
+                                        store.exportDSYM(at: dsym, record: rec)
                                     } label: {
                                         Label("导出 dSYM", systemImage: "doc.zipper")
                                             .font(AppFont.caption)
@@ -1916,11 +1918,11 @@ struct BuildWorkbenchView: View {
                                     projectName: project.displayTitle,
                                     techStack: scan?.dependencyStatus.techStack ?? .nativeIOS,
                                     stage: store.currentBuildStage,
-                                    errorSummary: err,
+                                    errorSummary: store.sanitizeLogTextForDisplay(err),
                                     diagnostics: structured,
-                                    logTail: store.logStore.lines.suffix(60).map(\.text)
+                                    logTail: store.logStore.lines.suffix(60).map { store.sanitizeLogTextForDisplay($0.text) }
                                 )
-                                ClipboardHelper.copy(bundle)
+                                ClipboardHelper.copy(store.sanitizeLogTextForDisplay(bundle))
                                 store.showToast("已复制脱敏 AI 排障上下文，可直接粘贴给 AI 助手定位")
                             } label: {
                                 Label("一键复制 AI 脱敏排障包", systemImage: "sparkles.rectangle.stack")
@@ -2056,20 +2058,8 @@ struct BuildWorkbenchView: View {
         }()
 
         let stageLabel: String = {
-            if stage == .distribute {
-                if let active = store.effectiveSelectedDistribution(for: project) {
-                    return active.platform == .testFlight ? "上传 TF" : "云端分发"
-                }
-                return "本地归档"
-            }
-            if stage == .notify {
-                let hasBots = !store.effectiveSelectedBots(for: project).isEmpty
-                let hasEmails = !store.effectiveSelectedEmails(for: project).isEmpty
-                if hasBots && hasEmails { return "群+邮件" }
-                if hasBots { return "群通知" }
-                if hasEmails { return "邮件通知" }
-                return "无通知"
-            }
+            if stage == .distribute { return "本地归档" }
+            if stage == .notify { return "不通知" }
             return stage.title
         }()
 
@@ -2149,7 +2139,9 @@ struct BuildWorkbenchView: View {
                                 Text(item.title)
                                     .font(AppFont.bodySemibold)
                                 Spacer()
-                                if let action = item.quickAction {
+                                if item.id == "build-input" {
+                                    BuildInputRepair(store: store, project: project)
+                                } else if let action = item.quickAction {
                                     Button(quickActionTitle(action)) {
                                         store.performQuickAction(action, for: project.id)
                                     }
@@ -2301,7 +2293,7 @@ private struct BuildLogConsole: View {
 
                         HStack(spacing: 4) {
                             logHeaderIconButton(icon: "doc.on.doc", help: "复制完整构建日志", disabled: !isBuildContextForCurrentProject || store.logStore.lines.isEmpty) {
-                                ClipboardHelper.copy(store.logStore.joinedPlainText())
+                                ClipboardHelper.copy(store.sanitizeLogTextForDisplay(store.logStore.joinedPlainText()))
                                 store.showToast("已复制完整构建日志")
                             }
                             logHeaderIconButton(icon: "square.and.arrow.down", help: "导出构建日志为文件", disabled: !isBuildContextForCurrentProject || store.logStore.lines.isEmpty) {
@@ -2388,7 +2380,7 @@ private struct BuildLogConsole: View {
                                 Image(systemName: "terminal")
                                     .font(.system(size: 26))
                                     .foregroundStyle(.tertiary)
-                                Text("点击「开始打包」后，此处将实时输出编译、签名、分发与通知日志")
+                                Text("点击「开始打包」后，此处将实时输出编译、签名和导出日志")
                                     .font(AppFont.secondary)
                                     .foregroundStyle(.secondary)
                             }
@@ -2459,5 +2451,48 @@ private struct BuildLogConsole: View {
         .disabled(disabled)
         .accessibilityLabel(help)
         .help(help)
+    }
+}
+
+
+/// 在原问题行编辑临时值，取消、工程切换或预检失效均不覆盖当前设置。
+private struct BuildInputRepair: View {
+    let store: AppStore
+    let project: IOSProjectRecord
+    @State private var snapshot: IOSProjectRecord?
+    @State private var arguments = ""
+    @State private var increment = BuildIncrementStrategy.none
+    @State private var message = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        Button("编辑高级参数") {
+            arguments = project.extraXcodebuildArgs
+            increment = project.buildIncrementStrategy
+            message = ""
+            snapshot = project
+        }
+        .popover(item: $snapshot) { original in
+            VStack(alignment: .leading, spacing: 12) {
+                Text(original.displayTitle).font(.headline)
+                TextField("额外编译参数", text: $arguments).focused($focused)
+                Picker("Build 策略", selection: $increment) {
+                    ForEach(BuildIncrementStrategy.allCases) { Text($0.title).tag($0) }
+                }
+                if !message.isEmpty { Text(message).foregroundStyle(.red) }
+                HStack {
+                    Button("取消") { snapshot = nil }.keyboardShortcut(.cancelAction)
+                    Spacer()
+                    Button("保存并复验") {
+                        do {
+                            try store.repairBuildInput(original, arguments: arguments, increment: increment)
+                            snapshot = nil
+                        } catch { message = error.localizedDescription }
+                    }
+                }
+            }.padding().frame(width: 400).onAppear { focused = true }
+            .environment(\.colorScheme, store.resolvedColorScheme)
+            .preferredColorScheme(store.resolvedColorScheme)
+        }
     }
 }

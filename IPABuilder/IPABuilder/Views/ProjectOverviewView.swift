@@ -885,7 +885,7 @@ struct ProjectOverviewView: View {
                         .controlSize(.small)
                         .disabled(store.isOperatingGit)
 
-                        if scan.gitInfo.behindCount > 0 {
+                        Group {
                             Button {
                                 Task { _ = await store.pullLatestGit(for: project.id) }
                             } label: {
@@ -894,18 +894,21 @@ struct ProjectOverviewView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                            .disabled(store.isOperatingGit || scan.gitInfo.hasUncommittedChanges)
+                            .disabled(store.isOperatingGit)
                             .help(scan.gitInfo.hasUncommittedChanges ? "工作区有未提交修改，请先提交或暂存后再拉取" : "安全快进拉取远端最新代码")
                         }
 
                         if !scan.gitInfo.recentCommits.isEmpty {
                             Button("生成日志") {
-                                store.changelogDraft = scan.gitInfo.recentCommits.prefix(5).joined(separator: "\n")
-                                store.navigate(to: .build)
-                                store.showToast("已将最近 5 条提交填入打包更新日志")
+                                Task {
+                                    await store.generateSmartChangelog(for: project.id)
+                                    store.navigate(to: .build, projectID: project.id)
+                                }
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .disabled(store.isGeneratingChangelog)
+                            .help("按真实提交范围对比生成更新说明，覆盖已有草稿前需确认")
                         }
                     }
                     .fixedSize()

@@ -195,13 +195,13 @@ nonisolated enum ManagedArtifactExport {
     ///   - source: 应用保存的原件。
     ///   - destination: 已由保存面板确认的路径。
     /// - Throws: 原件无效、目标是目录或复制与原子替换失败。
-    static func copy(from source: URL, to destination: URL) throws {
+    static func copy(from source: URL, to destination: URL, expected: String? = nil) throws {
         let fm = FileManager.default
         let size = try BuildArtifactValidator.size(of: source)
         guard source.resolvingSymlinksInPath() != destination.resolvingSymlinksInPath() else { return }
         let directory = destination.deletingLastPathComponent()
         do {
-            try copyAndReplace(source, size: size, destination: destination, directory: directory)
+            try copyAndReplace(source, size: size, destination: destination, directory: directory, expected: expected)
         } catch {
             var isDirectory: ObjCBool = false
             guard fm.fileExists(atPath: directory.path, isDirectory: &isDirectory), isDirectory.boolValue else {
@@ -218,12 +218,15 @@ nonisolated enum ManagedArtifactExport {
     ///   - destination: 用户选定的保存路径。
     ///   - directory: 保存路径的父目录。
     /// - Throws: 暂存、校验或替换失败时的错误。
-    private static func copyAndReplace(_ source: URL, size: Int64, destination: URL, directory: URL) throws {
+    private static func copyAndReplace(_ source: URL, size: Int64, destination: URL, directory: URL, expected: String?) throws {
         let fm = FileManager.default
         let temporary = directory.appendingPathComponent(".\(UUID().uuidString).partial")
         defer { try? fm.removeItem(at: temporary) }
         try fm.copyItem(at: source, to: temporary)
         guard try BuildArtifactValidator.size(of: temporary) == size else { throw ArtifactValidationError.malformed }
+        if let expected, try RepositorySession.digest(temporary.path, excludeGit: false) != expected {
+            throw RepositoryIssue("产物已替换，目标文件未改动")
+        }
         if fm.fileExists(atPath: destination.path) {
             let attributes = try destination.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard attributes.isRegularFile == true, attributes.isSymbolicLink != true else { throw ArtifactValidationError.malformed }
@@ -231,5 +234,39 @@ nonisolated enum ManagedArtifactExport {
         } else {
             try fm.moveItem(at: temporary, to: destination)
         }
+    }
+}
+
+
+/// 上传使用私有只读副本，校验原件摘要时保留其原始权限，之后单独绑定副本摘要。
+nonisolated struct FrozenDeliveryFile: Sendable {
+    let url: URL
+    let digest: String
+
+    /// - Parameters:
+    ///   - source: 历史记录所指文件。
+    ///   - destination: 本次尝试独占的副本路径。
+    ///   - expected: 产物生成时的摘要，旧记录没有该字段。
+    /// - Throws: 来源失配、链接或目录已存在时停止。
+    init(source: String, destination: URL, expected: String?) throws {
+        let fm = FileManager.default
+        let original = URL(fileURLWithPath: source)
+        guard try fm.attributesOfItem(atPath: source)[.type] as? FileAttributeType == .typeRegular else {
+            throw RepositoryIssue("产物类型无效")
+        }
+        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try fm.copyItem(at: original, to: destination)
+        guard try fm.attributesOfItem(atPath: destination.path)[.type] as? FileAttributeType == .typeRegular else { throw RepositoryIssue("副本不是普通文件") }
+        let captured = try RepositorySession.digest(destination.path, excludeGit: false)
+        guard expected == nil || expected == captured, try RepositorySession.digest(source, excludeGit: false) == captured else {
+            throw RepositoryIssue("原件已替换或复制期间发生变化")
+        }
+        try fm.setAttributes([.posixPermissions: 0o400], ofItemAtPath: destination.path)
+        url = destination
+        digest = try RepositorySession.digest(destination.path, excludeGit: false)
+    }
+
+    func unchanged() async -> Bool {
+        await Task.detached(priority: .utility) { (try? RepositorySession.digest(url.path, excludeGit: false)) == digest }.value
     }
 }

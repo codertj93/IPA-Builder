@@ -98,6 +98,10 @@ nonisolated struct DistributionProfile: Identifiable, Codable, Sendable, Hashabl
     var platform: DistributionPlatform
     var isEnabled: Bool = true
 
+    /// 与可轮换的鉴权材料分开，使用平台公开账号和目标应用编号。
+    var deliveryAccount = ""
+    var deliveryApplication = ""
+
     // 蒲公英配置
     var pgyerAPIKey: String = ""
     var pgyerInstallType: PgyerInstallType = .publicInstall
@@ -136,7 +140,7 @@ nonisolated struct DistributionProfile: Identifiable, Codable, Sendable, Hashabl
     var customDownloadURLJSONKey: String = "url"
 
     enum CodingKeys: String, CodingKey {
-        case id, name, platform, isEnabled
+        case id, name, platform, isEnabled, deliveryAccount, deliveryApplication
         case pgyerAPIKey, pgyerInstallType, pgyerPassword
         case firAPIToken
         case ascKeyID, ascIssuerID, ascP8FilePath
@@ -215,6 +219,8 @@ nonisolated struct DistributionProfile: Identifiable, Codable, Sendable, Hashabl
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         platform = try c.decodeIfPresent(DistributionPlatform.self, forKey: .platform) ?? .pgyer
         isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        deliveryAccount = try c.decodeIfPresent(String.self, forKey: .deliveryAccount) ?? ""
+        deliveryApplication = try c.decodeIfPresent(String.self, forKey: .deliveryApplication) ?? ""
         pgyerAPIKey = try c.decodeIfPresent(String.self, forKey: .pgyerAPIKey) ?? ""
         pgyerInstallType = try c.decodeIfPresent(PgyerInstallType.self, forKey: .pgyerInstallType) ?? .publicInstall
         pgyerPassword = try c.decodeIfPresent(String.self, forKey: .pgyerPassword) ?? ""
@@ -295,15 +301,60 @@ nonisolated struct DistributionProfile: Identifiable, Codable, Sendable, Hashabl
             }
             return nil
         case .customHTTP:
-            let trimmed = customUploadURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let url = URL(string: trimmed),
-                  let scheme = url.scheme?.lowercased(),
-                  (scheme == "http" || scheme == "https"),
-                  url.host != nil else {
-                return "请输入有效的 http(s) 上传地址"
-            }
-            return nil
+            return Self.validateCustomUploadURL(customUploadURL)
         }
+    }
+
+    /// 严格校验自定义上传地址：仅允许 http/https，严禁 URL 内嵌 userinfo、敏感凭据查询参数（含连字符/下划线形式）或 fragment 凭据。
+    static func validateCustomUploadURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host, !host.isEmpty else {
+            return "请输入有效的 http(s) 上传地址"
+        }
+        if comps.user != nil || comps.password != nil {
+            return "自定义上传地址禁止内嵌账号、密码或令牌，请改用鉴权请求头"
+        }
+        let sensitiveQueryKeys: Set<String> = [
+            "token", "access_token", "refresh_token", "id_token", "api_key", "apikey",
+            "key", "secret", "client_secret", "signing_secret", "private_key",
+            "password", "passwd", "pwd", "auth", "authorization", "sig", "signature", "credential", "session_id"
+        ]
+        func isSensitiveParamName(_ rawName: String) -> Bool {
+            let normalized = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: "-", with: "_")
+            guard !normalized.isEmpty else { return false }
+            return sensitiveQueryKeys.contains(normalized)
+                || normalized.hasSuffix("_token")
+                || normalized.hasSuffix("_key")
+                || normalized.hasSuffix("_secret")
+                || normalized.hasSuffix("_password")
+                || normalized.hasSuffix("_passwd")
+                || normalized.hasSuffix("_pwd")
+                || normalized.hasSuffix("_auth")
+                || normalized.hasSuffix("_signature")
+        }
+        if let items = comps.queryItems,
+           items.contains(where: { isSensitiveParamName($0.name) }) {
+            return "自定义上传地址查询参数禁止携带令牌或密钥，请改用鉴权请求头"
+        }
+        if let fragment = comps.fragment, !fragment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let pairs = fragment.split { $0 == "&" || $0 == ";" }
+            for pair in pairs {
+                let parts = pair.split(separator: "=", maxSplits: 1).map(String.init)
+                if parts.count == 2 && isSensitiveParamName(parts[0]) {
+                    return "自定义上传地址片段（#）禁止携带令牌或密钥，请改用鉴权请求头"
+                }
+            }
+            let lowerFrag = fragment.lowercased()
+            if lowerFrag.contains("bearer ") || lowerFrag.contains("basic ") || lowerFrag.contains("token=") || lowerFrag.contains("secret=") {
+                return "自定义上传地址片段（#）禁止携带令牌或密钥，请改用鉴权请求头"
+            }
+        }
+        return nil
     }
 
     var isConfigured: Bool {
@@ -376,6 +427,10 @@ nonisolated struct BotConfig: Identifiable, Codable, Sendable, Hashable {
     var mentionMobiles: String = ""
     var customTitleTemplate: String = "📦 {appName} iOS 新版本已打包"
     var customBodyTemplate: String = BotConfig.defaultBodyTemplate
+    /// 脱敏展示用主机名（仅含主机，不含路径/查询令牌），用于本地配置无明文展示
+    var webhookDisplayHost: String? = nil
+    /// 团队导出包或脱敏状态标志：指示真实 Webhook 需重新配置
+    var requiresWebhookReconfiguration: Bool? = nil
 
     static let defaultBodyTemplate: String = """
     **应用版本**：v{version} (Build {build})
@@ -396,7 +451,9 @@ nonisolated struct BotConfig: Identifiable, Codable, Sendable, Hashable {
         mentionAll: Bool = false,
         mentionMobiles: String = "",
         customTitleTemplate: String = "📦 {appName} iOS 新版本已打包",
-        customBodyTemplate: String = BotConfig.defaultBodyTemplate
+        customBodyTemplate: String = BotConfig.defaultBodyTemplate,
+        webhookDisplayHost: String? = nil,
+        requiresWebhookReconfiguration: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -408,6 +465,8 @@ nonisolated struct BotConfig: Identifiable, Codable, Sendable, Hashable {
         self.mentionMobiles = mentionMobiles
         self.customTitleTemplate = customTitleTemplate
         self.customBodyTemplate = customBodyTemplate
+        self.webhookDisplayHost = webhookDisplayHost
+        self.requiresWebhookReconfiguration = requiresWebhookReconfiguration
     }
 
     init(from decoder: Decoder) throws {
@@ -422,6 +481,8 @@ nonisolated struct BotConfig: Identifiable, Codable, Sendable, Hashable {
         mentionMobiles = try c.decodeIfPresent(String.self, forKey: .mentionMobiles) ?? ""
         customTitleTemplate = try c.decodeIfPresent(String.self, forKey: .customTitleTemplate) ?? "📦 {appName} iOS 新版本已打包"
         customBodyTemplate = try c.decodeIfPresent(String.self, forKey: .customBodyTemplate) ?? Self.defaultBodyTemplate
+        webhookDisplayHost = try c.decodeIfPresent(String.self, forKey: .webhookDisplayHost)
+        requiresWebhookReconfiguration = try c.decodeIfPresent(Bool.self, forKey: .requiresWebhookReconfiguration)
     }
 
     var isConfigured: Bool {

@@ -236,11 +236,11 @@ nonisolated enum S3OTADistributionService {
 
         do {
             onLog(.info, "☁️ [私有云 OTA] 正在流式上传 IPA (\(ipaSizeText)) 至 \(profile.s3Provider.title)...")
-            try await putFileStream(filePath: ipaPath, objectKey: ipaKey, contentType: "application/octet-stream", profile: profile)
+            try await putFileStream(filePath: ipaPath, objectKey: ipaKey, stageLabel: "IPA", contentType: "application/octet-stream", profile: profile)
 
             onLog(.info, "📄 [私有云 OTA] 正在生成并上传 manifest.plist...")
             let manifestXML = generateManifestPlist(ipaHTTPSURL: ipaPublicURL, bundleID: bundleID, version: version, appName: appName)
-            try await putData(Data(manifestXML.utf8), objectKey: manifestKey, contentType: "application/xml; charset=utf-8", profile: profile)
+            try await putData(Data(manifestXML.utf8), objectKey: manifestKey, stageLabel: "manifest.plist", contentType: "application/xml; charset=utf-8", profile: profile)
 
             onLog(.info, "🌐 [私有云 OTA] 正在生成并上传移动端扫码安装页 index.html...")
             let landingHTML = generateInstallLandingHTML(
@@ -252,7 +252,7 @@ nonisolated enum S3OTADistributionService {
                 manifestHTTPSURL: manifestPublicURL,
                 ipaSizeText: ipaSizeText
             )
-            try await putData(Data(landingHTML.utf8), objectKey: indexKey, contentType: "text/html; charset=utf-8", profile: profile)
+            try await putData(Data(landingHTML.utf8), objectKey: indexKey, stageLabel: "安装页", contentType: "text/html; charset=utf-8", profile: profile)
 
             // HTTPS 可达性前置自检（防止私有桶未开放公网读权限导致发出死链二维码）
             if let checkURL = URL(string: manifestPublicURL) {
@@ -276,17 +276,73 @@ nonisolated enum S3OTADistributionService {
                 downloadURL: indexPublicURL,
                 message: "已上传至 \(profile.s3Provider.title)"
             )
+        } catch let s3Err as S3OTAError {
+            return DistributionOutcome(profileName: profile.name, platform: .s3OTA, succeeded: false, message: s3Err.safeSummary)
         } catch {
-            return DistributionOutcome(profileName: profile.name, platform: .s3OTA, succeeded: false, message: error.localizedDescription)
+            let code = (error as NSError).code
+            return DistributionOutcome(profileName: profile.name, platform: .s3OTA, succeeded: false, message: "私有云 OTA 网络异常（错误码 \(code)），请检查 Endpoint 与网络连接")
         }
+    }
+
+    private struct S3OTAError: Error {
+        let safeSummary: String
+    }
+
+    /// 严格白名单的常见 S3/OSS/COS/R2 错误代码，绝不回显任意服务端正文或 `<Message>` 原文。
+    private static let whitelistedErrorCodes: Set<String> = [
+        "AccessDenied", "AccountProblem", "AuthorizationHeaderMalformed",
+        "BadDigest", "BucketAlreadyExists", "BucketNotEmpty",
+        "CredentialsNotSupported", "EntityTooLarge", "EntityTooSmall",
+        "ExpiredToken", "IncompleteBody", "InternalError",
+        "InvalidAccessKeyId", "InvalidArgument", "InvalidBucketName",
+        "InvalidDigest", "InvalidPart", "InvalidPolicyDocument",
+        "InvalidRequest", "InvalidSecurity", "InvalidToken",
+        "KeyTooLongError", "MalformedXML", "MethodNotAllowed",
+        "MissingContentLength", "NoSuchBucket", "NoSuchKey",
+        "NoSuchUpload", "NotImplemented", "PreconditionFailed",
+        "RequestTimeTooSkewed", "RequestTimeout", "ServiceUnavailable",
+        "SignatureDoesNotMatch", "SlowDown", "TemporaryRedirect"
+    ]
+
+    private static func makeLocalCorrelationID() -> String {
+        "LOC-\(UUID().uuidString.prefix(8))"
+    }
+
+    /// 构造严格白名单的 S3 OTA 失败摘要：仅保留阶段名、HTTP 状态码、白名单 `<Code>` 与本地生成关联编号，
+    /// 彻底禁止回显任何服务端原始响应体或服务端请求编号头（防止短密码或已轮换凭据借请求编号穿透落盘）。
+    static func safeErrorSummary(
+        stage: String,
+        statusCode: Int,
+        headers: [AnyHashable: Any],
+        data: Data,
+        correlationID: String? = nil
+    ) -> String {
+        _ = headers
+        var parts = ["私有云 OTA 上传 \(stage) 失败"]
+        if statusCode > 0 { parts.append("HTTP \(statusCode)") }
+
+        if let xmlText = String(data: data, encoding: .utf8),
+           let codeRange = xmlText.range(of: #"<Code>([A-Za-z0-9_-]{3,48})</Code>"#, options: .regularExpression) {
+            let matched = String(xmlText[codeRange])
+                .replacingOccurrences(of: "<Code>", with: "")
+                .replacingOccurrences(of: "</Code>", with: "")
+            if whitelistedErrorCodes.contains(matched) {
+                parts.append("错误类别 \(matched)")
+            }
+        }
+
+        let localID = correlationID ?? makeLocalCorrelationID()
+        parts.append("本地编号 \(localID)")
+        return parts.joined(separator: " · ")
     }
 
     private static func buildUploadURL(profile: DistributionProfile, objectKey: String) throws -> URL {
         let ep = profile.s3Endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let epURL = URL(string: ep), let host = epURL.host else {
-            throw NSError(domain: "S3OTA", code: -1, userInfo: [NSLocalizedDescriptionKey: "Endpoint URL 无效"])
+            throw S3OTAError(safeSummary: "私有云 OTA Endpoint URL 无效")
         }
         let scheme = epURL.scheme ?? "https"
+        let portSuffix = epURL.port.map { ":\($0)" } ?? ""
         let bucket = profile.s3Bucket.trimmingCharacters(in: .whitespacesAndNewlines)
         let encodedKey = objectKey.split(separator: "/").map {
             String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0)
@@ -294,17 +350,17 @@ nonisolated enum S3OTADistributionService {
 
         let urlStr: String
         if profile.s3UsePathStyle || profile.s3Provider == .customMinIO {
-            urlStr = "\(scheme)://\(host)/\(bucket)/\(encodedKey)"
+            urlStr = "\(scheme)://\(host)\(portSuffix)/\(bucket)/\(encodedKey)"
         } else {
-            urlStr = "\(scheme)://\(bucket).\(host)/\(encodedKey)"
+            urlStr = "\(scheme)://\(bucket).\(host)\(portSuffix)/\(encodedKey)"
         }
         guard let url = URL(string: urlStr) else {
-            throw NSError(domain: "S3OTA", code: -2, userInfo: [NSLocalizedDescriptionKey: "无法构建上传对象 URL"])
+            throw S3OTAError(safeSummary: "无法构建私有云 OTA 上传对象 URL")
         }
         return url
     }
 
-    private static func putFileStream(filePath: String, objectKey: String, contentType: String, profile: DistributionProfile) async throws {
+    private static func putFileStream(filePath: String, objectKey: String, stageLabel: String, contentType: String, profile: DistributionProfile) async throws {
         let url = try buildUploadURL(profile: profile, objectKey: objectKey)
         let region = profile.s3Region.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? profile.s3Provider.defaultRegion
@@ -323,14 +379,19 @@ nonisolated enum S3OTADistributionService {
         req.timeoutInterval = 600
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let (data, resp) = try await BusinessNetwork.session.upload(for: req, fromFile: URL(fileURLWithPath: filePath))
-        let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        let httpResp = resp as? HTTPURLResponse
+        let status = httpResp?.statusCode ?? -1
         guard (200...299).contains(status) else {
-            let body = String(data: data, encoding: .utf8) ?? ""
-            throw NSError(domain: "S3OTA", code: status, userInfo: [NSLocalizedDescriptionKey: "上传 \(objectKey) 失败 (HTTP \(status)): \(body.prefix(180))"])
+            throw S3OTAError(safeSummary: safeErrorSummary(
+                stage: stageLabel,
+                statusCode: status,
+                headers: httpResp?.allHeaderFields ?? [:],
+                data: data
+            ))
         }
     }
 
-    private static func putData(_ data: Data, objectKey: String, contentType: String, profile: DistributionProfile) async throws {
+    private static func putData(_ data: Data, objectKey: String, stageLabel: String, contentType: String, profile: DistributionProfile) async throws {
         let url = try buildUploadURL(profile: profile, objectKey: objectKey)
         let region = profile.s3Region.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? profile.s3Provider.defaultRegion
@@ -351,10 +412,15 @@ nonisolated enum S3OTADistributionService {
         req.timeoutInterval = 60
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let (respData, resp) = try await BusinessNetwork.session.data(for: req)
-        let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        let httpResp = resp as? HTTPURLResponse
+        let status = httpResp?.statusCode ?? -1
         guard (200...299).contains(status) else {
-            let body = String(data: respData, encoding: .utf8) ?? ""
-            throw NSError(domain: "S3OTA", code: status, userInfo: [NSLocalizedDescriptionKey: "上传 \(objectKey) 失败 (HTTP \(status)): \(body.prefix(180))"])
+            throw S3OTAError(safeSummary: safeErrorSummary(
+                stage: stageLabel,
+                statusCode: status,
+                headers: httpResp?.allHeaderFields ?? [:],
+                data: respData
+            ))
         }
     }
 

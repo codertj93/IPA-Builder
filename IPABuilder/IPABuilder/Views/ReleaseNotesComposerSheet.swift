@@ -11,6 +11,7 @@ struct ReleaseNotesComposerSheet: View {
     @State private var selectedAudience: ReleaseNotesAudience = .teamQA
     @State private var bundle: GeneratedReleaseNotesBundle? = nil
     @State private var editableText: String = ""
+    @State private var editedByAudience: [ReleaseNotesAudience: String] = [:]
     @State private var isLoading: Bool = true
 
     var body: some View {
@@ -52,8 +53,11 @@ struct ReleaseNotesComposerSheet: View {
                 ForEach(ReleaseNotesAudience.allCases) { audience in
                     let active = selectedAudience == audience
                     Button {
+                        editedByAudience[selectedAudience] = editableText
                         selectedAudience = audience
-                        if let bundle {
+                        if let cached = editedByAudience[audience] {
+                            editableText = cached
+                        } else if let bundle {
                             editableText = bundle.text(for: audience)
                         }
                     } label: {
@@ -97,7 +101,9 @@ struct ReleaseNotesComposerSheet: View {
                 } else {
                     ZStack(alignment: .topLeading) {
                         if editableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Text("暂未提取到自上次打包以来的有效新提交，可直接在此编辑发版说明，或点击左下角「重新提取」...")
+                            Text(selectedAudience == .appStoreReview
+                                 ? "当前提交区间无面向用户的可感知变更，请核对后直接手写对外更新说明…"
+                                 : "暂未提取到自上次打包以来的有效新提交，可直接在此编辑发版说明，或点击左下角「重新提取」...")
                                 .font(AppFont.secondary)
                                 .foregroundStyle(.tertiary)
                                 .padding(.horizontal, 15)
@@ -105,6 +111,9 @@ struct ReleaseNotesComposerSheet: View {
                                 .allowsHitTesting(false)
                         }
                         TextEditor(text: $editableText)
+                            .onChange(of: editableText) { _, newValue in
+                                editedByAudience[selectedAudience] = newValue
+                            }
                             .font(AppFont.body)
                             .lineSpacing(3)
                             .padding(10)
@@ -147,7 +156,12 @@ struct ReleaseNotesComposerSheet: View {
                 .disabled(editableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 Button {
-                    store.changelogDraft = editableText
+                    let previous = store.effectiveChangelog(for: project.id)
+                    if !previous.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && previous != editableText {
+                        guard AppStore.review("覆盖工作台更新说明", "原稿\n\(previous)\n\n新稿\n\(editableText)"),
+                              store.effectiveChangelog(for: project.id) == previous else { return }
+                    }
+                    store.setChangelogDraft(editableText, for: project.id)
                     store.showToast("已将「\(selectedAudience.title)」填入本次更新说明")
                     dismiss()
                 } label: {
@@ -172,8 +186,21 @@ struct ReleaseNotesComposerSheet: View {
     private func reloadNotes() async {
         isLoading = true
         let generated = await store.generateSmartReleaseNotesBundle(for: project.id)
+        let incoming = generated.text(for: selectedAudience)
+        if let previous = editedByAudience[selectedAudience],
+           !previous.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           previous != bundle?.text(for: selectedAudience),
+           previous != incoming {
+            if !AppStore.review("覆盖已编辑的受众草稿", "当前编辑稿（\(selectedAudience.title)）\n\(previous)\n\n重新提取稿\n\(incoming)") {
+                bundle = generated
+                isLoading = false
+                return
+            }
+        }
         bundle = generated
-        editableText = generated.text(for: selectedAudience)
+        editedByAudience.removeAll()
+        editableText = incoming
+        editedByAudience[selectedAudience] = incoming
         isLoading = false
     }
 }

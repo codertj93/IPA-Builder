@@ -47,6 +47,12 @@ struct IPABuilderApp: App {
 
                 Button("导入 iOS 工程…") { store.presentAddProjectPanel() }
 
+                if store.repositoryImport != nil {
+                    Button("取消仓库导入并保留现场") { store.repositoryImport?.cancel() }
+                } else {
+                    Button("初始化 Git 仓库…") { store.prepareRepository(clone: false) }
+                    Button("克隆 Git 仓库…") { store.prepareRepository(clone: true) }
+                }
                 Button("体检本地 IPA 安装包...") {
                     store.presentOpenIPAPanel()
                 }

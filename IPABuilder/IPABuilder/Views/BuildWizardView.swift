@@ -241,7 +241,7 @@ struct BuildWizardView: View {
 
                 // 自动交付渠道一键选择（无需切回专家模式）
                 HStack(spacing: 10) {
-                    Text("构建后自动上传")
+                    Text("分发偏好（另行审批）")
                         .font(AppFont.caption)
                         .foregroundStyle(.secondary)
                     if compatibleProfiles.isEmpty {
@@ -286,20 +286,33 @@ struct BuildWizardView: View {
                     .disabled(store.isGeneratingChangelog)
 
                     Button {
+                        let original = store.effectiveChangelog(for: project.id)
+                        guard !original.isEmpty else {
+                            store.showToast("更新说明为空，请先手写或从 Git 提取记录后再润色", isError: true)
+                            return
+                        }
                         let formatted = BuildGovernanceService.formatReleaseNotes(
-                            rawChangelog: store.changelogDraft,
+                            rawChangelog: original,
                             audience: selectedAudience,
                             appName: project.displayTitle,
                             version: scan?.marketingVersion ?? "1.0.0",
                             buildNumber: scan?.buildNumber ?? "1"
                         )
-                        store.changelogDraft = formatted
+                        guard !formatted.isEmpty else {
+                            store.showToast("当前内容无面向「\(selectedAudience.title)」的有效变更，已保留原稿，请核对后手写", isError: true)
+                            return
+                        }
+                        guard formatted != original else { return }
+                        guard AppStore.review("润色并替换更新说明", "原稿\n\(original)\n\n润色稿（\(selectedAudience.title)）\n\(formatted)"),
+                              store.effectiveChangelog(for: project.id) == original else { return }
+                        store.setChangelogDraft(formatted, for: project.id)
                         store.showToast("已按「\(selectedAudience.title)」润色更新说明")
                     } label: {
                         Label("润色更新说明", systemImage: "wand.and.stars")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(store.changelogDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
 
                 TextEditor(text: $store.changelogDraft)

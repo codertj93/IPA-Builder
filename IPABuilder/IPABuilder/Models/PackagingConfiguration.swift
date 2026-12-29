@@ -61,16 +61,50 @@ nonisolated enum BuildArguments {
         }
         guard !escaped, quote == nil else { throw PackagingInputError.invalidArguments }
         if started { tokens.append(word) }
-        let managed: Set<String> = [
+        let managedOptions: Set<String> = [
             "-scheme", "-configuration", "-project", "-workspace", "-target", "-archivePath",
             "-derivedDataPath", "-destination", "-exportPath", "-exportOptionsPlist",
-            "-clonedSourcePackagesDirPath", "PRODUCT_BUNDLE_IDENTIFIER", "CURRENT_PROJECT_VERSION",
-            "MARKETING_VERSION", "DEVELOPMENT_TEAM", "CODE_SIGN_STYLE", "CODE_SIGN_IDENTITY",
-            "PROVISIONING_PROFILE", "PROVISIONING_PROFILE_SPECIFIER"
+            "-clonedSourcePackagesDirPath", "-xcconfig", "-sdk", "-toolchain",
+            "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration", "-resultBundlePath"
         ]
+        let managedSettings: Set<String> = [
+            "PRODUCT_BUNDLE_IDENTIFIER", "CURRENT_PROJECT_VERSION", "MARKETING_VERSION",
+            "DEVELOPMENT_TEAM", "CODE_SIGN_STYLE", "CODE_SIGN_IDENTITY",
+            "PROVISIONING_PROFILE", "PROVISIONING_PROFILE_SPECIFIER",
+            "CODE_SIGNING_ALLOWED", "CODE_SIGNING_REQUIRED", "CODE_SIGN_ENTITLEMENTS",
+            "ENABLE_USER_SCRIPT_SANDBOXING", "SYMROOT", "OBJROOT", "DSTROOT",
+            "SHARED_PRECOMPS_DIR", "CLANG_MODULE_CACHE_PATH", "SWIFT_MODULE_CACHE_PATH",
+            "OTHER_CODE_SIGN_FLAGS", "CODE_SIGN_INJECT_BASE_ENTITLEMENTS"
+        ]
+        let managedActions: Set<String> = [
+            "build", "build-for-testing", "analyze", "archive", "test",
+            "test-without-building", "installsrc", "install", "clean", "docbuild"
+        ]
+        var expectsOptionValue = false
         for token in tokens {
-            let name = String(token.prefix { $0 != "=" && $0 != "[" })
-            if managed.contains(name) { throw PackagingInputError.conflictingOption(name) }
+            if token.hasPrefix("-") {
+                let optionHead = String(token.prefix { $0 != "=" })
+                if managedOptions.contains(token) || managedOptions.contains(optionHead) {
+                    throw PackagingInputError.conflictingOption(token)
+                }
+                // 常见接受后续单值的非托管开关（如 -jobs 4 / -parallelizeTargets 无值）
+                expectsOptionValue = !token.contains("=") && ["-jobs", "-maximum-concurrent-test-device-destinations", "-parallel-testing-worker-count"].contains(token)
+                continue
+            }
+            if token.contains("=") {
+                expectsOptionValue = false
+                let rawKey = String(token.prefix { $0 != "=" })
+                let baseKey = String(rawKey.prefix { $0 != "[" }).uppercased()
+                if managedSettings.contains(baseKey) { throw PackagingInputError.conflictingOption(rawKey) }
+                continue
+            }
+            if expectsOptionValue {
+                expectsOptionValue = false
+                continue
+            }
+            if managedActions.contains(token.lowercased()) {
+                throw PackagingInputError.conflictingOption(token)
+            }
         }
         return tokens
     }
@@ -113,6 +147,7 @@ extension IOSProjectRecord {
         flutterDartDefineFile = preset.flutterDartDefineFile
         flutterObfuscate = preset.flutterObfuscate
         iconBadge = preset.iconBadge
+        if let policy = preset.derivedDataPolicy { derivedDataPolicy = policy }
         runUnitTestsBeforeBuild = preset.runUnitTestsBeforeBuild
     }
 }
@@ -128,7 +163,8 @@ nonisolated enum BuildRetryOption: Sendable, Hashable {
         case .increment: request.buildIncrementStrategy = .injectOnly
         case .scriptPermission: request.injectDisableUserScriptSandboxing = true
         case .packages: request.useIsolatedSPMCache = true
-        case .isolated: request.derivedDataPolicy = .persistentIsolated
+        case .isolated:
+            if request.derivedDataPolicy != .freshDelivery { request.derivedDataPolicy = .persistentIsolated }
         }
     }
 }

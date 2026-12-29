@@ -1,2 +1,2 @@
-b08f9f2c62143d5ad9e76e27acbf197526cb1eb1e0c4acaba76edd36b388667f  IPABuilder-v1.7.0-macOS.dmg
-b2d0fb5572f5a694ba08f5302d744bf1cddaa3d1d212fe8900bf221b4d602429  IPABuilder-v1.7.0-macOS.zip
+6e09bc41704e835f0e5c2df46466b985ed31e06c8deaa1317c87e8d5dc114afe  IPABuilder-v1.8.0-macOS.dmg
+c323b158dc719122404e51eb32fc7925539114bcb3d42957487edf8b3079abd6  IPABuilder-v1.8.0-macOS.zip

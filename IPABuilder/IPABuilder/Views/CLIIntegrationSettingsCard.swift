@@ -11,7 +11,7 @@ struct CLIIntegrationSettingsCard: View {
             VStack(alignment: .leading, spacing: 11) {
                 SectionHeaderRow(
                     title: "本地命令行工具 (ipabuilder) 与 URL Scheme",
-                    subtitle: "在终端、Raycast 或脚本中用 ipabuilder:// 触发打包、体检与重签",
+                    subtitle: "CLI 和 URL 仅提交待审意图。请在桌面确认构建、历史产物体检或重签。",
                     icon: "terminal.fill"
                 ) {
                     Button {

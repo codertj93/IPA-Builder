@@ -65,7 +65,7 @@ nonisolated enum KeychainService {
         return nil
     }
 
-    /// 原子加密保存全部敏感凭证至本地 AES-256-GCM 独立加密文件（chmod 0600，零钥匙串弹窗）
+    /// 原子加密保存全部敏感凭证至本地 AES-256-GCM 独立加密文件（目录 0700、临时文件创建即 0600，拒绝符号链接，零钥匙串弹窗）
     @discardableResult
     static func saveSecretsMap(_ secrets: [String: String], vaultURL: URL? = nil) -> Bool {
         let targetURL = vaultURL ?? defaultVaultURL
@@ -75,12 +75,7 @@ nonisolated enum KeychainService {
             return false
         }
         do {
-            try FileManager.default.createDirectory(
-                at: targetURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try combined.write(to: targetURL, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
+            try AppStore.writePrivateFileAtomic(combined, to: targetURL)
             return true
         } catch {
             return false
@@ -135,6 +130,16 @@ nonisolated enum KeychainService {
 
     // MARK: - Helpers for Secret Extraction & Hydration
 
+    /// 仅提取非敏感主机名用于脱敏展示（剥离路径、查询串与凭据）。
+    static func safeWebhookDisplayHost(from rawURL: String) -> String? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = comps.host, !host.isEmpty else { return nil }
+        return "\(scheme)://\(host)"
+    }
+
     static func extractAndRedact(
         distributions: [DistributionProfile],
         bots: [BotConfig],
@@ -158,6 +163,10 @@ nonisolated enum KeychainService {
                 secrets["\(prefix).firAPIToken"] = copy.firAPIToken
                 copy.firAPIToken = ""
             }
+            if !copy.ascIssuerID.isEmpty {
+                secrets["\(prefix).ascIssuerID"] = copy.ascIssuerID
+                copy.ascIssuerID = ""
+            }
             if !copy.customAuthHeaderValue.isEmpty {
                 secrets["\(prefix).customAuthHeaderValue"] = copy.customAuthHeaderValue
                 copy.customAuthHeaderValue = ""
@@ -176,6 +185,11 @@ nonisolated enum KeychainService {
         let cleanBots: [BotConfig] = bots.map { item in
             var copy = item
             let prefix = "bot.\(item.id.uuidString)"
+            if !copy.webhookURL.isEmpty {
+                secrets["\(prefix).webhookURL"] = copy.webhookURL
+                copy.webhookDisplayHost = safeWebhookDisplayHost(from: copy.webhookURL)
+                copy.webhookURL = ""
+            }
             if !copy.signingSecret.isEmpty {
                 secrets["\(prefix).signingSecret"] = copy.signingSecret
                 copy.signingSecret = ""
@@ -231,6 +245,7 @@ nonisolated enum KeychainService {
             if copy.pgyerAPIKey.isEmpty, let v = secrets["\(prefix).pgyerAPIKey"] { copy.pgyerAPIKey = v }
             if copy.pgyerPassword.isEmpty, let v = secrets["\(prefix).pgyerPassword"] { copy.pgyerPassword = v }
             if copy.firAPIToken.isEmpty, let v = secrets["\(prefix).firAPIToken"] { copy.firAPIToken = v }
+            if copy.ascIssuerID.isEmpty, let v = secrets["\(prefix).ascIssuerID"] { copy.ascIssuerID = v }
             if copy.customAuthHeaderValue.isEmpty, let v = secrets["\(prefix).customAuthHeaderValue"] { copy.customAuthHeaderValue = v }
             if copy.s3AccessKeyID.isEmpty, let v = secrets["\(prefix).s3AccessKeyID"] { copy.s3AccessKeyID = v }
             if copy.s3SecretAccessKey.isEmpty, let v = secrets["\(prefix).s3SecretAccessKey"] { copy.s3SecretAccessKey = v }
@@ -240,6 +255,10 @@ nonisolated enum KeychainService {
         let hydratedBots: [BotConfig] = bots.map { item in
             var copy = item
             let prefix = "bot.\(item.id.uuidString)"
+            if copy.webhookURL.isEmpty, let v = secrets["\(prefix).webhookURL"] {
+                copy.webhookURL = v
+                copy.requiresWebhookReconfiguration = nil
+            }
             if copy.signingSecret.isEmpty, let v = secrets["\(prefix).signingSecret"] { copy.signingSecret = v }
             return copy
         }
@@ -284,6 +303,14 @@ nonisolated enum KeychainService {
                 copy.ascP8FilePath = "" // 脱敏本机私密 .p8 路径
                 return copy
             }
+            let safeBots = cleanBots.map { b -> BotConfig in
+                var copy = b
+                // 团队共享包绝不含真实 Webhook URL 与主机信息，仅保留需重配标志
+                copy.webhookURL = ""
+                copy.webhookDisplayHost = nil
+                copy.requiresWebhookReconfiguration = true
+                return copy
+            }
             let safeDSYMs = cleanDSYMs.map { c -> DSYMUploadConfig in
                 var copy = c
                 copy.boundProjectID = nil // 剥离本机工程 UUID，团队成员导入时按 boundBundleID 自动关联本地工程
@@ -297,7 +324,7 @@ nonisolated enum KeychainService {
                 exportedAt: Date(),
                 redactedSecrets: true,
                 distributionProfiles: safeDists,
-                botConfigs: cleanBots,
+                botConfigs: safeBots,
                 emailConfigs: cleanEmails,
                 dsymUploadConfigs: safeDSYMs
             )

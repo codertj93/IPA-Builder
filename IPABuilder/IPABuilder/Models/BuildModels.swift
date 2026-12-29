@@ -292,6 +292,13 @@ nonisolated struct BuildDiagnosticItem: Identifiable, Codable, Sendable, Hashabl
 }
 
 nonisolated struct BuildRequest: Sendable {
+    var approvedInputs: String? = nil
+    var approvedToolchain: DeliveryToolchain? = nil
+    var signingFingerprint: String?
+    var requiredCapabilities: EntitlementSummary?
+    var extensionRequiredCapabilities: [String: EntitlementSummary] = [:]
+    var parentRecordID: UUID? = nil
+    var parentEvidence: ArchiveEvidence? = nil
     var projectID: UUID
     var projectRootPath: String
     var iosProjectDirectory: String
@@ -307,7 +314,7 @@ nonisolated struct BuildRequest: Sendable {
 
     // 签名配置（支持自动 & 手动证书/描述文件）
     var signingMode: SigningMode
-    var projectDefaultSignStyle: String
+    var projectDefaultSignStyle: String = ""
     var developmentTeam: String
     var manualSigningIdentityName: String
     var manualProfile: ProvisioningProfileInfo?
@@ -407,6 +414,7 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
     var isArchiveReexport: Bool? = nil
     var didWriteBuild: Bool? = nil
     var deliveryReport: BuildDeliveryReport? = nil
+    var evidence: ArchiveEvidence? = nil
     var embeddedIdentifiers: Set<String>? = nil
 
     enum CodingKeys: String, CodingKey {
@@ -418,7 +426,7 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         case stageTimings, diagnostics, dsymUUIDs, dsymUploadOutcomes
         case ascProcessingState, ascBuildID, buildTimingTopTasks, sizeDeltaFromPreviousBytes
         case dartSymbolsPath, jsSourceMapPath, environmentTag, iconBadged, retainedArchivePath
-        case hasExternalLogFile, usedCleanBuild, developerDirUsed, isArchiveReexport, didWriteBuild, deliveryReport, embeddedIdentifiers
+        case hasExternalLogFile, usedCleanBuild, developerDirUsed, isArchiveReexport, didWriteBuild, deliveryReport, embeddedIdentifiers, evidence
     }
 
     init(
@@ -547,6 +555,7 @@ nonisolated struct BuildRecord: Identifiable, Codable, Sendable, Hashable {
         usedCleanBuild = try c.decodeIfPresent(Bool.self, forKey: .usedCleanBuild)
         developerDirUsed = try c.decodeIfPresent(String.self, forKey: .developerDirUsed)
         deliveryReport = try c.decodeIfPresent(BuildDeliveryReport.self, forKey: .deliveryReport)
+        evidence = try c.decodeIfPresent(ArchiveEvidence.self, forKey: .evidence)
         embeddedIdentifiers = try c.decodeIfPresent(Set<String>.self, forKey: .embeddedIdentifiers)
         didWriteBuild = try c.decodeIfPresent(Bool.self, forKey: .didWriteBuild)
         isArchiveReexport = try c.decodeIfPresent(Bool.self, forKey: .isArchiveReexport)
@@ -607,7 +616,9 @@ nonisolated enum BuildQueueItemStatus: String, Codable, Sendable, Hashable {
     }
 }
 
-nonisolated struct BuildQueueItem: Identifiable, Sendable, Hashable {
+nonisolated struct BuildQueueItem: Identifiable, Sendable, Hashable, Codable {
+    var inputDigest: String? = nil
+    var toolchain: DeliveryToolchain? = nil
     var id: UUID = UUID()
     var projectID: UUID
     var projectName: String
@@ -621,4 +632,108 @@ nonisolated struct BuildQueueItem: Identifiable, Sendable, Hashable {
     var status: BuildQueueItemStatus = .queued
     var enqueuedAt: Date = Date()
     var note: String = ""
+}
+
+
+/// 工具链绑定实际路径、版本与可执行文件内容，避免同路径切换 Xcode 后沿用旧批准。
+nonisolated struct DeliveryToolchain: Codable, Sendable, Hashable {
+    let developer: String
+    let sdk: String
+    let version: String
+    let binary: String
+    let settings: String
+
+    /// - Parameter selection: 工程指定的 Developer 目录，空值按系统选择解析。
+    /// - Returns: 当前可用的设备 SDK 和 Xcode 身份。
+    /// - Throws: 实际开发目录、SDK 或工具不可验证。
+    @concurrent static func capture(_ selection: String) async throws -> Self {
+        #if DEBUG
+        RepositorySession.recordExecutionThread("toolchainCapture")
+        #endif
+        let path = selection.trimmingCharacters(in: .whitespacesAndNewlines)
+        let environment = path.isEmpty ? [:] : ["DEVELOPER_DIR": path]
+        let result = await ShellRunner.inspect(executable: "/usr/bin/xcrun", arguments: ["--sdk", "iphoneos", "--show-sdk-path"],
+                                               extraEnv: environment, timeout: .seconds(12))
+        let sdk = URL(fileURLWithPath: result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath()
+        guard result.succeeded, sdk.pathExtension == "sdk",
+              let boundary = sdk.path.range(of: "/Platforms/iPhoneOS.platform/Developer/SDKs/") else {
+            throw RepositoryIssue("所选工具链没有可验证的 iOS 设备 SDK")
+        }
+        let developer = String(sdk.path[..<boundary.lowerBound])
+        let tool = developer + "/usr/bin/xcodebuild"
+        guard FileManager.default.isExecutableFile(atPath: tool) else { throw RepositoryIssue("编译工具不可执行") }
+        let banner = await ShellRunner.inspect(executable: tool, arguments: ["-version"], extraEnv: ["DEVELOPER_DIR": developer], timeout: .seconds(12))
+        guard banner.succeeded, banner.stdout.hasPrefix("Xcode ") else { throw RepositoryIssue("无法确认工具链版本") }
+        return try Self(developer: developer, sdk: sdk.path, version: banner.stdout.trimmingCharacters(in: .whitespacesAndNewlines),
+                        binary: RepositorySession.digest(tool, excludeGit: false),
+                        settings: RepositorySession.digest(sdk.appendingPathComponent("SDKSettings.plist").path, excludeGit: false))
+    }
+}
+
+
+extension DeliveryToolchain {
+    /// 旧版与新版 SwiftPM 锁文件的字段位置不同，不能仅以文件存在判定可复现。
+    private nonisolated struct LockFile: Decodable {
+        /// 实际固定的提交。
+        struct Pin: Decodable {
+            /// 不依赖会移动的标签或分支名。
+            struct State: Decodable { let revision: String }
+            let state: State
+        }
+        /// 第一版锁文件将固定项放在内部对象。
+        struct Legacy: Decodable { let pins: [Pin] }
+        let object: Legacy?
+        let pins: [Pin]?
+    }
+
+    nonisolated static func packageLock(_ candidates: [URL]) throws -> String {
+        let paths = Set(candidates.map { $0.standardizedFileURL }).filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard paths.count == 1, let file = paths.first,
+              try FileManager.default.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType == .typeRegular else {
+            throw RepositoryIssue("依赖锁缺失、重复或为链接")
+        }
+        let contents = try Data(contentsOf: file)
+        let lock = try JSONDecoder().decode(LockFile.self, from: contents)
+        guard let pins = lock.pins ?? lock.object?.pins, !pins.isEmpty,
+              pins.allSatisfy({ $0.state.revision.range(of: #"^([a-f0-9]{40}|[a-f0-9]{64})$"#, options: .regularExpression) != nil }) else {
+            throw RepositoryIssue("依赖没有固定到明确提交")
+        }
+        return try DeliveryState.fingerprint(contents)
+    }
+
+    /// 扫描期与构建前共用同一套 Package.resolved 候选位置集合（同时覆盖 workspace 与 xcodeproj，避免 CocoaPods+SPM 混编失配）。
+    nonisolated static func spmLockCandidateURLs(
+        projectRoot: String,
+        iosProjectDirectory: String,
+        workspacePath: String?,
+        xcodeprojPath: String?
+    ) -> [URL] {
+        var files: [URL] = [
+            URL(fileURLWithPath: iosProjectDirectory).appendingPathComponent("Package.resolved"),
+            URL(fileURLWithPath: projectRoot).appendingPathComponent("Package.resolved")
+        ]
+        if let workspace = workspacePath, !workspace.isEmpty {
+            files.append(URL(fileURLWithPath: workspace).appendingPathComponent("xcshareddata/swiftpm/Package.resolved"))
+        }
+        if let project = xcodeprojPath, !project.isEmpty {
+            files.append(URL(fileURLWithPath: project).appendingPathComponent("project.xcworkspace/xcshareddata/swiftpm/Package.resolved"))
+        }
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: iosProjectDirectory) {
+            let iosURL = URL(fileURLWithPath: iosProjectDirectory)
+            for entry in entries where entry.hasSuffix(".xcworkspace") || entry.hasSuffix(".xcodeproj") {
+                files.append(iosURL.appendingPathComponent(entry).appendingPathComponent("xcshareddata/swiftpm/Package.resolved"))
+                files.append(iosURL.appendingPathComponent(entry).appendingPathComponent("project.xcworkspace/xcshareddata/swiftpm/Package.resolved"))
+            }
+        }
+        return files
+    }
+
+    nonisolated static func packageLock(_ scan: ProjectScanResult) throws -> String {
+        return try packageLock(spmLockCandidateURLs(
+            projectRoot: scan.projectRootPath,
+            iosProjectDirectory: scan.iosProjectDirectory,
+            workspacePath: scan.workspacePath,
+            xcodeprojPath: scan.xcodeprojPath
+        ))
+    }
 }

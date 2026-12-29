@@ -87,77 +87,6 @@ nonisolated enum AppStoreConnectAPIService {
         return (200...299).contains(status)
     }
 
-    static func syncWhatToTest(buildID: String, locale: String = "zh-Hans", whatsNew: String, token: String) async -> Bool {
-        let trimmed = whatsNew.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let postURL = URL(string: "\(baseURL)/betaBuildLocalizations") else { return false }
-        let body: [String: Any] = [
-            "data": [
-                "type": "betaBuildLocalizations",
-                "attributes": [
-                    "locale": locale,
-                    "whatsNew": String(trimmed.prefix(4000))
-                ],
-                "relationships": [
-                    "build": [
-                        "data": ["type": "builds", "id": buildID]
-                    ]
-                ]
-            ]
-        ]
-        guard let (_, status) = await performRequest(url: postURL, method: "POST", token: token, jsonBody: body) else {
-            return false
-        }
-        if (200...299).contains(status) {
-            return true
-        }
-        // 若该语言版本的测试说明已存在（HTTP 409），查询现有 Localization ID 并执行 PATCH 真正覆盖内容
-        if status == 409,
-           let listURL = URL(string: "\(baseURL)/builds/\(buildID)/betaBuildLocalizations"),
-           let (listData, listStatus) = await performRequest(url: listURL, method: "GET", token: token),
-           (200...299).contains(listStatus),
-           let json = try? JSONSerialization.jsonObject(with: listData) as? [String: Any],
-           let list = json["data"] as? [[String: Any]],
-           let existing = list.first(where: { (($0["attributes"] as? [String: Any])?["locale"] as? String)?.caseInsensitiveCompare(locale) == .orderedSame }),
-           let locID = existing["id"] as? String,
-           let patchURL = URL(string: "\(baseURL)/betaBuildLocalizations/\(locID)") {
-            let patchBody: [String: Any] = [
-                "data": [
-                    "id": locID,
-                    "type": "betaBuildLocalizations",
-                    "attributes": ["whatsNew": String(trimmed.prefix(4000))]
-                ]
-            ]
-            if let (_, patchStatus) = await performRequest(url: patchURL, method: "PATCH", token: token, jsonBody: patchBody) {
-                return (200...299).contains(patchStatus)
-            }
-        }
-        return false
-    }
-
-    static func dispatchToBetaGroups(buildID: String, appID: String, groupNames: [String], token: String) async -> Int {
-        let targetNames = Set(groupNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
-        guard !targetNames.isEmpty, let listURL = URL(string: "\(baseURL)/apps/\(appID)/betaGroups?limit=50") else { return 0 }
-        guard let (data, status) = await performRequest(url: listURL, method: "GET", token: token),
-              (200...299).contains(status),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let groups = json["data"] as? [[String: Any]] else { return 0 }
-
-        var dispatched = 0
-        for grp in groups {
-            guard let gid = grp["id"] as? String,
-                  let attrs = grp["attributes"] as? [String: Any],
-                  let name = attrs["name"] as? String,
-                  targetNames.contains(name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
-                  let relURL = URL(string: "\(baseURL)/betaGroups/\(gid)/relationships/builds") else { continue }
-            let body: [String: Any] = ["data": [["type": "builds", "id": buildID]]]
-            if let (_, st) = await performRequest(url: relURL, method: "POST", token: token, jsonBody: body),
-               (200...299).contains(st) {
-                dispatched += 1
-            }
-        }
-        return dispatched
-    }
-
     // MARK: - One-Click Device UDID Registration & Active Profiles Sync
 
     static func registerDeviceUDID(name: String, udid: String, credentials: ASCCredentials) async -> ASCDeviceRegistrationResult {
@@ -292,7 +221,11 @@ nonisolated enum AppStoreConnectAPIService {
             return (true, "已成功提交 TestFlight 外部测试审核")
         }
         if status == 409 {
-            return (true, "该构建已提交过外部测试审核，无需重复提交")
+            guard let readURL = URL(string: "\(baseURL)/builds/\(buildID)/betaAppReviewSubmission"),
+                  let (observed, code) = await performRequest(url: readURL, method: "GET", token: token), code == 200 else {
+                return (false, "审核请求冲突，无法核对审核资源")
+            }
+            return (false, await reviewObservation(observed))
         }
         let detail = parseFirstASCErrorDetail(data) ?? "HTTP \(status)"
         return (false, "提交外测审核失败：\(detail)")
@@ -706,13 +639,17 @@ nonisolated enum AppStoreConnectAPIService {
         url: URL,
         method: String,
         token: String,
-        jsonBody: [String: Any]? = nil
+        jsonBody: [String: Any]? = nil,
+        encoded: Data? = nil
     ) async -> (Data, Int)? {
         var req = URLRequest(url: url, timeoutInterval: 25)
         req.httpMethod = method
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let jsonBody {
+        if let encoded {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = encoded
+        } else if let jsonBody {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: jsonBody)
         }
@@ -723,5 +660,272 @@ nonisolated enum AppStoreConnectAPIService {
         } catch {
             return nil
         }
+    }
+}
+
+extension AppStoreConnectAPIService {
+    /// 组名仅供展示，写入和回读均以服务端资源标识为准。
+    struct BetaGroup: Decodable, Sendable, Equatable {
+        /// 自动通知或全量分组都会扩大审批范围。
+        struct Attributes: Decodable, Sendable, Equatable {
+            let name: String
+            let isInternalGroup: Bool
+            let hasAccessToAllBuilds: Bool?
+            let publicLinkEnabled: Bool?
+            let feedbackEnabled: Bool?
+            let autoNotifyEnabled: Bool?
+        }
+        let id: String
+        let attributes: Attributes
+    }
+
+    /// 资源现状只用于人工核对，不能据此归因本次冲突请求。
+    static func reviewObservation(_ data: Data) -> String {
+        /// 审核资源与构建分开返回。
+        struct Review: Decodable {
+            /// 仅展示经过校验的资源标识。
+            struct Resource: Decodable { let type: String; let id: UUID }
+            let data: Resource
+        }
+        guard let review = try? JSONDecoder().decode(Review.self, from: data),
+              review.data.type == "betaAppReviewSubmissions" else { return "审核请求冲突，审核资源未知" }
+        return "审核请求冲突，已有审核资源 \(review.data.id)，本次提交待核对"
+    }
+
+    /// 分页链接必须留在原资源，避免携带令牌跳向其他服务或跨组查询。
+    private struct Page<Element: Decodable>: Decodable {
+        let data: [Element]
+        let links: Links
+        /// 末页没有下一页地址。
+        struct Links: Decodable { let next: URL? }
+    }
+
+    /// - Parameters:
+    ///   - first: 已验证的首个资源地址。
+    ///   - read: 仅返回成功响应正文。
+    /// - Returns: 完整且无循环的分页结果。
+    /// - Throws: 分页断裂、响应错误、超限或任务取消。
+    private static func pages<Element: Decodable>(_ first: URL, read: (URL) async -> Data?) async throws -> [Element] {
+        var next: URL? = first
+        var visited = Set<URL>()
+        var rows = [Element]()
+        while let url = next {
+            try Task.checkCancellation()
+            guard url.scheme == first.scheme, url.host == first.host, url.port == first.port,
+                  url.user == nil, url.password == nil, url.fragment == nil,
+                  url.path(percentEncoded: true) == first.path(percentEncoded: true),
+                  visited.count < 100, visited.insert(url).inserted,
+                  let bytes = await read(url) else { throw RepositoryIssue("分页核对未完成") }
+            let page = try JSONDecoder().decode(Page<Element>.self, from: bytes)
+            rows.append(contentsOf: page.data)
+            next = page.links.next
+        }
+        return rows
+    }
+
+    static func reviewedGroups(appID: String, token: String) async throws -> [BetaGroup] {
+        guard appID.allSatisfy(\.isNumber), !appID.isEmpty,
+              let url = URL(string: "\(baseURL)/apps/\(appID)/betaGroups?limit=200") else { throw RepositoryIssue("应用标识无效") }
+        let groups: [BetaGroup] = try await pages(url) { page in
+            guard let (data, status) = await performRequest(url: page, method: "GET", token: token), status == 200 else { return nil }
+            return data
+        }
+        guard Set(groups.map(\.id)).count == groups.count, groups.allSatisfy({ UUID(uuidString: $0.id) != nil }) else {
+            throw RepositoryIssue("测试组标识无效或重复")
+        }
+        return groups
+    }
+
+    static func belongsToApp(buildID: String, appID: String, token: String) async -> Bool {
+        /// 校验构建的应用归属，防止跨应用沿用旧选择。
+        struct AppResponse: Decodable {
+            /// 关系标识独立于展示名称。
+            struct Resource: Decodable { let id: String; let type: String }
+            let data: Resource
+        }
+        guard UUID(uuidString: buildID) != nil,
+              let url = URL(string: "\(baseURL)/builds/\(buildID)/app"),
+              let (bytes, code) = await performRequest(url: url, method: "GET", token: token), code == 200,
+              let app = try? JSONDecoder().decode(AppResponse.self, from: bytes) else { return false }
+        return app.data.type == "apps" && app.data.id == appID
+    }
+
+    /// 未发出请求可重新预览；一旦进入传输，超时和失联均保留未知状态。
+    struct AssociationResult {
+        let sent: Bool
+        let code: Int?
+        let linked: Bool
+    }
+
+    /// - Parameters:
+    ///   - observe: 查询完整关系，第一次在审批后执行，第二次只在受理后执行。
+    ///   - write: 已冻结目标的一次写入。
+    /// - Returns: 是否已发出、响应码和回读的关系。
+    static func checkedAssociation(observe: () async -> Membership, write: () async -> Int?) async -> AssociationResult {
+        guard await observe() == .absent, !Task.isCancelled else { return .init(sent: false, code: nil, linked: false) }
+        guard let code = await write() else { return .init(sent: true, code: nil, linked: false) }
+        guard (200...299).contains(code) else { return .init(sent: true, code: code, linked: false) }
+        return .init(sent: true, code: code, linked: await observe() == .present)
+    }
+
+    static func associate(_ group: BetaGroup, appID: String, buildID: String, token: String) async -> AssociationResult {
+        guard UUID(uuidString: group.id) != nil, UUID(uuidString: buildID) != nil,
+              group.attributes.hasAccessToAllBuilds == false, group.attributes.autoNotifyEnabled == false,
+              group.attributes.publicLinkEnabled == false,
+              await belongsToApp(buildID: buildID, appID: appID, token: token),
+              let refreshed = try? await reviewedGroups(appID: appID, token: token),
+              refreshed.filter({ $0.attributes.name == group.attributes.name }) == [group],
+              !Task.isCancelled, let url = URL(string: "\(baseURL)/betaGroups/\(group.id)/relationships/builds") else {
+            return .init(sent: false, code: nil, linked: false)
+        }
+        return await checkedAssociation {
+            await associated(groupID: group.id, buildID: buildID, token: token)
+        } write: {
+            let body = ["data": [["type": "builds", "id": buildID]]]
+            return await performRequest(url: url, method: "POST", token: token, jsonBody: body)?.1
+        }
+    }
+
+    /// 只有完整查询证实缺失才允许新增关联。
+    enum Membership { case present, absent, unknown }
+
+    static func membership(first: URL, buildID: UUID, read: (URL) async -> Data?) async -> Membership {
+        /// 仅接受构建资源，其他类型不能证明关系缺失。
+        struct Resource: Decodable { let type: String; let id: UUID }
+        guard let rows: [Resource] = try? await pages(first, read: read),
+              rows.allSatisfy({ $0.type == "builds" }), Set(rows.map(\.id)).count == rows.count else { return .unknown }
+        return rows.contains { $0.id == buildID } ? .present : .absent
+    }
+
+    static func associated(groupID: String, buildID: String, token: String) async -> Membership {
+        guard UUID(uuidString: groupID) != nil, let id = UUID(uuidString: buildID),
+              let url = URL(string: "\(baseURL)/betaGroups/\(groupID)/relationships/builds?limit=200") else { return .unknown }
+        return await membership(first: url, buildID: id) { page in
+            guard let (data, status) = await performRequest(url: page, method: "GET", token: token), status == 200 else { return nil }
+            return data
+        }
+    }
+}
+
+extension AppStoreConnectAPIService {
+    /// 构建状态与组关系分别读取，防止把关联成功当成已经可测。
+    struct GroupBuildResponse: Decodable, Sendable {
+        /// 构建资源及有效期。
+        struct Resource: Decodable, Sendable {
+            let id: String
+            let attributes: Attributes
+            /// 出口合规采用明确声明，缺字段不推测。
+            struct Attributes: Decodable, Sendable {
+                let processingState: String
+                let expired: Bool?
+                let expirationDate: String?
+                let usesNonExemptEncryption: Bool?
+            }
+        }
+        /// 单一构建的内外测状态。
+        struct Detail: Decodable, Sendable {
+            let type: String
+            let attributes: Attributes
+            /// 内部状态不能替代外部审核。
+            struct Attributes: Decodable, Sendable {
+                let internalBuildState: String?
+                let externalBuildState: String?
+            }
+        }
+        let data: Resource
+        let included: [Detail]?
+
+        private static func parseISO8601Date(_ raw: String) -> Date? {
+            let withFractional = ISO8601DateFormatter()
+            withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = withFractional.date(from: raw) { return date }
+            let standard = ISO8601DateFormatter()
+            standard.formatOptions = [.withInternetDateTime]
+            return standard.date(from: raw)
+        }
+
+        func status(internalGroup: Bool, linked: Bool, now: Date) -> String {
+            guard linked else { return "未确认关联" }
+            let attributes = data.attributes
+            guard attributes.processingState == "VALID" else { return "处理状态待核对" }
+            guard attributes.usesNonExemptEncryption == false else { return "需核实出口合规" }
+            guard attributes.expired == false, let raw = attributes.expirationDate,
+                  let date = Self.parseISO8601Date(raw), date > now else { return "有效期不足或未知" }
+            let details = (included ?? []).filter { $0.type == "buildBetaDetails" }
+            guard details.count == 1, let detail = details.first?.attributes else { return "测试状态未知" }
+            let state = internalGroup ? detail.internalBuildState : detail.externalBuildState
+            return state == "IN_BETA_TESTING" ? "可测试" : "待核对 · \(state ?? "未知")"
+        }
+    }
+
+    static func readGroupBuild(_ buildID: String, token: String) async throws -> GroupBuildResponse {
+        guard UUID(uuidString: buildID) != nil,
+              let url = URL(string: "\(baseURL)/builds/\(buildID)?include=buildBetaDetail"),
+              let (data, code) = await performRequest(url: url, method: "GET", token: token), code == 200 else {
+            throw RepositoryIssue("无法读取构建状态")
+        }
+        let result = try JSONDecoder().decode(GroupBuildResponse.self, from: data)
+        guard result.data.id == buildID else { throw RepositoryIssue("服务端构建标识不符") }
+        return result
+    }
+}
+
+
+extension AppStoreConnectAPIService {
+    /// 语言、远端对象和旧正文共同限定一次审批。
+    struct Localization: Decodable, Equatable, Sendable {
+        /// 只核对可见说明，缺省正文与空字符串分开处理。
+        struct Fields: Decodable, Equatable, Sendable {
+            let locale: String
+            let whatsNew: String?
+        }
+        let type: String
+        let id: String
+        let attributes: Fields
+    }
+
+    static func localization(buildID: String, locale: String, token: String) async throws -> Localization? {
+        guard UUID(uuidString: buildID) != nil,
+              let first = URL(string: "\(baseURL)/builds/\(buildID)/betaBuildLocalizations?limit=200") else {
+            throw RepositoryIssue("构建标识无效")
+        }
+        let rows: [Localization] = try await pages(first) { url in
+            guard let (data, status) = await performRequest(url: url, method: "GET", token: token), status == 200 else { return nil }
+            return data
+        }
+        let matches = rows.filter { $0.attributes.locale.caseInsensitiveCompare(locale) == .orderedSame }
+        guard matches.count <= 1, rows.allSatisfy({ $0.type == "betaBuildLocalizations" && UUID(uuidString: $0.id) != nil }) else {
+            throw RepositoryIssue("测试说明归属不明确")
+        }
+        return matches.first
+    }
+
+    /// 变更前后按语言复读，发生冲突后不自动改用另一种写入。
+    static func syncWhatToTest(buildID: String, locale: String, whatsNew: String, token: String, previous: Localization?) async -> Bool {
+        /// 创建关联与覆盖正文使用不同字段，避免更改现有对象的语言。
+        struct Request: Encodable {
+            /// 关联的构建资源。
+            struct Build: Encodable { let id: String; let type = "builds" }
+            /// 写入时只发送本次审批的字段。
+            struct Resource: Encodable {
+                let id: String?
+                let type = "betaBuildLocalizations"
+                let attributes: [String: String]
+                let relationships: [String: [String: Build]]?
+            }
+            let data: Resource
+        }
+        do {
+            guard try await localization(buildID: buildID, locale: locale, token: token) == previous,
+                  !Task.isCancelled, let url = URL(string: baseURL + "/betaBuildLocalizations" + (previous.map { "/" + $0.id } ?? "")) else { return false }
+            let request = Request(data: .init(id: previous?.id,
+                attributes: previous == nil ? ["locale": locale, "whatsNew": whatsNew] : ["whatsNew": whatsNew],
+                relationships: previous == nil ? ["build": ["data": .init(id: buildID)]] : nil))
+            guard let (_, code) = await performRequest(url: url, method: previous == nil ? "POST" : "PATCH",
+                                                       token: token, encoded: try JSONEncoder().encode(request)),
+                  (200...299).contains(code),
+                  let observed = try await localization(buildID: buildID, locale: locale, token: token) else { return false }
+            return observed.attributes.whatsNew == whatsNew && (previous == nil || observed.id == previous?.id)
+        } catch { return false }
     }
 }

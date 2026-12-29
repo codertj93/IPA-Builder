@@ -14,6 +14,7 @@ struct GitBranchSwitcherSheet: View {
     @State private var isFetchingRemote = false
     @State private var isSwitching = false
     @State private var errorMessage: String?
+    @State private var manage = false
     @State private var showStashConfirm = false
 
     private var isProjectBuilding: Bool {
@@ -70,6 +71,23 @@ struct GitBranchSwitcherSheet: View {
 
                 Spacer()
 
+                Button("Git 管理") { manage = true }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .sheet(isPresented: $manage, onDismiss: {
+                        Task {
+                            await reload(fetchRemote: false)
+                        }
+                    }) { RepositoryPanel(store: store, project: project) }
+                Button("拉取") { Task {
+                    _ = await store.pullLatestGit(for: project.id)
+                    await reload(fetchRemote: false)
+                } }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(store.isOperatingGit || isSwitching)
                 Button {
                     Task { await reload(fetchRemote: true) }
                 } label: {
@@ -234,7 +252,7 @@ struct GitBranchSwitcherSheet: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将执行 git stash push -u 保护全部已修改及未跟踪文件，随后安全切换分支；后续可随时通过 git stash pop 恢复。")
+            Text("将执行 git stash push -u 保护全部已修改及未跟踪文件，随后安全切换分支；后续可在「Git 管理」中使用「恢复贮藏和索引」安全恢复（保留原贮藏）。")
         }
     }
 
@@ -352,7 +370,7 @@ struct GitBranchSwitcherSheet: View {
     private func reload(fetchRemote: Bool) async {
         if fetchRemote {
             isFetchingRemote = true
-            _ = await GitService.fetchRemote(at: project.rootPath, timeoutSeconds: 6.0)
+            _ = await store.refreshGitStatus(for: project.id, fetchRemote: true)
             isFetchingRemote = false
         } else {
             isLoading = true
@@ -461,7 +479,7 @@ struct PreBuildGitAlertSheet: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(isPulling || currentStatus.hasUncommittedChanges || currentStatus.hasOngoingGitOperation)
-                        .help(currentStatus.hasUncommittedChanges ? "存在本地未提交修改，请先提交或暂存后再拉取" : "执行安全快进拉取 (git pull --ff-only)")
+                        .help(currentStatus.hasUncommittedChanges ? "存在本地未提交修改，请先提交或暂存后再拉取" : "先受控抓取上游并预览差异，确认后仅快进当前分支")
                     }
                 }
 

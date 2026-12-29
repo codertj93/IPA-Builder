@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 nonisolated enum ProjectScannerError: LocalizedError, Sendable {
     case inspectionTimedOut
@@ -249,6 +250,7 @@ nonisolated enum ProjectScanner {
         )
 
         let entitlements = parseEntitlements(iosDir: iosDir, relativePath: entitlementsRelPath)
+        let hydratedExtensions = hydrateExtensionEntitlements(parsedSettings.extensionTargets, baseDirectory: iosDir)
         let appIconPath = findAppIconPath(in: iosDir, iconSetName: appIconName)
 
         let matchedProfiles = matchProfiles(allProfiles, bundleID: bundleID, developmentTeam: developmentTeam)
@@ -309,7 +311,7 @@ nonisolated enum ProjectScanner {
             activeScheme: activeScheme,
             activeConfiguration: activeConfig,
             appTargetName: parsedSettings.appTargetName,
-            extensionTargets: parsedSettings.extensionTargets,
+            extensionTargets: hydratedExtensions,
             availableContainers: container.availableContainers,
             usesGeneratedInfoPlist: usesGeneratedInfoPlist,
             versionStorageSource: versionStorageSource,
@@ -422,6 +424,7 @@ nonisolated enum ProjectScanner {
             techStack: existing.dependencyStatus.techStack
         )
         let entitlements = parseEntitlements(iosDir: iosDir, relativePath: entitlementsRelPath)
+        let hydratedExtensions = hydrateExtensionEntitlements(parsedSettings.extensionTargets, baseDirectory: iosDir)
         let appIconPath = findAppIconPath(in: iosDir, iconSetName: appIconName) ?? existing.appIconPath
         let matchedProfiles = matchProfiles(existing.allLocalProfiles, bundleID: bundleID, developmentTeam: developmentTeam)
         let matchedXcodeTeam = existing.xcodeDeveloperTeams.first(where: { !$0.teamID.isEmpty && $0.teamID == developmentTeam })
@@ -439,7 +442,7 @@ nonisolated enum ProjectScanner {
         updated.activeScheme = scheme
         updated.activeConfiguration = configuration
         updated.appTargetName = parsedSettings.appTargetName
-        updated.extensionTargets = parsedSettings.extensionTargets
+        updated.extensionTargets = hydratedExtensions
         updated.displayName = infoPlist.displayName.isEmpty ? productName : infoPlist.displayName
         updated.bundleIdentifier = bundleID
         updated.marketingVersion = marketingVersion
@@ -946,12 +949,15 @@ nonisolated enum ProjectScanner {
                     suggestion: "请导入或切换为未过期的描述文件"
                 ))
             } else if let prof = selectedProfile {
-                let bundleMatch = scan.bundleIdentifier.isEmpty || prof.matches(bundleIdentifier: scan.bundleIdentifier)
+                let teamMatch = scan.developmentTeam.isEmpty || prof.teamID == scan.developmentTeam
+                let bundleMatch = !scan.bundleIdentifier.isEmpty && prof.matches(bundleIdentifier: scan.bundleIdentifier)
+                    && !prof.teamID.isEmpty && teamMatch
+                    && (packagingType == nil || prof.profileType == packagingType?.matchingProfileType)
                 items.append(BuildReadinessItem(
                     id: "signing",
-                    title: "手动签名已就绪",
-                    detail: "证书与描述文件「\(prof.name)」(\(prof.profileType.rawValue)) 已配置" + (bundleMatch ? "" : "（注意：App ID 与当前 Bundle ID 不完全一致）"),
-                    severity: bundleMatch ? .passed : .warning
+                    title: bundleMatch ? "手动签名已就绪" : "手动签名与工程、团队或打包类型不匹配",
+                    detail: "证书与描述文件「\(prof.name)」(\(prof.profileType.rawValue)) 已配置" + (bundleMatch ? "" : "（请核对 App ID、Team 与打包类型）"),
+                    severity: bundleMatch ? .passed : .blocker
                 ))
             }
 
@@ -961,15 +967,17 @@ nonisolated enum ProjectScanner {
                           let p = scan.allLocalProfiles.first(where: { $0.uuid == uuid }) else {
                         return true
                     }
-                    return p.isExpired
+                    return p.isExpired || p.teamID.isEmpty || p.teamID != selectedProfile?.teamID
+                        || p.profileType != selectedProfile?.profileType || ext.bundleIdentifier.isEmpty
+                        || !p.matches(bundleIdentifier: ext.bundleIdentifier)
                 }
                 if !unconfiguredExts.isEmpty {
                     let names = unconfiguredExts.map(\.name).joined(separator: "、")
                     items.append(BuildReadinessItem(
                         id: "signing-extensions",
                         title: "App Extension 尚未配置手动描述文件",
-                        detail: "检测到 \(unconfiguredExts.count) 个扩展 Target（\(names)）未匹配有效的手动 .mobileprovision，导出 IPA 时可能签名失败",
-                        severity: .warning,
+                        detail: "检测到 \(unconfiguredExts.count) 个扩展 Target（\(names)）未匹配有效的手动 .mobileprovision，请核对团队、类型与 Bundle ID",
+                        severity: .blocker,
                         suggestion: "请在下方「手动签名 -> 扩展 Target 描述文件」为每个扩展选择对应描述文件，或切换为 Automatic 自动签名",
                         quickAction: .importProvisioningProfile
                     ))
@@ -1030,6 +1038,25 @@ nonisolated enum ProjectScanner {
                     suggestion: validMatchedProfiles.isEmpty ? "如果未在 Xcode 登录 Apple 账号，建议改用「手动签名」" : nil,
                     quickAction: validMatchedProfiles.isEmpty ? .switchToManualSigning : nil
                 ))
+            }
+
+            if !scan.extensionTargets.isEmpty {
+                let mismatchedExts = scan.extensionTargets.filter { ext in
+                    let teamMismatch = !scan.developmentTeam.isEmpty && !ext.developmentTeam.isEmpty && ext.developmentTeam != scan.developmentTeam
+                    let styleMismatch = isAutomaticEffective && ext.codeSignStyle.lowercased() == "manual"
+                    return teamMismatch || styleMismatch
+                }
+                if !mismatchedExts.isEmpty {
+                    let names = mismatchedExts.map(\.name).joined(separator: "、")
+                    items.append(BuildReadinessItem(
+                        id: "signing-extensions-team",
+                        title: "App Extension 签名团队或方式与主应用不一致",
+                        detail: "检测到 \(mismatchedExts.count) 个扩展 Target（\(names)）的 Team 或签名方式与主应用不匹配",
+                        severity: .blocker,
+                        suggestion: "请在 Xcode 中统一主应用与扩展的 Development Team 和签名方式，或切换手动签名逐一绑定",
+                        quickAction: .openInXcode
+                    ))
+                }
             }
         }
 
@@ -1238,6 +1265,7 @@ nonisolated enum ProjectScanner {
         var succeeded: Bool
         var message: String
         var storageSource: String
+        var resultingInputs: String?
     }
 
     struct ParsedBuildSettingsResult: Sendable {
@@ -1270,10 +1298,36 @@ nonisolated enum ProjectScanner {
         xcodeprojPath: String?,
         infoPlistPath: String? = nil,
         newVersion: String?,
-        newBuild: String?
+        newBuild: String?,
+        approvedInputs: String? = nil
     ) async -> VersionUpdateOutcome {
+        /// 先预测合法结果再写入，不能事后将同时发生的未知修改收编为已批准输入。
+        func writeVersion(_ bytes: Data, at path: String, original: Data) async throws -> String? {
+            let file = URL(fileURLWithPath: path)
+            let attrs = try file.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+            let resolvedFile = file.resolvingSymlinksInPath().path
+            let resolvedRoot = URL(fileURLWithPath: projectRoot).resolvingSymlinksInPath().path
+            guard attrs.isSymbolicLink == false, attrs.isRegularFile == true,
+                  resolvedFile == resolvedRoot || resolvedFile.hasPrefix(resolvedRoot + "/"),
+                  try Data(contentsOf: file) == original else { throw RepositoryIssue("版本文件已变化或存在外链") }
+            var predicted: String?
+            if let approvedInputs {
+                let update = RepositorySession.VersionReplacement(path: resolvedFile, content: bytes)
+                predicted = try await RepositorySession.buildInputs(resolvedRoot, replacing: update)
+                guard try await RepositorySession.buildInputs(resolvedRoot) == approvedInputs,
+                      try Data(contentsOf: file) == original else { throw RepositoryIssue("版本写入前输入已变化") }
+            }
+            try Task.checkCancellation()
+            try bytes.write(to: file, options: .atomic)
+            if let predicted, try await RepositorySession.buildInputs(resolvedRoot) != predicted {
+                throw RepositoryIssue("版本文件已写入，但工程存在额外变更，请复核")
+            }
+            return predicted
+        }
         let cleanVer = newVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let cleanBld = newBuild?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let escapedVer = NSRegularExpression.escapedTemplate(for: cleanVer)
+        let escapedBld = NSRegularExpression.escapedTemplate(for: cleanBld)
         guard !cleanVer.isEmpty || !cleanBld.isEmpty else {
             return VersionUpdateOutcome(succeeded: false, message: "版本号和 Build 号不能同时为空。", storageSource: "")
         }
@@ -1285,11 +1339,12 @@ nonisolated enum ProjectScanner {
             let pbxPath = URL(fileURLWithPath: xcodeprojPath).appendingPathComponent("project.pbxproj").path
             if fm.fileExists(atPath: pbxPath),
                var content = try? String(contentsOfFile: pbxPath, encoding: .utf8) {
+                let original = Data(content.utf8)
                 var modified = false
                 if !cleanVer.isEmpty {
                     let regex = try? NSRegularExpression(pattern: #"(MARKETING_VERSION\s*=\s*)([^;]+)(;)"#)
                     let range = NSRange(content.startIndex..., in: content)
-                    let updated = regex?.stringByReplacingMatches(in: content, options: [], range: range, withTemplate: "$1\(cleanVer)$3")
+                    let updated = regex?.stringByReplacingMatches(in: content, options: [], range: range, withTemplate: "$1\(escapedVer)$3")
                     if let updated, updated != content {
                         content = updated
                         modified = true
@@ -1298,7 +1353,7 @@ nonisolated enum ProjectScanner {
                 if !cleanBld.isEmpty {
                     let regex = try? NSRegularExpression(pattern: #"(CURRENT_PROJECT_VERSION\s*=\s*)([^;]+)(;)"#)
                     let range = NSRange(content.startIndex..., in: content)
-                    let updated = regex?.stringByReplacingMatches(in: content, options: [], range: range, withTemplate: "$1\(cleanBld)$3")
+                    let updated = regex?.stringByReplacingMatches(in: content, options: [], range: range, withTemplate: "$1\(escapedBld)$3")
                     if let updated, updated != content {
                         content = updated
                         modified = true
@@ -1306,11 +1361,11 @@ nonisolated enum ProjectScanner {
                 }
                 if modified {
                     do {
-                        try content.write(toFile: pbxPath, atomically: true, encoding: .utf8)
+                        let expected = try await writeVersion(Data(content.utf8), at: pbxPath, original: original)
                         return VersionUpdateOutcome(
                             succeeded: true,
                             message: "已写回 project.pbxproj（v\(cleanVer.isEmpty ? "保持原值" : cleanVer) / Build \(cleanBld.isEmpty ? "保持原值" : cleanBld)）",
-                            storageSource: "project.pbxproj"
+                            storageSource: "project.pbxproj", resultingInputs: expected
                         )
                     } catch {
                         return VersionUpdateOutcome(succeeded: false, message: "写入 project.pbxproj 失败：\(error.localizedDescription)", storageSource: "project.pbxproj")
@@ -1322,11 +1377,12 @@ nonisolated enum ProjectScanner {
             let xcprojPath = URL(fileURLWithPath: xcodeprojPath).appendingPathComponent("project.xcproj").path
             if fm.fileExists(atPath: xcprojPath),
                var content = try? String(contentsOfFile: xcprojPath, encoding: .utf8) {
+                let original = Data(content.utf8)
                 var modified = false
                 if !cleanVer.isEmpty {
                     let regex = try? NSRegularExpression(pattern: #"("MARKETING_VERSION"\s*:\s*")([^"]*)(")"#)
                     let range = NSRange(content.startIndex..., in: content)
-                    let updated = regex?.stringByReplacingMatches(in: content, options: [], range: range, withTemplate: "$1\(cleanVer)$3")
+                    let updated = regex?.stringByReplacingMatches(in: content, options: [], range: range, withTemplate: "$1\(escapedVer)$3")
                     if let updated, updated != content {
                         content = updated
                         modified = true
@@ -1335,7 +1391,7 @@ nonisolated enum ProjectScanner {
                 if !cleanBld.isEmpty {
                     let regex = try? NSRegularExpression(pattern: #"("CURRENT_PROJECT_VERSION"\s*:\s*")([^"]*)(")"#)
                     let range = NSRange(content.startIndex..., in: content)
-                    let updated = regex?.stringByReplacingMatches(in: content, options: [], range: range, withTemplate: "$1\(cleanBld)$3")
+                    let updated = regex?.stringByReplacingMatches(in: content, options: [], range: range, withTemplate: "$1\(escapedBld)$3")
                     if let updated, updated != content {
                         content = updated
                         modified = true
@@ -1343,11 +1399,11 @@ nonisolated enum ProjectScanner {
                 }
                 if modified {
                     do {
-                        try content.write(toFile: xcprojPath, atomically: true, encoding: .utf8)
+                        let expected = try await writeVersion(Data(content.utf8), at: xcprojPath, original: original)
                         return VersionUpdateOutcome(
                             succeeded: true,
                             message: "已写回 project.xcproj（v\(cleanVer.isEmpty ? "保持原值" : cleanVer) / Build \(cleanBld.isEmpty ? "保持原值" : cleanBld)）",
-                            storageSource: "project.xcproj"
+                            storageSource: "project.xcproj", resultingInputs: expected
                         )
                     } catch {
                         return VersionUpdateOutcome(succeeded: false, message: "写入 project.xcproj 失败：\(error.localizedDescription)", storageSource: "project.xcproj")
@@ -1387,11 +1443,11 @@ nonisolated enum ProjectScanner {
             if modified {
                 do {
                     let outData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-                    try outData.write(to: URL(fileURLWithPath: plistPath), options: .atomic)
+                    let expected = try await writeVersion(outData, at: plistPath, original: data)
                     return VersionUpdateOutcome(
                         succeeded: true,
                         message: "已写回 Info.plist（v\(cleanVer.isEmpty ? "保持原值" : cleanVer) / Build \(cleanBld.isEmpty ? "保持原值" : cleanBld)）",
-                        storageSource: "Info.plist"
+                        storageSource: "Info.plist", resultingInputs: expected
                     )
                 } catch {
                     return VersionUpdateOutcome(succeeded: false, message: "写入 Info.plist 失败：\(error.localizedDescription)", storageSource: "Info.plist")
@@ -1539,6 +1595,20 @@ nonisolated enum ProjectScanner {
         for await result in stream { return result }
         try Task.checkCancellation()
         throw ProjectScannerError.inspectionTimedOut
+    }
+
+    /// 在导入前只枚举容器，不启动构建工具或自动选择同名工程。
+    /// - Parameter directory: 已经确认信任的仓库。
+    /// - Returns: 不通过符号链接跳到仓库外的容器。
+    /// - Throws: 枚举超时、取消或发现外部引用。
+    static func importCandidates(in directory: URL) async throws -> [ProjectContainerCandidate] {
+        let root = directory.resolvingSymlinksInPath().path
+        let candidates = try await discoverWithDeadline(root: root, preferred: nil).availableContainers
+        try Task.checkCancellation()
+        guard candidates.allSatisfy({ URL(fileURLWithPath: $0.path).resolvingSymlinksInPath().path.hasPrefix(root + "/") }) else {
+            throw RepositoryIssue("候选工程链接指向仓库外，请手动核对后导入")
+        }
+        return candidates
     }
 
     private static func discoverContainers(in rootPath: String, preferredContainerPath: String? = nil) -> ContainerDiscovery {
@@ -1808,12 +1878,23 @@ nonisolated enum ProjectScanner {
                 continue
             }
             seenExtBundleIDs.insert(extBundleID)
+            let rawEntPath = (block.settings["CODE_SIGN_ENTITLEMENTS"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let extSrcRoot = (block.settings["SRCROOT"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedEntPath: String
+            if !rawEntPath.isEmpty, !rawEntPath.hasPrefix("/"), !extSrcRoot.isEmpty {
+                resolvedEntPath = URL(fileURLWithPath: extSrcRoot).appendingPathComponent(rawEntPath).path
+            } else {
+                resolvedEntPath = rawEntPath
+            }
+            let parsedExtEnt = parseEntitlementsIfPresent(baseDir: extSrcRoot, relativePath: rawEntPath)
             extensions.append(AppExtensionTargetInfo(
                 name: block.targetName.isEmpty ? (block.settings["PRODUCT_NAME"] ?? extBundleID) : block.targetName,
                 bundleIdentifier: extBundleID,
                 productType: block.settings["PRODUCT_TYPE"] ?? "com.apple.product-type.app-extension",
                 developmentTeam: block.settings["DEVELOPMENT_TEAM"] ?? "",
-                codeSignStyle: block.settings["CODE_SIGN_STYLE"] ?? "Automatic"
+                codeSignStyle: block.settings["CODE_SIGN_STYLE"] ?? "Automatic",
+                entitlementsPath: resolvedEntPath,
+                entitlements: parsedExtEnt
             ))
         }
 
@@ -1919,6 +2000,7 @@ nonisolated enum ProjectScanner {
                     }
                 }
             }
+            finalResult.extensionTargets = hydrateExtensionEntitlements(finalResult.extensionTargets, baseDirectory: iosDirectory)
             ProjectScanCache.shared.storeSettings(
                 ProjectScanCache.CachedBuildSettingsEntry(
                     appTargetName: finalResult.appTargetName,
@@ -1937,11 +2019,13 @@ nonisolated enum ProjectScanner {
             return GitRepositoryInfo(isGitRepo: false)
         }
 
-        async let remoteTask = ShellRunner.run(executable: "/usr/bin/git", arguments: ["-C", rootPath, "remote", "get-url", "origin"])
-        async let tagTask = ShellRunner.run(executable: "/usr/bin/git", arguments: ["-C", rootPath, "describe", "--tags", "--abbrev=0"])
-        async let historyTask = ShellRunner.run(executable: "/usr/bin/git", arguments: ["-C", rootPath, "log", "-15", "--pretty=format:%h\u{1F}%s\u{1F}%an\u{1F}%ar\u{1F}%ad", "--date=short"])
+        async let remoteTask = GitService.read(["-C", rootPath, "remote", "get-url", "origin"])
+        async let tagTask = GitService.read(["-C", rootPath, "describe", "--tags", "--abbrev=0"])
+        async let historyTask = GitService.read(["-C", rootPath, "log", "-15", "--pretty=format:%h\u{1F}%s\u{1F}%an\u{1F}%ar\u{1F}%ad", "--date=short"])
 
-        let remoteURL = (await remoteTask).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let remoteURL = GitRepositoryInfo.sanitizeRemoteURL(
+            (await remoteTask).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
         let latestTag = (await tagTask).succeeded ? (await tagTask).stdout.trimmingCharacters(in: .whitespacesAndNewlines) : ""
 
         var commitItems: [GitCommitItem] = []
@@ -2074,20 +2158,31 @@ nonisolated enum ProjectScanner {
             }
         }
 
-        // 3. Swift Package Manager
-        var resolvedPath: String? = [
-            iosURL.appendingPathComponent("Package.resolved").path,
-            repoURL.appendingPathComponent("Package.resolved").path
-        ].first(where: { fm.fileExists(atPath: $0) })
-
-        if resolvedPath == nil, let entries = try? fm.contentsOfDirectory(atPath: iosDir) {
-            for e in entries where e.hasSuffix(".xcworkspace") || e.hasSuffix(".xcodeproj") {
-                let c1 = iosURL.appendingPathComponent(e).appendingPathComponent("xcshareddata/swiftpm/Package.resolved").path
-                let c2 = iosURL.appendingPathComponent(e).appendingPathComponent("project.xcworkspace/xcshareddata/swiftpm/Package.resolved").path
-                if fm.fileExists(atPath: c1) { resolvedPath = c1; break }
-                if fm.fileExists(atPath: c2) { resolvedPath = c2; break }
+        // 3. Swift Package Manager（与 DeliveryToolchain.packageLock 共用候选集合，同时检测 Package.swift 与工程远端包引用以防缺失 Package.resolved 漏检）
+        let spmCandidateURLs = DeliveryToolchain.spmLockCandidateURLs(
+            projectRoot: repoRoot,
+            iosProjectDirectory: iosDir,
+            workspacePath: nil,
+            xcodeprojPath: nil
+        )
+        let resolvedPath = spmCandidateURLs.map(\.path).first(where: { fm.fileExists(atPath: $0) })
+        let hasPackageSwift = fm.fileExists(atPath: iosURL.appendingPathComponent("Package.swift").path)
+            || fm.fileExists(atPath: repoURL.appendingPathComponent("Package.swift").path)
+        var hasRemoteSPMRef = false
+        if let entries = try? fm.contentsOfDirectory(atPath: iosDir) {
+            for e in entries where e.hasSuffix(".xcodeproj") {
+                for manifest in ["project.pbxproj", "project.xcproj"] {
+                    let filePath = iosURL.appendingPathComponent(e).appendingPathComponent(manifest).path
+                    if let text = try? String(contentsOfFile: filePath, encoding: .utf8),
+                       text.contains("XCRemoteSwiftPackageReference") {
+                        hasRemoteSPMRef = true
+                        break
+                    }
+                }
+                if hasRemoteSPMRef { break }
             }
         }
+        if resolvedPath != nil || hasPackageSwift || hasRemoteSPMRef { status.usesSPM = true }
         if let resolvedPath,
            let data = try? Data(contentsOf: URL(fileURLWithPath: resolvedPath)),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -2097,6 +2192,10 @@ nonisolated enum ProjectScanner {
             } else if let obj = json["object"] as? [String: Any], let pins = obj["pins"] as? [[String: Any]] {
                 status.spmPackageNames = pins.compactMap { $0["package"] as? String }
             }
+        }
+        if status.usesSPM {
+            status.spmLockDigest = try? DeliveryToolchain.packageLock(spmCandidateURLs)
+            status.spmLockValidated = true
         }
 
         // 4. Carthage & Fastlane & 本地嵌入 Frameworks/SDKs
@@ -2332,7 +2431,28 @@ nonisolated enum ProjectScanner {
         return val
     }
 
-    private static func parseEntitlements(iosDir: String, relativePath: String) -> EntitlementSummary {
+    /// 按目标配置的 CODE_SIGN_ENTITLEMENTS 精确解析能力清单（禁止回退扫描主工程首个 .entitlements 造成误归属）。
+    nonisolated static func parseEntitlementsIfPresent(baseDir: String, relativePath: String) -> EntitlementSummary? {
+        let clean = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !clean.contains("$") else { return nil }
+        let dir = baseDir.isEmpty ? "/" : baseDir
+        let summary = parseEntitlements(iosDir: dir, relativePath: clean, allowFallbackDiscovery: false)
+        return summary.path.isEmpty ? nil : summary
+    }
+
+    /// 扫描期与上下文刷新期统一回填各扩展目标的实际 .entitlements 能力摘要（实时读取磁盘，避免缓存陈旧）。
+    nonisolated static func hydrateExtensionEntitlements(_ extensions: [AppExtensionTargetInfo], baseDirectory: String) -> [AppExtensionTargetInfo] {
+        extensions.map { ext in
+            var copy = ext
+            if !copy.entitlementsPath.isEmpty,
+               let parsed = parseEntitlementsIfPresent(baseDir: baseDirectory, relativePath: copy.entitlementsPath) {
+                copy.entitlements = parsed
+            }
+            return copy
+        }
+    }
+
+    private static func parseEntitlements(iosDir: String, relativePath: String, allowFallbackDiscovery: Bool = true) -> EntitlementSummary {
         var summary = EntitlementSummary()
         var targetPath: String?
         if !relativePath.isEmpty {
@@ -2343,7 +2463,7 @@ nonisolated enum ProjectScanner {
                 targetPath = full
             }
         }
-        if targetPath == nil, let enumerator = FileManager.default.enumerator(atPath: iosDir) {
+        if targetPath == nil, allowFallbackDiscovery, let enumerator = FileManager.default.enumerator(atPath: iosDir) {
             while let item = enumerator.nextObject() as? String {
                 if item.hasPrefix("Pods/") || item.hasPrefix("build/") || item.hasPrefix(".git/") {
                     enumerator.skipDescendants()
@@ -2480,6 +2600,8 @@ nonisolated enum ProjectScanner {
     private struct ProfileCacheEntry: Sendable {
         let modifiedAt: Date
         let fileSize: Int64
+        let inode: UInt64
+        let contentHash: Data
         let info: ProvisioningProfileInfo
     }
 
@@ -2487,18 +2609,20 @@ nonisolated enum ProjectScanner {
         private let lock = NSLock()
         private var entries: [String: ProfileCacheEntry] = [:]
 
-        func lookup(path: String, modifiedAt: Date, fileSize: Int64) -> ProvisioningProfileInfo? {
+        func lookup(path: String, modifiedAt: Date, fileSize: Int64, inode: UInt64, contentHash: Data) -> ProvisioningProfileInfo? {
             lock.lock()
             defer { lock.unlock() }
             guard let item = entries[path],
                   item.modifiedAt == modifiedAt,
-                  item.fileSize == fileSize else { return nil }
+                  item.fileSize == fileSize,
+                  item.inode == inode,
+                  item.contentHash == contentHash else { return nil }
             return item.info
         }
 
-        func store(path: String, modifiedAt: Date, fileSize: Int64, info: ProvisioningProfileInfo) {
+        func store(path: String, modifiedAt: Date, fileSize: Int64, inode: UInt64, contentHash: Data, info: ProvisioningProfileInfo) {
             lock.lock()
-            entries[path] = ProfileCacheEntry(modifiedAt: modifiedAt, fileSize: fileSize, info: info)
+            entries[path] = ProfileCacheEntry(modifiedAt: modifiedAt, fileSize: fileSize, inode: inode, contentHash: contentHash, info: info)
             lock.unlock()
         }
     }
@@ -2629,8 +2753,12 @@ nonisolated enum ProjectScanner {
         let attrs = try? FileManager.default.attributesOfItem(atPath: path)
         let modDate = (attrs?[.modificationDate] as? Date) ?? .distantPast
         let fileSize = (attrs?[.size] as? Int64) ?? -1
+        let inode = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        let rawBytes = try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe])
+        let contentHash = rawBytes.map { Data(SHA256.hash(data: $0)) } ?? Data()
 
-        if fileSize >= 0, let cached = profileCache.lookup(path: path, modifiedAt: modDate, fileSize: fileSize) {
+        if fileSize >= 0, !contentHash.isEmpty,
+           let cached = profileCache.lookup(path: path, modifiedAt: modDate, fileSize: fileSize, inode: inode, contentHash: contentHash) {
             return cached
         }
 
@@ -2679,8 +2807,8 @@ nonisolated enum ProjectScanner {
             provisionedDeviceUDIDs: devices,
             filePath: path
         )
-        if fileSize >= 0 {
-            profileCache.store(path: path, modifiedAt: modDate, fileSize: fileSize, info: info)
+        if fileSize >= 0, !contentHash.isEmpty {
+            profileCache.store(path: path, modifiedAt: modDate, fileSize: fileSize, inode: inode, contentHash: contentHash, info: info)
         }
         return info
     }
@@ -3037,6 +3165,166 @@ nonisolated enum ProjectScanner {
                 statusHint: hint,
                 blockingReason: blockingReason
             )
+        }
+    }
+}
+
+
+extension ProjectScanner {
+    /// 真实 Apple `.mobileprovision` 中 `com.apple.developer.associated-domains` 既可能为 `"*"` 通配字符串，也可能为 `[String]` 列表。
+    enum AssociatedDomainsGrant: Decodable, Sendable, Equatable {
+        case single(String)
+        case list([String])
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let scalar = try? container.decode(String.self) {
+                self = .single(scalar)
+            } else {
+                self = .list(try container.decode([String].self))
+            }
+        }
+
+        private static func pattern(_ granted: String, matches required: String) -> Bool {
+            let g = granted.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let r = required.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !g.isEmpty, !r.isEmpty else { return false }
+            if g == "*" || g == r { return true }
+            if let gColon = g.firstIndex(of: ":"), let rColon = r.firstIndex(of: ":") {
+                let gService = g[..<gColon]
+                let rService = r[..<rColon]
+                guard gService == rService else { return false }
+                let gHost = g[g.index(after: gColon)...]
+                let rHost = r[r.index(after: rColon)...]
+                if gHost == "*" { return !rHost.isEmpty }
+                if gHost.hasPrefix("*.") {
+                    let suffix = gHost.dropFirst(1)
+                    return rHost.count > suffix.count && rHost.hasSuffix(suffix)
+                }
+                return gHost == rHost
+            }
+            if g.hasSuffix(".*") {
+                return r.hasPrefix(String(g.dropLast()))
+            }
+            if g.hasPrefix("*.") {
+                let suffix = g.dropFirst(1)
+                return r.count > suffix.count && r.hasSuffix(suffix)
+            }
+            return false
+        }
+
+        func allows(_ requiredDomains: [String]) -> Bool {
+            guard !requiredDomains.isEmpty else { return true }
+            let patterns: [String]
+            switch self {
+            case .single(let s): patterns = [s]
+            case .list(let items): patterns = items
+            }
+            guard !patterns.isEmpty else { return false }
+            return requiredDomains.allSatisfy { req in
+                patterns.contains { Self.pattern($0, matches: req) }
+            }
+        }
+    }
+
+    /// 仅提取预检需要的权限，避免将整份签名资产纳入审批记录。
+    struct SigningGrants: Decodable, Sendable {
+        let application: String
+        let groups: [String]?
+        let push: String?
+        let domains: AssociatedDomainsGrant?
+        let debug: Bool?
+        enum CodingKeys: String, CodingKey {
+            case debug = "get-task-allow"
+            case application = "application-identifier"
+            case groups = "com.apple.security.application-groups"
+            case push = "aps-environment"
+            case domains = "com.apple.developer.associated-domains"
+        }
+    }
+
+    /// 从系统解码结果读取本次有效授权，不信任扫描时缓存的 XML 片段。
+    struct SigningEnvelope: Decodable, Sendable {
+        let uuid: String
+        let expires: Date
+        let teams: [String]
+        let certificates: [Data]
+        let grants: SigningGrants
+        let devices: [String]?
+        let allDevices: Bool?
+        enum CodingKeys: String, CodingKey {
+            case uuid = "UUID", expires = "ExpirationDate", teams = "TeamIdentifier"
+            case certificates = "DeveloperCertificates", grants = "Entitlements"
+            case devices = "ProvisionedDevices", allDevices = "ProvisionsAllDevices"
+        }
+        var type: ProvisioningProfileType {
+            if allDevices == true { return .enterprise }
+            if let devices, !devices.isEmpty { return grants.debug == true ? .development : .adHoc }
+            return .appStore
+        }
+    }
+
+    static func decodeSigningEnvelope(from plistData: Data) throws -> SigningEnvelope {
+        try PropertyListDecoder().decode(SigningEnvelope.self, from: plistData)
+    }
+
+    static func validateCapabilities(required: EntitlementSummary, grants: SigningGrants) -> Bool {
+        let groups = Set(grants.groups ?? [])
+        let groupsOK = Set(required.appGroups).isSubset(of: groups)
+        let pushOK = required.apsEnvironment == nil || !(grants.push?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let domainsOK = required.associatedDomains.isEmpty || (grants.domains?.allows(required.associatedDomains) == true)
+        return groupsOK && pushOK && domainsOK
+    }
+
+    static func verifyTargetCapabilities(bundle: String, request: BuildRequest, grants: SigningGrants) throws {
+        if bundle == request.bundleIdentifier, let required = request.requiredCapabilities {
+            guard validateCapabilities(required: required, grants: grants) else {
+                throw RepositoryIssue("主应用描述文件缺少所需的应用组、推送或关联域名能力")
+            }
+        } else if let extRequired = request.extensionRequiredCapabilities[bundle] {
+            guard validateCapabilities(required: extRequired, grants: grants) else {
+                throw RepositoryIssue("扩展描述文件缺少所需能力：\(bundle)")
+            }
+        }
+    }
+
+    /// 执行前重新解析本机描述文件，不能仅凭缓存的 UUID、文件时间和名称判断授权。
+    /// - Parameter request: 冻结的主应用、扩展和签名选择。
+    /// - Throws: 证书与私钥不再可用、团队或扩展授权不一致、设备范围无交集时拒绝。
+    static func verifyManualSigning(_ request: BuildRequest) async throws {
+        let isEffectiveManual = request.signingMode == .manual
+            || (request.signingMode == .projectDefault && request.projectDefaultSignStyle.lowercased() == "manual")
+        guard isEffectiveManual else { return }
+        guard let main = request.manualProfile, let fingerprint = request.signingFingerprint,
+              !main.teamID.isEmpty, request.developmentTeam.isEmpty || request.developmentTeam == main.teamID,
+              request.expectedExtensionIDs.isSubset(of: Set(request.extensionManualProfiles.keys)),
+              await loadSigningIdentities().contains(where: { $0.sha1 == fingerprint && $0.name == request.manualSigningIdentityName }) else {
+            throw RepositoryIssue("签名证书、私钥、团队或扩展配置已失效")
+        }
+        var targets = request.extensionManualProfiles
+        targets[request.bundleIdentifier] = main
+        var devices: Set<String>?
+        for (bundle, profile) in targets {
+            try Task.checkCancellation()
+            let result = await ShellRunner.inspect(executable: "/usr/bin/security", arguments: ["cms", "-D", "-i", profile.filePath],
+                                                   timeout: .seconds(10))
+            guard !profile.isExpired, profile.teamID == main.teamID, profile.matches(bundleIdentifier: bundle),
+                  profile.profileType == request.packagingType.matchingProfileType, result.succeeded,
+                  let envelope = try? decodeSigningEnvelope(from: Data(result.stdout.utf8)),
+                  envelope.uuid == profile.uuid, envelope.expires > Date(), envelope.teams.first == main.teamID,
+                  envelope.type == profile.profileType, envelope.certificates.contains(where: { certificate in
+                      // 钥匙串的 find-identity 使用 SHA-1 作为既有证书标识，此处仅做身份映射。
+                      Insecure.SHA1.hash(data: certificate).map { String(format: "%02X", $0) }.joined() == fingerprint
+                  }),
+                  envelope.grants.application == profile.appIDPattern else {
+                throw RepositoryIssue("描述文件与已选证书或应用不匹配：" + bundle)
+            }
+            if profile.profileType == .development || profile.profileType == .adHoc {
+                let allowed = Set((envelope.devices ?? []).map { $0.lowercased() })
+                devices = devices?.intersection(allowed) ?? allowed
+                guard devices?.isEmpty == false else { throw RepositoryIssue("应用与扩展无共同授权设备") }
+            }
+            try verifyTargetCapabilities(bundle: bundle, request: request, grants: envelope.grants)
         }
     }
 }

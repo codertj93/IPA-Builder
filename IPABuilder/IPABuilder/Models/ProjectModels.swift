@@ -335,6 +335,8 @@ nonisolated struct DependencyStatus: Codable, Sendable, Hashable {
     var podCount: Int = 0
     var usesSPM: Bool = false
     var spmPackageNames: [String] = []
+    var spmLockValidated: Bool = false
+    var spmLockDigest: String? = nil
     var usesCarthage: Bool = false
     var usesFastlane: Bool = false
     var fastlaneLanes: [String] = []
@@ -348,6 +350,79 @@ nonisolated struct DependencyStatus: Codable, Sendable, Hashable {
     var reactNativePackageManager: String? = nil // npm / yarn / pnpm
     var nodeModulesReady: Bool = true
     var hybridIssueSummary: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case usesCocoaPods, cocoaPodsHealth, cocoaPodsIssueSummary, podCount
+        case usesSPM, spmPackageNames, spmLockValidated, spmLockDigest
+        case usesCarthage, usesFastlane, fastlaneLanes, localFrameworks
+        case techStack, flutterVersionHint, flutterGeneratedReady
+        case reactNativeVersion, reactNativePackageManager, nodeModulesReady, hybridIssueSummary
+    }
+
+    init(
+        usesCocoaPods: Bool = false,
+        cocoaPodsHealth: DependencyHealth = .notUsed,
+        cocoaPodsIssueSummary: String? = nil,
+        podCount: Int = 0,
+        usesSPM: Bool = false,
+        spmPackageNames: [String] = [],
+        spmLockValidated: Bool = false,
+        spmLockDigest: String? = nil,
+        usesCarthage: Bool = false,
+        usesFastlane: Bool = false,
+        fastlaneLanes: [String] = [],
+        localFrameworks: [String] = [],
+        techStack: ProjectTechStack = .nativeIOS,
+        flutterVersionHint: String? = nil,
+        flutterGeneratedReady: Bool = true,
+        reactNativeVersion: String? = nil,
+        reactNativePackageManager: String? = nil,
+        nodeModulesReady: Bool = true,
+        hybridIssueSummary: String? = nil
+    ) {
+        self.usesCocoaPods = usesCocoaPods
+        self.cocoaPodsHealth = cocoaPodsHealth
+        self.cocoaPodsIssueSummary = cocoaPodsIssueSummary
+        self.podCount = podCount
+        self.usesSPM = usesSPM
+        self.spmPackageNames = spmPackageNames
+        self.spmLockValidated = spmLockValidated
+        self.spmLockDigest = spmLockDigest
+        self.usesCarthage = usesCarthage
+        self.usesFastlane = usesFastlane
+        self.fastlaneLanes = fastlaneLanes
+        self.localFrameworks = localFrameworks
+        self.techStack = techStack
+        self.flutterVersionHint = flutterVersionHint
+        self.flutterGeneratedReady = flutterGeneratedReady
+        self.reactNativeVersion = reactNativeVersion
+        self.reactNativePackageManager = reactNativePackageManager
+        self.nodeModulesReady = nodeModulesReady
+        self.hybridIssueSummary = hybridIssueSummary
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        usesCocoaPods = try c.decodeIfPresent(Bool.self, forKey: .usesCocoaPods) ?? false
+        cocoaPodsHealth = try c.decodeIfPresent(DependencyHealth.self, forKey: .cocoaPodsHealth) ?? .notUsed
+        cocoaPodsIssueSummary = try c.decodeIfPresent(String.self, forKey: .cocoaPodsIssueSummary)
+        podCount = try c.decodeIfPresent(Int.self, forKey: .podCount) ?? 0
+        usesSPM = try c.decodeIfPresent(Bool.self, forKey: .usesSPM) ?? false
+        spmPackageNames = try c.decodeIfPresent([String].self, forKey: .spmPackageNames) ?? []
+        spmLockValidated = try c.decodeIfPresent(Bool.self, forKey: .spmLockValidated) ?? false
+        spmLockDigest = try c.decodeIfPresent(String.self, forKey: .spmLockDigest)
+        usesCarthage = try c.decodeIfPresent(Bool.self, forKey: .usesCarthage) ?? false
+        usesFastlane = try c.decodeIfPresent(Bool.self, forKey: .usesFastlane) ?? false
+        fastlaneLanes = try c.decodeIfPresent([String].self, forKey: .fastlaneLanes) ?? []
+        localFrameworks = try c.decodeIfPresent([String].self, forKey: .localFrameworks) ?? []
+        techStack = try c.decodeIfPresent(ProjectTechStack.self, forKey: .techStack) ?? .nativeIOS
+        flutterVersionHint = try c.decodeIfPresent(String.self, forKey: .flutterVersionHint)
+        flutterGeneratedReady = try c.decodeIfPresent(Bool.self, forKey: .flutterGeneratedReady) ?? true
+        reactNativeVersion = try c.decodeIfPresent(String.self, forKey: .reactNativeVersion)
+        reactNativePackageManager = try c.decodeIfPresent(String.self, forKey: .reactNativePackageManager)
+        nodeModulesReady = try c.decodeIfPresent(Bool.self, forKey: .nodeModulesReady) ?? true
+        hybridIssueSummary = try c.decodeIfPresent(String.self, forKey: .hybridIssueSummary)
+    }
 
     var hasAnyEcosystemIntegration: Bool {
         usesCocoaPods || usesSPM || usesCarthage || usesFastlane || !localFrameworks.isEmpty || techStack != .nativeIOS
@@ -450,10 +525,75 @@ nonisolated struct GitRepositoryInfo: Codable, Sendable, Hashable {
         behindCount = try c.decodeIfPresent(Int.self, forKey: .behindCount) ?? 0
         aheadCount = try c.decodeIfPresent(Int.self, forKey: .aheadCount) ?? 0
         hasOngoingGitOperation = try c.decodeIfPresent(Bool.self, forKey: .hasOngoingGitOperation) ?? false
-        remoteURL = try c.decodeIfPresent(String.self, forKey: .remoteURL) ?? ""
+        remoteURL = Self.sanitizeRemoteURL(try c.decodeIfPresent(String.self, forKey: .remoteURL) ?? "")
         latestTag = try c.decodeIfPresent(String.self, forKey: .latestTag) ?? ""
         recentCommits = try c.decodeIfPresent([String].self, forKey: .recentCommits) ?? []
         commitHistory = try c.decodeIfPresent([GitCommitItem].self, forKey: .commitHistory) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(isGitRepo, forKey: .isGitRepo)
+        try c.encode(currentBranch, forKey: .currentBranch)
+        try c.encode(shortCommitHash, forKey: .shortCommitHash)
+        try c.encode(latestCommitMessage, forKey: .latestCommitMessage)
+        try c.encode(latestCommitAuthor, forKey: .latestCommitAuthor)
+        try c.encode(latestCommitDate, forKey: .latestCommitDate)
+        try c.encode(hasUncommittedChanges, forKey: .hasUncommittedChanges)
+        try c.encode(modifiedFileCount, forKey: .modifiedFileCount)
+        try c.encode(stagedOrModifiedCount, forKey: .stagedOrModifiedCount)
+        try c.encode(untrackedCount, forKey: .untrackedCount)
+        try c.encode(changedFiles, forKey: .changedFiles)
+        try c.encode(upstreamBranch, forKey: .upstreamBranch)
+        try c.encode(behindCount, forKey: .behindCount)
+        try c.encode(aheadCount, forKey: .aheadCount)
+        try c.encode(hasOngoingGitOperation, forKey: .hasOngoingGitOperation)
+        try c.encode(Self.sanitizeRemoteURL(remoteURL), forKey: .remoteURL)
+        try c.encode(latestTag, forKey: .latestTag)
+        try c.encode(recentCommits, forKey: .recentCommits)
+        try c.encode(commitHistory, forKey: .commitHistory)
+    }
+
+    /// 剥离 Git 远端地址中的 userinfo（账号/密码/令牌）、查询串与片段，确保凭据永不落入 state.json。
+    static func sanitizeRemoteURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if var comps = URLComponents(string: trimmed), let scheme = comps.scheme, !scheme.isEmpty,
+           trimmed.contains("://") {
+            comps.user = nil
+            comps.password = nil
+            comps.query = nil
+            comps.fragment = nil
+            if let cleaned = comps.string {
+                return cleaned
+            }
+        }
+        var value = trimmed
+        if let qIdx = value.firstIndex(of: "?") {
+            value = String(value[..<qIdx])
+        }
+        if let fIdx = value.firstIndex(of: "#") {
+            value = String(value[..<fIdx])
+        }
+        if let schemeRange = value.range(of: "://") {
+            let afterScheme = value[schemeRange.upperBound...]
+            let pathStart = afterScheme.firstIndex(of: "/") ?? afterScheme.endIndex
+            let authority = afterScheme[..<pathStart]
+            if let atIdx = authority.lastIndex(of: "@") {
+                let hostPart = authority[authority.index(after: atIdx)...]
+                let rest = afterScheme[pathStart...]
+                return String(value[..<schemeRange.upperBound]) + hostPart + rest
+            }
+            return value
+        }
+        // SCP 风格地址（如 user:pass@host:org/repo.git）：移除 userinfo（保留安全 host:path）
+        if let colonIdx = value.firstIndex(of: ":"), let atIdx = value[..<colonIdx].lastIndex(of: "@") {
+            let userInfo = value[..<atIdx]
+            if userInfo.contains(":") {
+                return String(value[value.index(after: atIdx)...])
+            }
+        }
+        return value
     }
 }
 
@@ -519,6 +659,41 @@ nonisolated struct AppExtensionTargetInfo: Identifiable, Codable, Sendable, Hash
     var productType: String
     var developmentTeam: String = ""
     var codeSignStyle: String = ""
+    var entitlementsPath: String = ""
+    var entitlements: EntitlementSummary? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case name, bundleIdentifier, productType, developmentTeam, codeSignStyle, entitlementsPath, entitlements
+    }
+
+    init(
+        name: String,
+        bundleIdentifier: String,
+        productType: String,
+        developmentTeam: String = "",
+        codeSignStyle: String = "",
+        entitlementsPath: String = "",
+        entitlements: EntitlementSummary? = nil
+    ) {
+        self.name = name
+        self.bundleIdentifier = bundleIdentifier
+        self.productType = productType
+        self.developmentTeam = developmentTeam
+        self.codeSignStyle = codeSignStyle
+        self.entitlementsPath = entitlementsPath
+        self.entitlements = entitlements
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        bundleIdentifier = try c.decode(String.self, forKey: .bundleIdentifier)
+        productType = try c.decode(String.self, forKey: .productType)
+        developmentTeam = try c.decodeIfPresent(String.self, forKey: .developmentTeam) ?? ""
+        codeSignStyle = try c.decodeIfPresent(String.self, forKey: .codeSignStyle) ?? ""
+        entitlementsPath = try c.decodeIfPresent(String.self, forKey: .entitlementsPath) ?? ""
+        entitlements = try c.decodeIfPresent(EntitlementSummary.self, forKey: .entitlements)
+    }
 
     var kindLabel: String {
         let lowerName = name.lowercased()
@@ -958,10 +1133,11 @@ nonisolated struct BuildPreset: Identifiable, Codable, Sendable, Hashable {
     var flutterDartDefineFile: String = ""
     var flutterObfuscate: Bool = false
     var iconBadge: BuildIconBadgeConfig = BuildIconBadgeConfig()
+    var derivedDataPolicy: BuildDerivedDataPolicy?
     var runUnitTestsBeforeBuild: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case id, name, packagingType, scheme, configuration, signingMode
+        case id, name, packagingType, scheme, configuration, signingMode, derivedDataPolicy
         case fastPackForDev, cleanBeforeBuild, autoIncrementBuild, namingRule
         case selectedDistributionID, selectedBotIDs, selectedEmailIDs, selectedDSYMUploadIDs
         case environmentTag, buildIncrementStrategy, customXcodeDeveloperDir, extraXcodebuildArgs
@@ -991,6 +1167,7 @@ nonisolated struct BuildPreset: Identifiable, Codable, Sendable, Hashable {
         flutterDartDefineFile: String = "",
         flutterObfuscate: Bool = false,
         iconBadge: BuildIconBadgeConfig = BuildIconBadgeConfig(),
+        derivedDataPolicy: BuildDerivedDataPolicy? = nil,
         runUnitTestsBeforeBuild: Bool = false
     ) {
         self.id = id
@@ -1015,6 +1192,7 @@ nonisolated struct BuildPreset: Identifiable, Codable, Sendable, Hashable {
         self.flutterDartDefineFile = flutterDartDefineFile
         self.flutterObfuscate = flutterObfuscate
         self.iconBadge = iconBadge
+        self.derivedDataPolicy = derivedDataPolicy
         self.runUnitTestsBeforeBuild = runUnitTestsBeforeBuild
     }
 
@@ -1046,6 +1224,7 @@ nonisolated struct BuildPreset: Identifiable, Codable, Sendable, Hashable {
         flutterDartDefineFile = try c.decodeIfPresent(String.self, forKey: .flutterDartDefineFile) ?? ""
         flutterObfuscate = try c.decodeIfPresent(Bool.self, forKey: .flutterObfuscate) ?? false
         iconBadge = try c.decodeIfPresent(BuildIconBadgeConfig.self, forKey: .iconBadge) ?? BuildIconBadgeConfig()
+        derivedDataPolicy = try c.decodeIfPresent(BuildDerivedDataPolicy.self, forKey: .derivedDataPolicy)
         runUnitTestsBeforeBuild = try c.decodeIfPresent(Bool.self, forKey: .runUnitTestsBeforeBuild) ?? false
     }
 }
@@ -1269,6 +1448,7 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
 /// - `legacyUnset`：旧版升级默认沿用 Xcode 默认路径（避免老工程升级后首次冷编占盘），确认占锁重试成功后自动记忆为持久化隔离；
 /// - `explicitlyDisabled`：用户显式关闭，任何场景均尊重用户选择不自动转持久化。
 nonisolated enum BuildDerivedDataPolicy: String, Codable, CaseIterable, Identifiable, Sendable {
+    case freshDelivery = "freshDelivery"
     case persistentIsolated = "persistentIsolated"
     case legacyUnset = "legacyUnset"
     case explicitlyDisabled = "explicitlyDisabled"
@@ -1277,7 +1457,8 @@ nonisolated enum BuildDerivedDataPolicy: String, Codable, CaseIterable, Identifi
 
     var title: String {
         switch self {
-        case .persistentIsolated: return "持久化隔离缓存（推荐）"
+        case .freshDelivery: return "交付核验 · 冻结副本与全新缓存"
+        case .persistentIsolated: return "日常增量 · 持久化隔离缓存"
         case .legacyUnset: return "沿用 Xcode 默认路径"
         case .explicitlyDisabled: return "显式关闭隔离缓存"
         }
@@ -1285,7 +1466,8 @@ nonisolated enum BuildDerivedDataPolicy: String, Codable, CaseIterable, Identifi
 
     var shortSubtitle: String {
         switch self {
-        case .persistentIsolated: return "专属分区 + 独立 SwiftPM 缓存，与 Xcode IDE 零占锁冲突"
+        case .freshDelivery: return "仅原生工程，独立生成区。缺少脚本、插件或资源读取证据时仅保留本地结果"
+        case .persistentIsolated: return "未声明的脚本输入可能使增量结果过期。仅供日常使用。专属分区 + 独立 SwiftPM 缓存，与 Xcode IDE 零占锁冲突"
         case .legacyUnset: return "沿用旧版默认路径；确认与 Xcode 撞锁重试成功后可自动切为持久化隔离"
         case .explicitlyDisabled: return "尊重显式关闭设置，遇锁仅做一次性临时兜底且绝不自动改写策略"
         }

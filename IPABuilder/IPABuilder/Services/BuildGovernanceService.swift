@@ -214,11 +214,7 @@ nonisolated enum BuildGovernanceService {
             .filter { !$0.isEmpty }
 
         guard !lines.isEmpty else {
-            switch audience {
-            case .engineering: return "v\(version) (\(buildNumber)) 常规构建更新"
-            case .teamQA: return "【\(appName) v\(version) (\(buildNumber)) 内测提测包】常规功能优化与问题修复，请重点回归核心主流程。"
-            case .appStoreReview: return "本次更新优化了应用性能与稳定性，修复了若干已知问题，带来更流畅的使用体验。"
-            }
+            return ""
         }
 
         let cleanedItems: [String] = lines.map { line in
@@ -250,8 +246,8 @@ nonisolated enum BuildGovernanceService {
                 let lower = item.lowercased()
                 return !lower.contains("merge branch") && !lower.contains("wip") && !lower.contains("debug")
             }
-            let finalItems = userFacing.isEmpty ? ["优化了整体性能与交互流畅度", "修复了若干已知问题"] : userFacing
-            return (["本次更新内容："] + finalItems.map { "• \($0)" }).joined(separator: "\n")
+            guard !userFacing.isEmpty else { return "" }
+            return (["本次更新内容："] + userFacing.map { "• \($0)" }).joined(separator: "\n")
         }
     }
 

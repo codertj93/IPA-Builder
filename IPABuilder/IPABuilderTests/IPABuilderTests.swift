@@ -639,21 +639,25 @@ final class IPABuilderTests: XCTestCase {
         XCTAssertEqual(cleanDists[0].pgyerAPIKey, "")
         XCTAssertEqual(cleanDists[0].pgyerPassword, "")
         XCTAssertEqual(cleanDists[1].firAPIToken, "")
+        XCTAssertEqual(cleanDists[2].ascIssuerID, "")
         XCTAssertEqual(cleanDists[3].customAuthHeaderValue, "")
+        XCTAssertEqual(cleanBots[0].webhookURL, "")
         XCTAssertEqual(cleanBots[0].signingSecret, "")
         XCTAssertEqual(cleanEmails[0].smtpPassword, "")
-        XCTAssertEqual(secrets.count, 6)
+        XCTAssertEqual(secrets.count, 8)
 
         // 还原回填
         let restored = KeychainService.hydrate(distributions: cleanDists, bots: cleanBots, emails: cleanEmails, dsymConfigs: cleanDSYMs, secrets: secrets)
         XCTAssertEqual(restored.dists[0].pgyerAPIKey, "secret-pgy-api-key")
         XCTAssertEqual(restored.dists[0].pgyerPassword, "secret-install-pwd")
         XCTAssertEqual(restored.dists[1].firAPIToken, "secret-fir-token")
+        XCTAssertEqual(restored.dists[2].ascIssuerID, "ISSUER-UUID")
         XCTAssertEqual(restored.dists[3].customAuthHeaderValue, "Bearer super-secret")
+        XCTAssertEqual(restored.bots[0].webhookURL, "https://oapi.dingtalk.com/robot/send?access_token=demo")
         XCTAssertEqual(restored.bots[0].signingSecret, "SEC-secret-sign")
         XCTAssertEqual(restored.emails[0].smtpPassword, "secret-smtp-auth-code")
 
-        // 团队共享配置包默认脱敏（同时脱敏 .p8 私钥路径与 SMTP 授权码）
+        // 团队共享配置包默认脱敏（同时脱敏 Webhook 全址、ASC Issuer ID、.p8 私钥路径与 SMTP 授权码）
         let redactedBundle = KeychainService.makeTeamConfigBundle(
             distributions: [pgy, tf],
             bots: [bot],
@@ -663,7 +667,11 @@ final class IPABuilderTests: XCTestCase {
         XCTAssertTrue(redactedBundle.redactedSecrets)
         XCTAssertEqual(redactedBundle.distributionProfiles[0].pgyerAPIKey, "")
         XCTAssertEqual(redactedBundle.distributionProfiles[1].ascKeyID, "KEY12345")
+        XCTAssertEqual(redactedBundle.distributionProfiles[1].ascIssuerID, "")
         XCTAssertEqual(redactedBundle.distributionProfiles[1].ascP8FilePath, "")
+        XCTAssertEqual(redactedBundle.botConfigs[0].webhookURL, "")
+        XCTAssertNil(redactedBundle.botConfigs[0].webhookDisplayHost)
+        XCTAssertEqual(redactedBundle.botConfigs[0].requiresWebhookReconfiguration, true)
         XCTAssertEqual(redactedBundle.botConfigs[0].signingSecret, "")
         XCTAssertEqual(redactedBundle.emailConfigs[0].smtpPassword, "")
 
@@ -1437,7 +1445,7 @@ final class IPABuilderTests: XCTestCase {
         XCTAssertEqual(stillMain.currentBranch, "main")
 
         // 2. 用户显式选择「暂存修改并切换 (stashFirst: true)」时，应安全暂存并成功切换至 feature/pay
-        let stashedSwitch = await GitService.switchBranch(at: repo.path, target: featureBranch, stashFirst: true)
+        let stashedSwitch = await GitService.switchBranch(at: repo.path, target: featureBranch, stashFirst: true) { _ in true }
         XCTAssertTrue(stashedSwitch.succeeded, stashedSwitch.message)
         let afterSwitch = await GitService.inspectWorkingTree(at: repo.path)
         XCTAssertEqual(afterSwitch.currentBranch, "feature/pay")
@@ -1445,7 +1453,7 @@ final class IPABuilderTests: XCTestCase {
 
         // 3. 工作区干净时，可直接切回 main
         let mainBranch = try XCTUnwrap(branches.first(where: { $0.name == "main" }))
-        let cleanSwitch = await GitService.switchBranch(at: repo.path, target: mainBranch, stashFirst: false)
+        let cleanSwitch = await GitService.switchBranch(at: repo.path, target: mainBranch, stashFirst: false) { _ in true }
         XCTAssertTrue(cleanSwitch.succeeded, cleanSwitch.message)
         let backMain = await GitService.inspectWorkingTree(at: repo.path)
         XCTAssertEqual(backMain.currentBranch, "main")
@@ -1488,9 +1496,24 @@ final class IPABuilderTests: XCTestCase {
         await git(at: cloneB, ["commit", "-m", "remote update"])
         await git(at: cloneB, ["push", "origin", "main"])
 
+        let metadata = cloneA.appendingPathComponent(".git/FETCH_HEAD")
+        let marker = Data("preserve".utf8)
+        try marker.write(to: metadata)
+        await git(at: cloneA, ["config", "fetch.prune", "true"])
+        await git(at: cloneA, ["config", "remote.origin.pruneTags", "true"])
+        await git(at: cloneA, ["config", "--add", "remote.origin.fetch", "refs/heads/main:refs/remotes/origin/extra"])
+        await git(at: cloneA, ["tag", "local-only"])
+        await git(at: cloneB, ["tag", "unapproved"])
+        await git(at: cloneB, ["push", "origin", "refs/tags/unapproved"])
+
         // 1. 打包前检查应精准检测到 cloneA 落后远端 1 个未拉取提交
         let preCheck = await GitService.preBuildCheck(at: cloneA.path, fetchTimeout: 5.0)
         XCTAssertTrue(preCheck.fetchSucceeded)
+        XCTAssertEqual(try Data(contentsOf: metadata), marker)
+        let refs = try await RepositorySession.run(cloneA.path, ["for-each-ref", "--format=%(refname)"])
+        XCTAssertTrue(refs.contains("refs/tags/local-only"))
+        XCTAssertFalse(refs.contains("refs/tags/unapproved"))
+        XCTAssertFalse(refs.contains("refs/remotes/origin/extra"))
         XCTAssertEqual(preCheck.behindCount, 1)
         XCTAssertTrue(preCheck.needsPreBuildAttention)
 
@@ -1501,7 +1524,12 @@ final class IPABuilderTests: XCTestCase {
 
         // 3. 清理本地修改后，安全拉取应成功且 behindCount 归零
         await git(at: cloneA, ["checkout", "--", "App.swift"])
-        let cleanPull = await GitService.pullLatest(at: cloneA.path)
+        let drift = await GitService.pullLatest(at: cloneA.path) { _ in
+            FileManager.default.createFile(atPath: cloneA.appendingPathComponent("late").path, contents: Data())
+        }
+        XCTAssertFalse(drift.succeeded)
+        try fm.removeItem(at: cloneA.appendingPathComponent("late"))
+        let cleanPull = await GitService.pullLatest(at: cloneA.path) { details in details.contains("App.swift") }
         XCTAssertTrue(cleanPull.succeeded, cleanPull.message)
         let synced = await GitService.inspectWorkingTree(at: cloneA.path)
         XCTAssertEqual(synced.behindCount, 0)
@@ -3057,9 +3085,10 @@ final class IPABuilderTests: XCTestCase {
         XCTAssertTrue(incremental.text.contains("resolve crash on launch"))
         XCTAssertFalse(incremental.text.contains("old baseline commit"))
 
-        // 距上次打包无新提交时，仅附最新 1 条且提示暂无新提交，绝不回退倾倒历史
+        // 相同提交时不重复列出上次已经交付的变更
         let noNewCommits = await GitService.generateSmartChangelogDetailed(at: repo.path, sinceCommitHash: headHash)
-        XCTAssertEqual(noNewCommits.includedCount, 1)
+        XCTAssertEqual(noNewCommits.includedCount, 0)
+        XCTAssertTrue(noNewCommits.text.isEmpty)
         XCTAssertTrue(noNewCommits.scopeLabel.contains("暂无新提交"))
         XCTAssertFalse(noNewCommits.text.contains("old baseline commit"))
     }
@@ -3957,6 +3986,7 @@ final class IPABuilderTests: XCTestCase {
         for _ in 0..<100 where store.isBuildLaunchBusy { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(store.buildQueue.first?.status, .failed)
         XCTAssertTrue(store.buildQueue.first?.note.contains("工具链") == true)
+        XCTAssertEqual(store.projects.first, project)
         XCTAssertEqual(launches, 0)
     }
 

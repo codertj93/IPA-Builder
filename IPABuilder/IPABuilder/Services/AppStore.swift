@@ -8,13 +8,14 @@ import OSLog
 /// 仅在用户确认期间持有发送目标，不把凭据复制到历史记录或界面文案。
 struct NotificationResendPlan: Identifiable, Equatable {
     let record: BuildRecord
+    let delivery: DistributionOutcome
     let bots: [BotConfig]
     let emails: [EmailNotificationConfig]
     var id: UUID { record.id }
     var summary: String {
         let groups = bots.map { "群机器人 · " + $0.name }
         let lists = emails.map { "邮件 · \($0.name)（收件 \($0.parsedRecipients.count)，抄送 \($0.parsedCCRecipients.count)）" }
-        return (groups + lists).joined(separator: "\n")
+        return (["交付 \(delivery.profileName) · \(delivery.id)"] + groups + lists).joined(separator: "\n")
     }
 }
 
@@ -76,6 +77,7 @@ nonisolated struct PersistedState: Codable, Sendable {
     var botConfigs: [BotConfig] = []
     var emailConfigs: [EmailNotificationConfig] = []
     var dsymUploadConfigs: [DSYMUploadConfig] = []
+    var deliveryState = DeliveryState()
     var buildHistory: [BuildRecord] = []
     var themeMode: AppThemeMode = .system
     var accentPalette: AppAccentPalette = .oceanBlue
@@ -97,12 +99,19 @@ nonisolated struct PersistedState: Codable, Sendable {
     /// 状态文件与加密保险箱的不可变配对版本号，用于跨代中断恢复时校验版本一致性
     var secretsVaultRevision: String? = nil
 
-    enum CodingKeys: String, CodingKey {
-        case projects, distributionProfiles, botConfigs, emailConfigs, dsymUploadConfigs, buildHistory, themeMode, accentPalette
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case deliveryState, projects, distributionProfiles, botConfigs, emailConfigs, dsymUploadConfigs, buildHistory, themeMode, accentPalette
         case backdropStyle, glassIntensity, customBackdropPath, animateBackdrop, showMenuBarExtra
         case networkMockRules, networkMapRemoteRules, networkBreakpointRules, networkBypassDomains, networkPinnedDomains, networkMutedDomains
         case hiddenSidebarTabRawValues
         case expectsSecretsVault, secretsVaultRevision
+    }
+
+    private struct DynamicCodingKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
     }
 
     init(
@@ -111,6 +120,7 @@ nonisolated struct PersistedState: Codable, Sendable {
         botConfigs: [BotConfig] = [],
         emailConfigs: [EmailNotificationConfig] = [],
         dsymUploadConfigs: [DSYMUploadConfig] = [],
+        deliveryState: DeliveryState = DeliveryState(),
         buildHistory: [BuildRecord] = [],
         themeMode: AppThemeMode = .system,
         accentPalette: AppAccentPalette = .oceanBlue,
@@ -134,6 +144,7 @@ nonisolated struct PersistedState: Codable, Sendable {
         self.botConfigs = botConfigs
         self.emailConfigs = emailConfigs
         self.dsymUploadConfigs = dsymUploadConfigs
+        self.deliveryState = deliveryState
         self.buildHistory = buildHistory
         self.themeMode = themeMode
         self.accentPalette = accentPalette
@@ -154,12 +165,21 @@ nonisolated struct PersistedState: Codable, Sendable {
     }
 
     init(from decoder: Decoder) throws {
+        // 严格校验顶层未知键与未来高版本 schema：绝不将不认识的未来配置静默当作空旧配置或写回丢弃未知扩展字段。
+        let rawContainer = try decoder.container(keyedBy: DynamicCodingKey.self)
+        let knownKeys = Set(CodingKeys.allCases.map(\.rawValue))
+        let unknownKeys = Set(rawContainer.allKeys.map(\.stringValue)).subtracting(knownKeys)
+        guard unknownKeys.isEmpty else {
+            throw RepositoryIssue("配置包含未知字段或来自更新版本（\(unknownKeys.sorted().joined(separator: ", "))），已进入只读保护")
+        }
         let c = try decoder.container(keyedBy: CodingKeys.self)
         projects = try c.decodeIfPresent([IOSProjectRecord].self, forKey: .projects) ?? []
         distributionProfiles = try c.decodeIfPresent([DistributionProfile].self, forKey: .distributionProfiles) ?? []
         botConfigs = try c.decodeIfPresent([BotConfig].self, forKey: .botConfigs) ?? []
         emailConfigs = try c.decodeIfPresent([EmailNotificationConfig].self, forKey: .emailConfigs) ?? []
         dsymUploadConfigs = try c.decodeIfPresent([DSYMUploadConfig].self, forKey: .dsymUploadConfigs) ?? []
+        deliveryState = try c.decodeIfPresent(DeliveryState.self, forKey: .deliveryState) ?? DeliveryState()
+        guard deliveryState.schema == 1 else { throw RepositoryIssue("配置来自更新版本") }
         buildHistory = try c.decodeIfPresent([BuildRecord].self, forKey: .buildHistory) ?? []
         themeMode = try c.decodeIfPresent(AppThemeMode.self, forKey: .themeMode) ?? .system
         accentPalette = try c.decodeIfPresent(AppAccentPalette.self, forKey: .accentPalette) ?? .oceanBlue
@@ -181,6 +201,8 @@ nonisolated struct PersistedState: Codable, Sendable {
 }
 
 nonisolated struct PendingReexportRequest: Equatable, Sendable {
+    var parentRecordID: UUID?
+    var evidence: ArchiveEvidence?
     let projectID: UUID
     let archivePath: String
     let targetPackagingType: PackagingType
@@ -261,6 +283,7 @@ final class AppStore {
     var botConfigs: [BotConfig] = []
     var emailConfigs: [EmailNotificationConfig] = []
     var dsymUploadConfigs: [DSYMUploadConfig] = []
+    var deliveryState = DeliveryState()
     var buildHistory: [BuildRecord] = []
 
     var themeMode: AppThemeMode = .system {
@@ -320,6 +343,8 @@ final class AppStore {
     var pendingArchiveReexportPath: String? { pendingReexportRequest?.archivePath }
 
     /// 统一构建发起互斥态：凡正在编译、检查 Git、等待签名门禁或已预占重导请求期间，一律禁止并发启动或改写重导配置
+    var repositoryImport: Task<Void, Never>?
+
     var isBuildLaunchBusy: Bool {
         isBuilding
             || isFinalizingBuild
@@ -335,7 +360,7 @@ final class AppStore {
     }
 
     @ObservationIgnored private var systemAppearanceObservation: NSKeyValueObservation?
-    @ObservationIgnored private var appActiveObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var appActiveObserver: NSObjectProtocol?
 
     var accentPalette: AppAccentPalette = .oceanBlue {
         didSet {
@@ -387,11 +412,24 @@ final class AppStore {
     var isReuploadingDSYM: Bool = false
 
     // v1.0.6: 多任务批量打包队列 + 签名与证书资产管家
-    var buildQueue: [BuildQueueItem] = []
+    var buildQueue: [BuildQueueItem] = [] {
+        didSet {
+            guard !isLoadingPersistedState else { return }
+            deliveryState.queue = buildQueue
+            persist()
+        }
+    }
     @ObservationIgnored var supersededArchives: Set<URL> = []
+    @ObservationIgnored private var pendingQueueInputCaptures: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pendingQueuedRestore: (itemID: UUID, restore: () -> Void)? = nil
     private var isFinalizingBuild = false
+    var isQueueSessionActive = false
     var activeQueueItemID: UUID? = nil
     var showBuildQueueSheet: Bool = false
+
+    func isCapturingQueueInput(for itemID: UUID) -> Bool {
+        pendingQueueInputCaptures[itemID] != nil
+    }
 
     typealias SigningAssetsLoader = @Sendable () async -> SigningAssetLoadSnapshot
 
@@ -412,6 +450,9 @@ final class AppStore {
     @ObservationIgnored var isWaitingSigningGateForBuild: Bool = false
     @ObservationIgnored var isWaitingSigningGateForStartBuild: Bool = false
     @ObservationIgnored var isWaitingSigningGateForQueue: Bool = false
+    /// 会话期内曾冻结过的外发凭据（仅驻留内存，绝不落盘），防止请求在途轮换或删除配置后后续落盘漏脱敏。
+    @ObservationIgnored var retiredRedactionSecrets: Set<String> = []
+    @ObservationIgnored var retiredCustomHeaderNames: Set<String> = []
 
     // 实时任务状态
     var scanningProjectIDs: Set<UUID> = []
@@ -490,6 +531,7 @@ final class AppStore {
             botConfigs: botConfigs,
             emailConfigs: emailConfigs,
             dsymUploadConfigs: dsymUploadConfigs,
+            deliveryState: deliveryState,
             buildHistory: buildHistory,
             themeMode: themeMode,
             accentPalette: accentPalette,
@@ -524,6 +566,9 @@ final class AppStore {
 
     // 打包前就绪度拦截弹窗 & 打包前 Git 状态提醒弹窗
     var showReadinessBlockerSheet: Bool = false
+    private var verifiedBuildInputs: String?
+    private var reviewedSource: String?
+    private var verifiedToolchain: DeliveryToolchain?
     var isCheckingPreBuildGit: Bool = false
     var isResolvingBuildConflict = false
     private var isPreparingPreset = false
@@ -592,7 +637,7 @@ final class AppStore {
     @ObservationIgnored var buildContextRefreshLoader: (@Sendable (ProjectScanResult, String, String) async -> ProjectScanResult?)? = nil
     @ObservationIgnored var buildRequestInterceptor: ((BuildRequest) -> Bool)? = nil
     @ObservationIgnored var postBuildInstallerOverride: ((String, ConnectedIOSDevice) async -> (succeeded: Bool, message: String))? = nil
-    @ObservationIgnored private var willTerminateObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var willTerminateObserver: NSObjectProtocol?
 
     init(
         inMemoryOnly: Bool = false,
@@ -633,7 +678,15 @@ final class AppStore {
             dir = appSupport.appendingPathComponent("IPABuilder", isDirectory: true)
         }
         if !inMemoryOnly {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: dir.path) {
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            } else if let attrs = try? dir.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]),
+                      attrs.isSymbolicLink == false, attrs.isDirectory == true,
+                      let perm = (try? fm.attributesOfItem(atPath: dir.path)[.posixPermissions] as? NSNumber)?.intValue,
+                      (perm & 0o077) != 0 {
+                try? fm.setAttributes([.posixPermissions: perm & 0o700], ofItemAtPath: dir.path)
+            }
         }
         self.storageURL = dir.appendingPathComponent("state.json")
         self.vaultURL = dir.appendingPathComponent(".secrets.vault")
@@ -676,6 +729,15 @@ final class AppStore {
             }
         } else {
             syncResolvedColorScheme()
+        }
+    }
+
+    deinit {
+        if let observer = willTerminateObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = appActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 
@@ -937,6 +999,7 @@ final class AppStore {
     /// 智能增量生成 Git 更新说明（优先按上次成功打包 Commit / 近期 Tag / 最近活跃窗口提炼，自动去重、过滤杂项并去噪）
     func generateSmartChangelog(for projectID: UUID) async {
         guard let proj = projects.first(where: { $0.id == projectID }) else { return }
+        let previous = effectiveChangelog(for: projectID)
         isGeneratingChangelog = true
         defer { isGeneratingChangelog = false }
 
@@ -946,6 +1009,9 @@ final class AppStore {
             maxItems: 6
         )
         if !result.text.isEmpty {
+            guard effectiveChangelog(for: projectID) == previous, projects.contains(proj),
+                  Self.review("对比工作台草稿", result.scopeLabel + "\n原稿\n" + previous + "\n新稿\n" + result.text),
+                  effectiveChangelog(for: projectID) == previous else { return }
             changelogDraftsByProject[projectID] = result.text
             if selectedProjectID == projectID {
                 changelogDraft = result.text
@@ -987,6 +1053,14 @@ final class AppStore {
     func effectiveChangelog(for projectID: UUID) -> String {
         let raw = (projectID == selectedProjectID) ? changelogDraft : (changelogDraftsByProject[projectID] ?? "")
         return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 按工程隔离写入更新说明草稿，避免跨工程串稿。
+    func setChangelogDraft(_ text: String, for projectID: UUID) {
+        changelogDraftsByProject[projectID] = text
+        if selectedProjectID == projectID {
+            changelogDraft = text
+        }
     }
 
     /// 切换选中工程时自动隔离并恢复各工程独立的更新说明草稿，防止工程 A 的变更说明串发到工程 B
@@ -1255,10 +1329,61 @@ final class AppStore {
         }
     }
 
+    /// 复验时使用打开编辑器时的工程代次，避免覆盖后台重扫或其他窗口的修改。
+    func repairBuildInput(_ original: IOSProjectRecord, arguments: String, increment: BuildIncrementStrategy) throws {
+        guard projects.contains(original), !scanningProjectIDs.contains(original.id), !isBuildLaunchBusy,
+              let scan = original.lastScan else { throw RepositoryIssue("工程已变化，请返回问题清单重新检查") }
+        _ = try BuildArguments.parse(arguments)
+        _ = try increment.plannedBuild(scan.buildNumber)
+        updateProject(original.id) {
+            $0.extraXcodebuildArgs = arguments
+            $0.buildIncrementStrategy = increment
+            $0.autoIncrementBuild = (increment == .writeToSource)
+        }
+    }
+
     /// 动态计算指定工程在当前签名模式与当前所选打包类型下的实时就绪度（带指纹记忆化缓存）
     func readinessReport(for project: IOSProjectRecord) -> BuildReadinessReport {
-        var report = signingReadiness(for: project)
+        evaluateReadiness(for: project, useCache: true)
+    }
+
+    /// 以工程副本计算就绪度但不写入共享 `readinessCache`，供模板预览等离线检查使用。
+    func evaluateReadinessUncached(for project: IOSProjectRecord) -> BuildReadinessReport {
+        evaluateReadiness(for: project, useCache: false)
+    }
+
+    private func evaluateReadiness(for project: IOSProjectRecord, useCache: Bool) -> BuildReadinessReport {
+        var report = signingReadiness(for: project, useCache: useCache)
         guard let scan = project.lastScan else { return report }
+        let dependencies = scan.dependencyStatus
+        func block(_ code: String, _ title: String, _ detail: String) {
+            report.items.append(BuildReadinessItem(id: code, title: title, detail: detail, severity: .blocker, quickAction: .rescan))
+            report.status = .blocked
+        }
+        if !project.selectedScheme.isEmpty, !scan.allSchemes.contains(project.selectedScheme) {
+            block("scheme-removed", "方案不在工程清单", project.selectedScheme)
+        }
+        if project.derivedDataPolicy == .freshDelivery {
+            if dependencies.techStack != .nativeIOS {
+                block("frozen-stack", "需核对混编生成步骤", "当前交付核验覆盖原生工程。混编项目请使用日常增量，仅保留本地结果")
+            }
+            if project.injectDisableUserScriptSandboxing || !project.extraXcodebuildArgs.isEmpty ||
+                !project.preBuildScript.isEmpty || !project.postBuildScript.isEmpty || effectiveIncrement(for: project) == .writeToSource {
+                block("frozen-settings", "请调整交付核验设置", "请启用脚本沙盒，关闭额外参数和前后脚本，将版本改为保持不变或编译期注入")
+            }
+        }
+        if dependencies.usesSPM && dependencies.spmLockValidated && dependencies.spmLockDigest == nil {
+            block("spm-lock", "请核对 SwiftPM 依赖锁", "缺少唯一、可解析且已固定提交的 Package.resolved")
+        }
+        if dependencies.usesCocoaPods && dependencies.cocoaPodsHealth != .healthy {
+            block("pods-lock", "请核对 Pods 锁文件", dependencies.cocoaPodsIssueSummary ?? scan.iosProjectDirectory)
+        }
+        if dependencies.techStack == .reactNative && !dependencies.nodeModulesReady {
+            block("node-dependencies", "缺少 Node 依赖", project.rootPath)
+        }
+        if dependencies.techStack == .flutter && !dependencies.flutterGeneratedReady {
+            block("flutter-inputs", "缺少 Flutter 生成配置", scan.iosProjectDirectory)
+        }
         do {
             _ = try effectiveIncrement(for: project).plannedBuild(scan.buildNumber)
             _ = try BuildArguments.parse(project.extraXcodebuildArgs)
@@ -1284,7 +1409,7 @@ final class AppStore {
         return .none
     }
 
-    private func signingReadiness(for project: IOSProjectRecord) -> BuildReadinessReport {
+    private func signingReadiness(for project: IOSProjectRecord, useCache: Bool = true) -> BuildReadinessReport {
         guard let scan = project.lastScan else {
             return BuildReadinessReport(
                 status: .blocked,
@@ -1320,7 +1445,7 @@ final class AppStore {
             identitiesDegraded: lastIdentitiesOutcome.isDegraded,
             teamsDegraded: lastTeamsOutcome.isDegraded
         )
-        if let cached = readinessCache[project.id], cached.key == key {
+        if useCache, let cached = readinessCache[project.id], cached.key == key {
             return cached.value
         }
 
@@ -1338,21 +1463,9 @@ final class AppStore {
             report.items.append(contentsOf: degradationBlockers)
             report.status = .blocked
         }
-        // 若勾选了 TestFlight 云端上传，提前校验本机 altool 是否就绪（避免编译 5 分钟后上传阶段报错）
-        if let activeDist,
-           activeDist.platform == .testFlight,
-           !toolchainInfo.hasAltool,
-           !inMemoryOnly {
-            report.items.append(BuildReadinessItem(
-                id: "altool-missing",
-                title: "缺少 TestFlight 上传工具 (altool)",
-                detail: "当前已选择自动上传至「\(activeDist.name)」，但本机未检测到 xcrun altool",
-                severity: .blocker,
-                suggestion: "请确认已安装完整版 Xcode，或暂时切换分发模式为「仅本地导出」"
-            ))
-            report.status = .blocked
+        if useCache {
+            readinessCache[project.id] = (key, report)
         }
-        readinessCache[project.id] = (key, report)
         return report
     }
 
@@ -1851,6 +1964,7 @@ final class AppStore {
             flutterDartDefineFile: proj.flutterDartDefineFile,
             flutterObfuscate: proj.flutterObfuscate,
             iconBadge: proj.iconBadge,
+            derivedDataPolicy: proj.derivedDataPolicy,
             runUnitTestsBeforeBuild: proj.runUnitTestsBeforeBuild
         )
     }
@@ -2147,14 +2261,27 @@ final class AppStore {
 
     // MARK: - Git 分支切换、远端同步与安全拉取
 
-    func refreshGitStatus(for projectID: UUID, fetchRemote: Bool = true) async -> GitWorkingTreeStatus? {
+    private func approveFetch(_ project: IOSProjectRecord) async -> RepositorySession.Upstream? {
+        do {
+            let repo = try await RepositorySession.open(project.rootPath)
+            let upstream = try await repo.upstream()
+            let description = "\(project.displayTitle)\n\(repo.root)\n\(upstream.address)\n\(upstream.source) → \(upstream.tracking)\n仅下载对象并更新该跟踪引用，不写 FETCH_HEAD。取消后不会回退已抓取的引用。"
+            return Self.review("抓取上游", description) ? upstream : nil
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+            return nil
+        }
+    }
+
+    func refreshGitStatus(for projectID: UUID, fetchRemote: Bool = false) async -> GitWorkingTreeStatus? {
         guard let proj = projects.first(where: { $0.id == projectID }) else { return nil }
         isOperatingGit = true
         defer { isOperatingGit = false }
 
         let status: GitWorkingTreeStatus
         if fetchRemote {
-            status = await GitService.preBuildCheck(at: proj.rootPath, fetchTimeout: 6.0)
+            guard let mapping = await approveFetch(proj) else { return nil }
+            status = await GitService.preBuildCheck(at: proj.rootPath, fetchTimeout: 6.0, approved: mapping)
         } else {
             status = await GitService.inspectWorkingTree(at: proj.rootPath)
         }
@@ -2185,11 +2312,14 @@ final class AppStore {
         isOperatingGit = true
         defer { isOperatingGit = false }
 
-        let res = await GitService.pullLatest(at: proj.rootPath)
-        showToast(res.message, isError: !res.succeeded)
-        if res.succeeded {
-            await rescanProject(id: projectID, afterBranchChange: true)
+        let related = await relatedProjects(proj)
+        let names = related.map(\.displayTitle).joined(separator: "、")
+        guard let mapping = await approveFetch(proj) else { return (false, "未抓取上游") }
+        let res = await GitService.pullLatest(at: proj.rootPath, approved: mapping) { details in
+            Self.review("快进本地分支", "\(names)\n\(details)")
         }
+        showToast(res.message, isError: !res.succeeded)
+        await refreshRelated(related)
         return res
     }
 
@@ -2210,14 +2340,46 @@ final class AppStore {
         isOperatingGit = true
         defer { isOperatingGit = false }
 
-        let res = await GitService.switchBranch(at: proj.rootPath, target: target, stashFirst: stashFirst)
+        let res = await GitService.switchBranch(at: proj.rootPath, target: target, stashFirst: stashFirst) { Self.review("切换分支", $0) }
         if res.succeeded {
             // 切换分支成功后立即对新分支执行全量工程扫描与配置重校验
-            await rescanProject(id: projectID, afterBranchChange: true)
+            await refreshRelated(relatedProjects(proj))
         } else {
             showToast("\(res.message)", isError: true)
         }
         return res
+    }
+
+    static func review(_ title: String, _ details: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 490, height: 235))
+        let text = NSTextView(frame: scroll.bounds)
+        text.isEditable = false
+        text.string = details
+        text.isVerticallyResizable = true
+        scroll.documentView = text
+        scroll.hasVerticalScroller = true
+        alert.accessoryView = scroll
+        alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+        alert.addButton(withTitle: "确认" + title).keyEquivalent = ""
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    func relatedProjects(_ project: IOSProjectRecord) async -> [IOSProjectRecord] {
+        guard let repo = try? await RepositorySession.open(project.rootPath) else { return [project] }
+        var result = [project]
+        for item in projects where item.id != project.id {
+            if let other = try? await RepositorySession.open(item.rootPath), other.common == repo.common { result.append(item) }
+        }
+        return result
+    }
+
+    func refreshRelated(_ related: [IOSProjectRecord]) async {
+        for item in related {
+            if pendingPreBuildGitAlert?.projectID == item.id { pendingPreBuildGitAlert = nil }
+            await rescanProject(id: item.id, afterBranchChange: true, bypassScanCache: true)
+        }
     }
 
     private func applyGitStatusToProject(projectID: UUID, status: GitWorkingTreeStatus) {
@@ -2279,7 +2441,7 @@ final class AppStore {
             let rootPath = proj.rootPath
             let displayName = proj.displayTitle
             Task {
-                let liveStatus = await GitService.preBuildCheck(at: rootPath, fetchTimeout: 4.5)
+                let liveStatus = await GitService.inspectWorkingTree(at: rootPath)
                 self.isCheckingPreBuildGit = false
                 guard self.projects.first(where: { $0.id == projectID }) == proj,
                       liveStatus.currentBranch == proj.lastScan?.gitInfo.currentBranch else {
@@ -2301,17 +2463,13 @@ final class AppStore {
                         status: liveStatus, retry: retry
                     )
                 } else {
-                    self.runASCPreBuildCheckAndStart(for: projectID, retry: retry)
+                    self.startBuild(for: projectID, retry: retry)
                 }
             }
             return
         }
 
-        if !bypassWarnings {
-            runASCPreBuildCheckAndStart(for: projectID, retry: retry)
-        } else {
-            startBuild(for: projectID, retry: retry)
-        }
+        startBuild(for: projectID, retry: retry)
     }
 
     /// 拉取代码或切换工程配置后，旧弹窗的确认不能授权新的分支或分发目标。
@@ -2340,7 +2498,7 @@ final class AppStore {
                 self.showToast("工作区状态已变化，请重新检查后打包", isError: true)
                 return
             }
-            self.runASCPreBuildCheckAndStart(for: context.projectID, retry: context.retry)
+            self.startBuild(for: context.projectID, retry: context.retry)
         }
     }
 
@@ -2371,6 +2529,49 @@ final class AppStore {
             return
         }
 
+        if !inMemoryOnly, pendingReexportRequest == nil, verifiedBuildInputs == nil,
+           let original = projects.first(where: { $0.id == projectID }) {
+            isCheckingPreBuildGit = true
+            Task { [weak self] in
+                guard let self else { return }
+                await self.refreshSigningAssets(force: true)
+                let toolchain = try? await DeliveryToolchain.capture(original.preferredXcodeDeveloperDir)
+                let refreshed = await self.refreshBuildContext(for: projectID)
+                let inputs = try? await RepositorySession.buildInputs(original.rootPath)
+                let source: String?
+                if let repository = try? await RepositorySession.open(original.rootPath) {
+                    let status = try? await repository.git(["status", "--short", "--branch", "--untracked-files=all"])
+                    let oid = try? await repository.git(["rev-parse", "--verify", "HEAD"])
+                    source = status.map { (oid ?? "无提交，按本地来源核验") + "\n" + $0 }
+                } else {
+                    source = original.lastScan?.gitInfo.isGitRepo == true ? nil : "无 Git，确认当前本地目录为构建来源"
+                }
+                let currentInputs = try? await RepositorySession.buildInputs(original.rootPath)
+                let spmLockOK: Bool = {
+                    guard let liveScan = self.projects.first(where: { $0.id == projectID })?.lastScan,
+                          liveScan.dependencyStatus.usesSPM else { return true }
+                    return (try? DeliveryToolchain.packageLock(liveScan)) != nil
+                }()
+                self.isCheckingPreBuildGit = false
+                guard refreshed, spmLockOK, let toolchain, let inputs, inputs == currentInputs, let source,
+                      let current = self.projects.first(where: { $0.id == projectID }),
+                      current.matchesBuildSelection(original), current.rootPath == original.rootPath,
+                      !isQueuedBuild || self.buildQueue.contains(where: { $0.id == self.activeQueueItemID && $0.inputDigest == inputs && $0.toolchain == toolchain }) else {
+                    self.showToast(spmLockOK ? "签名、工程输入或方案需要重新核对，请重新扫描" : "SwiftPM 依赖锁已缺失或变更，请先核对 Package.resolved", isError: true)
+                    if isQueuedBuild { self.finishActiveQueueItemIfNeeded(finalStatus: .failed, errorNote: spmLockOK ? "预检输入已改变" : "SwiftPM 依赖锁校验失败") }
+                    return
+                }
+                self.verifiedBuildInputs = inputs
+                self.reviewedSource = source
+                self.verifiedToolchain = toolchain
+                defer { self.verifiedBuildInputs = nil; self.reviewedSource = nil; self.verifiedToolchain = nil }
+                self.startBuild(for: projectID, isQueuedBuild: isQueuedBuild, retry: retry)
+                if isQueuedBuild, !self.isBuilding, self.activeQueueItemID != nil {
+                    self.finishActiveQueueItemIfNeeded(finalStatus: .failed, errorNote: "预检未通过")
+                }
+            }
+            return
+        }
         let reservedReexport = pendingReexportRequest
         pendingReexportRequest = nil
         if let reservedReexport, reservedReexport.projectID != projectID {
@@ -2378,12 +2579,26 @@ final class AppStore {
             return
         }
         guard var proj = projects.first(where: { $0.id == projectID }),
-              let scan = proj.lastScan else {
+              var scan = proj.lastScan else {
             showToast("请先完成工程扫描", isError: true)
             return
         }
+        let originalProject = proj
         // 重导的目标和签名只对本次归档有效，不能改变下次源码打包的默认去向。
         if let reservedReexport {
+            if let parent = buildHistory.first(where: { $0.id == reservedReexport.parentRecordID && $0.projectID == projectID }) {
+                // 重导只复用本机签名资产，身份和扩展清单属于归档时的工程。
+                scan.bundleIdentifier = parent.bundleIdentifier
+                scan.marketingVersion = parent.version
+                scan.buildNumber = parent.buildNumber
+                scan.matchedProfiles = scan.allLocalProfiles.filter { $0.matches(bundleIdentifier: parent.bundleIdentifier) }
+                scan.extensionTargets = (parent.embeddedIdentifiers ?? []).sorted().map {
+                    AppExtensionTargetInfo(name: $0, bundleIdentifier: $0, productType: "com.apple.product-type.app-extension")
+                }
+                proj.lastScan = scan
+                proj.selectedScheme = parent.scheme
+                proj.selectedConfiguration = parent.configuration
+            }
             proj.selectedPackagingType = reservedReexport.targetPackagingType
             sanitizeDistributionSelection(for: &proj)
             if proj.signingMode == .manual { autoMatchManualSigning(for: &proj) }
@@ -2422,7 +2637,10 @@ final class AppStore {
         var resolvedExtensionProfiles: [String: ProvisioningProfileInfo] = [:]
         for ext in scan.extensionTargets {
             if let uuid = proj.extensionManualProfileUUIDs[ext.bundleIdentifier],
-               let prof = scan.allLocalProfiles.first(where: { $0.uuid == uuid && !$0.isExpired }) {
+               let prof = scan.allLocalProfiles.first(where: {
+                   $0.uuid == uuid && !$0.isExpired && $0.profileType == proj.selectedPackagingType.matchingProfileType
+                       && $0.matches(bundleIdentifier: ext.bundleIdentifier) && !$0.teamID.isEmpty && $0.teamID == manualProfile?.teamID
+               }) {
                 resolvedExtensionProfiles[ext.bundleIdentifier] = prof
             } else if proj.signingMode != .manual {
                 if let autoProf = scan.allLocalProfiles.first(where: {
@@ -2435,12 +2653,7 @@ final class AppStore {
             }
         }
 
-        // 单选分发渠道：仅携带唯一选中的、已配置且与当前打包类型兼容的分发通道
-        let selectedDists: [DistributionProfile] = effectiveSelectedDistribution(for: proj).map { [$0] } ?? []
-        // 群机器人与邮件通知强依赖云端分发通道（推送的是在线安装链接而非原始 .ipa 文件）；仅本地打包时不触发通知
-        let selectedBots = effectiveSelectedBots(for: proj)
-        let selectedEmails = effectiveSelectedEmails(for: proj)
-        // dSYM 符号表上传与 IPA 云端分发完全解耦，只要勾选即可在打包后自动上传并注入 dwarf-with-dsym
+        // 构建批准只产生本地产物，外发必须从历史按步骤另审。
         let selectedDSYMs = effectiveSelectedDSYMUploads(for: proj)
 
         let managedVaultDir = ProjectScanner.managedProjectArchiveDirectory(projectName: scan.projectName, projectID: projectID)
@@ -2481,10 +2694,10 @@ final class AppStore {
             buildNumber: scan.buildNumber,
             gitBranch: scan.gitInfo.currentBranch,
             changelog: effectiveChangelog(for: proj.id),
-            distributions: selectedDists,
-            bots: selectedBots,
-            emails: selectedEmails,
-            dsymUploadConfigs: selectedDSYMs,
+            distributions: [],
+            bots: [],
+            emails: [],
+            dsymUploadConfigs: [],
             discoveredGoogleServicePlistPath: scan.discoveredGoogleServicePlistPath,
             discoveredFirebaseUploadSymbolsPath: scan.discoveredFirebaseUploadSymbolsPath,
             forceDwarfWithDSYM: !selectedDSYMs.isEmpty,
@@ -2519,11 +2732,74 @@ final class AppStore {
             }
             retry?.apply(to: &preparedRequest)
         }
+        if let path = requestedReexportArchivePath {
+            guard let reservedReexport, let parent = buildHistory.first(where: {
+                $0.id == reservedReexport.parentRecordID && $0.projectID == projectID &&
+                $0.retainedArchivePath == path && $0.evidence == reservedReexport.evidence
+            }) else {
+                showToast("历史归档记录已变化，请重新选择", isError: true)
+                return
+            }
+            if parent.evidence == nil, !inMemoryOnly, !Self.review("核验旧归档", path + "\n没有原始摘要和来源，仅允许人工核验后本地重导。") { return }
+            preparedRequest.parentEvidence = reservedReexport.evidence
+            preparedRequest.parentRecordID = parent.id
+            preparedRequest.postBuildScript = ""
+        }
+        let isProjectDefaultManual = proj.signingMode == .projectDefault && scan.codeSignStyle.lowercased() == "manual"
+        if proj.signingMode == .manual || isProjectDefaultManual {
+            let identities = scan.signingIdentities.filter { $0.name == proj.manualSigningIdentityName }
+            if proj.signingMode == .manual {
+                guard identities.count == 1, let identity = identities.first else {
+                    showToast("手动签名身份不唯一，请重新选择证书", isError: true)
+                    return
+                }
+                preparedRequest.signingFingerprint = identity.sha1
+            } else if identities.count == 1, let identity = identities.first {
+                preparedRequest.signingFingerprint = identity.sha1
+            }
+            if requestedReexportArchivePath == nil {
+                preparedRequest.requiredCapabilities = scan.entitlements
+                preparedRequest.extensionRequiredCapabilities = Dictionary(
+                    uniqueKeysWithValues: scan.extensionTargets.compactMap { ext in
+                        ext.entitlements.map { (ext.bundleIdentifier, $0) }
+                    }
+                )
+            }
+        }
+        preparedRequest.projectDefaultSignStyle = scan.codeSignStyle
+        preparedRequest.approvedInputs = verifiedBuildInputs
+        preparedRequest.approvedToolchain = verifiedToolchain
+        if let verifiedToolchain { preparedRequest.customDeveloperDir = verifiedToolchain.developer }
         let request = preparedRequest
         if let interceptor = buildRequestInterceptor, interceptor(request) {
             return
         }
 
+        let reviewLines = [
+            proj.displayTitle, launchRoot, scheme + " · " + config, request.packagingType.title,
+            request.bundleIdentifier, request.developmentTeam, verifiedBuildInputs ?? "复用归档", requestedReexportArchivePath ?? "从源码归档",
+            reviewedSource ?? request.parentEvidence?.summary ?? "旧归档未记录来源",
+            requestedReexportArchivePath == nil ? request.derivedDataPolicy.title + " · " + request.derivedDataPolicy.shortSubtitle : "重导沿用原归档来源，不重新编译",
+            verifiedToolchain?.version ?? "", verifiedToolchain?.sdk ?? "",
+            request.manualSigningIdentityName, request.signingFingerprint ?? "", request.manualProfile?.uuid ?? "",
+            request.extensionManualProfiles.map { $0.key + " · " + $0.value.uuid }.sorted().joined(separator: "\n"),
+            "工具链 " + (request.customDeveloperDir.isEmpty ? "系统选择" : request.customDeveloperDir),
+            "Build " + request.buildNumber + " → " + ((try? request.buildIncrementStrategy.plannedBuild(request.buildNumber)) ?? "待核对"),
+            "版本策略 \(request.buildIncrementStrategy.rawValue) · 允许更新签名 \(request.allowProvisioningUpdates)",
+            request.extraXcodebuildArgs, "脚本可能写文件或联网", request.preBuildScript, request.postBuildScript,
+            report.warnings.map(\.detail).joined(separator: "\n"), "不含上传与通知。来源不确定时暂停交付。"
+        ]
+        let launchID = activeQueueItemID ?? UUID()
+        guard let buildPermit = authorize("本地构建", recordID: nil, target: projectID.uuidString + "/" + launchID.uuidString,
+                                          body: reviewLines.joined(separator: "\n")),
+              projects.contains(originalProject), !isBuilding else {
+            if isQueuedBuild {
+                restorePendingQueuedProjectIfNeeded(for: activeQueueItemID)
+                finishActiveQueueItemIfNeeded(finalStatus: .cancelled, errorNote: "未批准")
+            }
+            return
+        }
+        if isQueuedBuild { pendingQueuedRestore = nil }
         let postBuildBinding = PostBuildWorkflowBinding.resolveForBuildLaunch(
             project: proj,
             isQueuedBuild: isQueuedBuild,
@@ -2547,6 +2823,7 @@ final class AppStore {
         latestBuildRecord = nil
 
         let targetLogStore = logStore
+        let liveRedactionRules = currentLogRedactionRules()
         let callbacks = BuildEngineCallbacks(
             onStageChange: { [weak self] stage, subtitle in
                 let weakStore = self
@@ -2565,7 +2842,12 @@ final class AppStore {
                 }
             },
             onLog: { level, text in
-                targetLogStore.enqueueFromBackground(level: level, text: text)
+                let scrubbed = BuildLogArchiveStore.sanitize(
+                    text,
+                    knownSecrets: liveRedactionRules.secrets,
+                    customHeaderNames: liveRedactionRules.customHeaderNames
+                )
+                targetLogStore.enqueueFromBackground(level: level, text: scrubbed)
             },
             onStageTimings: { [weak self] timings in
                 let weakStore = self
@@ -2600,7 +2882,7 @@ final class AppStore {
             var sizeAlert: SizeRegressionAlert? = nil
             if record.status == .succeeded, let currBytes = record.ipaSizeBytes {
                 let prevBytes = self.buildHistory.first {
-                    $0.projectID == projectID && $0.status == .succeeded && ($0.ipaSizeBytes ?? 0) > 0
+                    $0.projectID == projectID && $0.bundleIdentifier == record.bundleIdentifier && $0.packagingType == record.packagingType && $0.status == .succeeded && ($0.ipaSizeBytes ?? 0) > 0
                 }?.ipaSizeBytes
                 if let prevBytes {
                     record.sizeDeltaFromPreviousBytes = currBytes - prevBytes
@@ -2630,6 +2912,11 @@ final class AppStore {
                 }
             }
             self.stageNewBuildLogIfNeeded(for: record)
+            if let index = self.deliveryState.attempts.firstIndex(where: { $0.id == buildPermit }) {
+                self.deliveryState.attempts[index].resultRecordID = record.id
+                self.deliveryState.attempts[index].confirmed = record.status == .succeeded
+                self.deliveryState.attempts[index].rejected = record.status != .succeeded
+            }
             self.buildHistory.insert(record, at: 0)
             // 仅限制无产物的诊断条目，避免第 101 次构建把仍存在的文件误标为孤立文件。
             var diagnostics = 0
@@ -2680,11 +2967,6 @@ final class AppStore {
 
             switch record.status {
             case .succeeded:
-                let liveHash = request.existingArchivePath == nil ? await GitService.currentHeadShortHash(at: launchRoot) : nil
-                let resolvedHash = liveHash ?? scan.gitInfo.shortCommitHash
-                if request.existingArchivePath == nil && !resolvedHash.isEmpty {
-                    self.updateProject(projectID) { $0.lastBuiltCommitHash = resolvedHash }
-                }
                 if let failedBot = record.botOutcomes.first(where: { !$0.succeeded }) {
                     self.showToast("打包成功，但「\(failedBot.botName)」推送失败：\(failedBot.message)", isError: true)
                 } else if let failedEmail = record.emailOutcomes.first(where: { !$0.succeeded }) {
@@ -2697,7 +2979,7 @@ final class AppStore {
                     self.showToast("\(record.ipaFileName) 打包成功 (\(record.formattedFileSize))")
                 }
                 self.startTrackingTestFlightBuildIfNeeded(record: record, request: request)
-                if postBuildBinding.isActive {
+                if postBuildBinding.isActive, Self.review("执行后置操作", record.projectName + " · " + record.ipaFileName) {
                     await self.executePostBuildWorkflow(binding: postBuildBinding, record: record)
                 }
             case .failed:
@@ -2782,13 +3064,25 @@ final class AppStore {
             sourceBranch: scan.gitInfo.currentBranch,
             status: .queued
         )
-        buildQueue.append(item)
-
-        if autoStart && !isBuilding {
-            dequeueAndStartNextBuildIfNeeded()
-        } else {
-            showToast("已加入打包队列：\(item.projectName) · \(item.packagingType.shortTitle)（待执行 \(pendingQueueCount) 项）")
+        var pendingItem = item
+        if !inMemoryOnly { pendingItem.note = "正在采集输入，完成前尚未入队" }
+        buildQueue.append(pendingItem)
+        if !inMemoryOnly {
+            let captureTask = Task { [weak self, id = item.id, path = proj.rootPath] in
+                defer { self?.pendingQueueInputCaptures.removeValue(forKey: id) }
+                let initial = try? await RepositorySession.buildInputs(path)
+                let toolchain = try? await DeliveryToolchain.capture(item.queuedPreset?.customXcodeDeveloperDir ?? proj.preferredXcodeDeveloperDir)
+                let final = try? await RepositorySession.buildInputs(path)
+                let digest = toolchain != nil && initial == final ? initial : nil
+                guard let self, let index = self.buildQueue.firstIndex(where: { $0.id == id && $0.status == .queued }) else { return }
+                self.buildQueue[index].toolchain = toolchain
+                self.buildQueue[index].inputDigest = digest
+                self.buildQueue[index].note = digest == nil ? "工具链不可用或输入有变，请复验后重新入队" : (toolchain?.sdk ?? "")
+                if digest == nil { self.buildQueue[index].status = .failed }
+            }
+            pendingQueueInputCaptures[item.id] = captureTask
         }
+        showToast("已加入打包队列：\(item.projectName) · \(item.packagingType.shortTitle)（待执行 \(pendingQueueCount) 项）")
         return item
     }
 
@@ -2815,21 +3109,98 @@ final class AppStore {
             showToast("正在执行中的任务请点击「中止」停止", isError: true)
             return
         }
+        pendingQueueInputCaptures.removeValue(forKey: id)?.cancel()
         buildQueue.remove(at: idx)
     }
 
-    func clearPendingQueue() {
-        buildQueue.removeAll { $0.status == .queued }
+    /// 仅清理指定冻结快照内且仍处于待执行状态的队列项（未传快照时清理全部排队项）。
+    func clearPendingQueue(onlyIDs: Set<UUID>? = nil) {
+        for item in buildQueue where item.status == .queued {
+            if let onlyIDs, !onlyIDs.contains(item.id) { continue }
+            pendingQueueInputCaptures.removeValue(forKey: item.id)?.cancel()
+        }
+        buildQueue.removeAll { item in
+            guard item.status == .queued else { return false }
+            if let onlyIDs { return onlyIDs.contains(item.id) }
+            return true
+        }
+        if activeQueueItemID == nil { isQueueSessionActive = false }
         showToast("已清空排队中的待构建任务")
+    }
+
+    /// 持久化保存模板：只读态或落盘失败时回滚内存列表并保留用户当前编辑草稿，绝不误报“已保存”。
+    func saveTemplateAndPersist(_ template: BuildTemplate) -> Result<BuildTemplate, Error> {
+        guard !storageReadFailed else {
+            let err = RepositoryIssue("原配置读取失败，已进入只读保护，模板未保存")
+            showToast(err.localizedDescription, isError: true)
+            return .failure(err)
+        }
+        let previousTemplates = deliveryState.templates
+        do {
+            let saved = try deliveryState.saveTemplate(template)
+            if !inMemoryOnly {
+                persist(immediately: true)
+                let tracker = persistCommitTracker
+                let committed = Self.persistQueue.sync { tracker.committedGeneration } == persistGeneration
+                guard committed else {
+                    deliveryState.templates = previousTemplates
+                    let err = RepositoryIssue("模板落盘保存失败，已恢复已存列表并保留当前编辑草稿")
+                    showToast(err.localizedDescription, isError: true)
+                    return .failure(err)
+                }
+            }
+            showToast("已保存模板「\(saved.name)」")
+            return .success(saved)
+        } catch {
+            deliveryState.templates = previousTemplates
+            showToast(error.localizedDescription, isError: true)
+            return .failure(error)
+        }
+    }
+
+    /// 复核已保存模板 ID 与修订号后执行删除，只读态或落盘失败时回滚。
+    @discardableResult
+    func deleteSavedTemplate(id: UUID, expectedRevision: Int) -> Bool {
+        guard !storageReadFailed else {
+            showToast("原配置读取失败，已进入只读保护，无法删除模板", isError: true)
+            return false
+        }
+        guard let existing = deliveryState.templates.first(where: { $0.id == id && $0.revision == expectedRevision }) else {
+            showToast("模板已变更或不存在，请重新打开确认", isError: true)
+            return false
+        }
+        let previousTemplates = deliveryState.templates
+        deliveryState.templates.removeAll { $0.id == existing.id && $0.revision == existing.revision }
+        if !inMemoryOnly {
+            persist(immediately: true)
+            let tracker = persistCommitTracker
+            let committed = Self.persistQueue.sync { tracker.committedGeneration } == persistGeneration
+            guard committed else {
+                deliveryState.templates = previousTemplates
+                showToast("删除模板落盘失败，已恢复原列表", isError: true)
+                return false
+            }
+        }
+        showToast("已删除模板「\(existing.name)」")
+        return true
     }
 
     func clearCompletedQueueItems() {
         buildQueue.removeAll { $0.status == .succeeded || $0.status == .failed || $0.status == .cancelled }
     }
 
+    private func restorePendingQueuedProjectIfNeeded(for itemID: UUID?) {
+        guard let itemID, let pending = pendingQueuedRestore, pending.itemID == itemID else { return }
+        pendingQueuedRestore = nil
+        pending.restore()
+    }
+
     func dequeueAndStartNextBuildIfNeeded() {
         guard !isBuildLaunchBusy, !isWaitingSigningGateForQueue else { return }
-        guard buildQueue.contains(where: { $0.status == .queued }) else { return }
+        guard buildQueue.contains(where: { $0.status == .queued }) else {
+            isQueueSessionActive = false
+            return
+        }
 
         // 队列预设应用与标 running 前先确保签名资产刷新收敛，避免等待期提前改动签名或按旧资产打包
         if needsToWaitForSigningAssetsBeforeBuild {
@@ -2843,12 +3214,28 @@ final class AppStore {
             return
         }
 
+        isQueueSessionActive = true
         var cursor = buildQueue.startIndex
         while cursor < buildQueue.endIndex {
             let idx = cursor
             cursor += 1
             guard buildQueue[idx].status == .queued else { continue }
             let nextItem = buildQueue[idx]
+            if !inMemoryOnly && nextItem.inputDigest == nil {
+                if let captureTask = pendingQueueInputCaptures[nextItem.id] {
+                    isWaitingSigningGateForQueue = true
+                    Task { @MainActor [weak self] in
+                        await captureTask.value
+                        guard let self else { return }
+                        self.isWaitingSigningGateForQueue = false
+                        self.dequeueAndStartNextBuildIfNeeded()
+                    }
+                    return
+                }
+                buildQueue[idx].status = .failed
+                buildQueue[idx].note = "缺少输入摘要，请重新入队"
+                continue
+            }
             guard let project = projects.first(where: { $0.id == nextItem.projectID }) else {
                 buildQueue[idx].status = .failed
                 buildQueue[idx].note = "工程已被移除"
@@ -2863,19 +3250,39 @@ final class AppStore {
                     continue
                 }
             }
+            if !inMemoryOnly {
+                isWaitingSigningGateForQueue = true
+                Task { [weak self] in
+                    let live = try? await RepositorySession.buildInputs(project.rootPath)
+                    guard let self else { return }
+                    self.isWaitingSigningGateForQueue = false
+                    guard let index = self.buildQueue.firstIndex(where: { $0.id == nextItem.id && $0.status == .queued }) else {
+                        self.dequeueAndStartNextBuildIfNeeded()
+                        return
+                    }
+                    guard live == nextItem.inputDigest, self.buildQueue[index] == nextItem,
+                          self.projects.first(where: { $0.id == project.id }) == project else {
+                        self.buildQueue[index].note = "出队前工程或输入已变化，未套用方案，请重新入队"
+                        self.buildQueue[index].status = .failed
+                        self.dequeueAndStartNextBuildIfNeeded()
+                        return
+                    }
+                    self.startQueuedBuild(nextItem, at: index)
+                    if !self.isBuildLaunchBusy && !self.isWaitingSigningGateForQueue { self.dequeueAndStartNextBuildIfNeeded() }
+                }
+                return
+            }
             startQueuedBuild(nextItem, at: idx)
-            if isBuilding || isWaitingSigningGateForQueue { return }
+            if isBuilding || isCheckingPreBuildGit || isWaitingSigningGateForQueue { return }
+        }
+        // 循环结束未启动任何任务时必须复位会话标记，防止后续人工单次构建意外触发闲置队列。
+        if !isBuilding && !isCheckingPreBuildGit && !isWaitingSigningGateForQueue && activeQueueItemID == nil {
+            isQueueSessionActive = false
         }
     }
 
     private func startQueuedBuild(_ nextItem: BuildQueueItem, at idx: Int) {
         guard let before = projects.first(where: { $0.id == nextItem.projectID }) else { return }
-        if let target = nextItem.queuedPreset?.selectedDistributionID,
-           !distributionProfiles.contains(where: { $0.id == target && $0.isEnabled && $0.isConfigured && $0.platform.compatibility(with: nextItem.packagingType).compatible }) {
-            buildQueue[idx].status = .failed
-            buildQueue[idx].note = "原分发目标已不可用，请重新入队"
-            return
-        }
         updateProject(nextItem.projectID) { proj in
             if let preset = nextItem.queuedPreset {
                 proj.restoreBuildOptions(preset)
@@ -2900,20 +3307,38 @@ final class AppStore {
 
         guard let pending = projects.first(where: { $0.id == nextItem.projectID }) else { return }
         let expectedOptions = makeBuildPreset(from: pending, name: "本次配置")
+        // 刷新只能替换扫描结果。等待时发生人工编辑则保留新配置，不用旧快照覆盖。
+        func restoreIfUnedited(_ store: AppStore) {
+            guard let current = store.projects.first(where: { $0.id == pending.id }) else { return }
+            var expected = pending
+            expected.lastScan = current.lastScan
+            guard current == expected else { return }
+            store.updateProject(before.id) { $0 = before }
+        }
         let changed = before.lastScan?.activeScheme != nextItem.scheme
             || before.lastScan?.activeConfiguration != nextItem.configuration
             || before.preferredXcodeDeveloperDir != nextItem.queuedPreset?.customXcodeDeveloperDir
         let checkGit = before.lastScan?.gitInfo.isGitRepo == true
         guard (changed && (!inMemoryOnly || buildContextRefreshLoader != nil)) || (checkGit && !inMemoryOnly) else {
+            pendingQueuedRestore = (nextItem.id, { [weak self] in
+                guard let self else { return }
+                restoreIfUnedited(self)
+            })
             launchQueuedItem(nextItem, at: idx)
+            if buildQueue.first(where: { $0.id == nextItem.id })?.status == .failed {
+                restorePendingQueuedProjectIfNeeded(for: nextItem.id)
+            }
             return
         }
         isWaitingSigningGateForQueue = true
         Task { [weak self] in
             guard let self else { return }
             defer {
+                if self.buildQueue.first(where: { $0.id == nextItem.id })?.status != .running {
+                    restoreIfUnedited(self)
+                }
                 self.isWaitingSigningGateForQueue = false
-                if !self.isBuilding { self.dequeueAndStartNextBuildIfNeeded() }
+                if !self.isBuilding && !self.isCheckingPreBuildGit { self.dequeueAndStartNextBuildIfNeeded() }
             }
             // 仅更换 Xcode 时 Scheme 名称可能完全相同，不能用名称相等推断刷新成功。
             if changed, !(await self.refreshBuildContext(for: nextItem.projectID)) {
@@ -2922,20 +3347,23 @@ final class AppStore {
                 self.buildQueue[index].note = "未能确认工程配置与工具链，已停止本项"
                 return
             }
-            let live = checkGit ? await GitService.preBuildCheck(at: before.rootPath, fetchTimeout: 4.5) : nil
+            let live = checkGit ? await GitService.inspectWorkingTree(at: before.rootPath) : nil
             guard let index = self.buildQueue.firstIndex(where: { $0.id == nextItem.id && $0.status == .queued }) else { return }
             guard let current = self.projects.first(where: { $0.id == nextItem.projectID }),
                   current.lastScan?.activeScheme == nextItem.scheme,
                   current.lastScan?.activeConfiguration == nextItem.configuration,
                   current.selectedScheme == nextItem.scheme, current.selectedConfiguration == nextItem.configuration,
                   self.queuedOptionsMatch(current, expected: expectedOptions),
-                  self.effectiveSelectedDistribution(for: current)?.id == nextItem.queuedPreset?.selectedDistributionID,
                   nextItem.presetID == nil || current.presets.contains(where: { $0 == nextItem.queuedPreset }),
                   live == nil || (live?.isGitRepo == true && live?.currentBranch == nextItem.sourceBranch && live?.needsPreBuildAttention == false) else {
                 self.buildQueue[index].status = .failed
                 self.buildQueue[index].note = "工程配置或 Git 状态已变化，请检查后重新入队"
                 return
             }
+            self.pendingQueuedRestore = (nextItem.id, { [weak self] in
+                guard let self else { return }
+                restoreIfUnedited(self)
+            })
             self.launchQueuedItem(nextItem, at: index)
         }
     }
@@ -2951,18 +3379,25 @@ final class AppStore {
         activeQueueItemID = nextItem.id
         startBuild(for: nextItem.projectID, isQueuedBuild: true)
         // 若 startBuild 因就绪度门禁未能进入 running（且未在等待签名资产收敛门禁），及时标记失败并继续下一项
-        if !isBuilding && !isWaitingSigningGateForStartBuild {
+        if !isBuilding && !isCheckingPreBuildGit && !isWaitingSigningGateForStartBuild && activeQueueItemID == nextItem.id {
             if let freshIdx = buildQueue.firstIndex(where: { $0.id == nextItem.id }) {
                 buildQueue[freshIdx].status = .failed
                 buildQueue[freshIdx].note = "未通过打包前就绪度检查"
             }
+            restorePendingQueuedProjectIfNeeded(for: nextItem.id)
             activeQueueItemID = nil
         }
     }
 
     private func finishActiveQueueItemIfNeeded(finalStatus: BuildStatus, errorNote: String?) {
-        if let activeQID = activeQueueItemID,
-           let idx = buildQueue.firstIndex(where: { $0.id == activeQID }) {
+        // 仅当本次完成的是队列任务时才流转队列；人工单次构建绝不触发闲置队列。
+        guard let activeQID = activeQueueItemID else { return }
+        if finalStatus != .succeeded {
+            restorePendingQueuedProjectIfNeeded(for: activeQID)
+        } else {
+            pendingQueuedRestore = nil
+        }
+        if let idx = buildQueue.firstIndex(where: { $0.id == activeQID }) {
             switch finalStatus {
             case .succeeded:
                 buildQueue[idx].status = .succeeded
@@ -2974,10 +3409,11 @@ final class AppStore {
                 buildQueue[idx].note = errorNote ?? "构建失败"
             }
         }
+        if pendingQueueCount == 0 || finalStatus == .cancelled { isQueueSessionActive = false }
         activeQueueItemID = nil
 
         // 用户主动中止当前构建时不自动续跑，保留队列供用户决定继续或清空
-        if finalStatus != .cancelled && pendingQueueCount > 0 {
+        if finalStatus != .cancelled && pendingQueueCount > 0 && isQueueSessionActive {
             dequeueAndStartNextBuildIfNeeded()
         }
     }
@@ -2998,7 +3434,7 @@ final class AppStore {
         let root = URL(fileURLWithPath: directory).appendingPathComponent("RetainedArchives").standardizedFileURL
         let foreign = Set(buildHistory.filter { $0.projectID != projectID }.compactMap(\.retainedArchivePath))
         for index in buildHistory.indices where buildHistory[index].projectID == projectID {
-            guard let path = buildHistory[index].retainedArchivePath, path != keeping, !foreign.contains(path) else { continue }
+            guard buildHistory[index].evidence == nil, let path = buildHistory[index].retainedArchivePath, path != keeping, !foreign.contains(path) else { continue }
             let url = URL(fileURLWithPath: path).standardizedFileURL
             guard url.deletingLastPathComponent().path == root.path, url.pathExtension == "xcarchive",
                   UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil else { continue }
@@ -3009,15 +3445,19 @@ final class AppStore {
 
     // MARK: - Managed IPA & dSYM Vault Access & Export
 
-    func exportIPA(at sourcePath: String) {
-        exportManagedFile(at: sourcePath, panelTitle: "导出 IPA 安装包")
+    func exportIPA(at sourcePath: String, record: BuildRecord? = nil) {
+        exportManagedFile(at: sourcePath, panelTitle: "导出 IPA 安装包", evidence: record?.evidence, digest: record?.evidence?.ipaDigest)
     }
 
-    func exportDSYM(at sourcePath: String) {
-        exportManagedFile(at: sourcePath, panelTitle: "导出 dSYM 符号表")
+    func exportDSYM(at sourcePath: String, record: BuildRecord) {
+        exportManagedFile(at: sourcePath, panelTitle: "导出 dSYM 符号表", evidence: record.evidence, digest: record.evidence?.symbolsDigest)
     }
 
-    private func exportManagedFile(at sourcePath: String, panelTitle: String) {
+    private func exportManagedFile(at sourcePath: String, panelTitle: String, evidence: ArchiveEvidence?, digest: String?) {
+        guard evidence == nil || digest != nil else {
+            showToast("缺少文件摘要，无法核对原件", isError: true)
+            return
+        }
         let sourceURL = URL(fileURLWithPath: sourcePath)
         guard FileManager.default.fileExists(atPath: sourcePath) else {
             showToast("目标文件不存在或已被移除", isError: true)
@@ -3031,7 +3471,7 @@ final class AppStore {
             Task { [weak self] in
                 do {
                     try await Task.detached(priority: .userInitiated) {
-                        try ManagedArtifactExport.copy(from: sourceURL, to: destURL)
+                        try ManagedArtifactExport.copy(from: sourceURL, to: destURL, expected: digest)
                     }.value
                     self?.showToast("已成功导出至：\(destURL.lastPathComponent)")
                     NSWorkspace.shared.activateFileViewerSelecting([destURL])
@@ -3047,11 +3487,17 @@ final class AppStore {
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
     }
 
+    func sanitizeLogTextForDisplay(_ raw: String) -> String {
+        let rules = currentLogRedactionRules()
+        return BuildLogArchiveStore.sanitize(raw, knownSecrets: rules.secrets, customHeaderNames: rules.customHeaderNames)
+    }
+
     func exportBuildLogs(defaultName: String, content: String) {
         guard !content.isEmpty else {
             showToast("当前没有可导出的日志内容", isError: true)
             return
         }
+        let sanitized = sanitizeLogTextForDisplay(content)
         let panel = NSSavePanel()
         panel.title = "导出构建日志"
         panel.nameFieldStringValue = defaultName.hasSuffix(".log") || defaultName.hasSuffix(".txt")
@@ -3060,7 +3506,7 @@ final class AppStore {
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let dest = panel.url {
             do {
-                try content.write(to: dest, atomically: true, encoding: .utf8)
+                try sanitized.write(to: dest, atomically: true, encoding: .utf8)
                 showToast("已导出日志：\(dest.lastPathComponent)")
                 NSWorkspace.shared.activateFileViewerSelecting([dest])
             } catch {
@@ -3208,18 +3654,26 @@ final class AppStore {
     /// 后台批量预热构建历史与最近产物的磁盘存在性状态（避免 SwiftUI 列表渲染期同步调用 FileManager.fileExists）
     func refreshHistoryFileAvailability() {
         var paths: [String] = []
-        paths.reserveCapacity(buildHistory.count * 2 + 2)
+        paths.reserveCapacity(buildHistory.count * 3 + 3)
         for rec in buildHistory {
             if let ipa = rec.ipaPath { paths.append(ipa) }
             if let dsym = rec.dsymZipPath { paths.append(dsym) }
+            if let archive = rec.retainedArchivePath { paths.append(archive) }
         }
         if let ipa = latestBuildRecord?.ipaPath { paths.append(ipa) }
         if let dsym = latestBuildRecord?.dsymZipPath { paths.append(dsym) }
+        if let archive = latestBuildRecord?.retainedArchivePath { paths.append(archive) }
         fileAvailability.prime(paths: paths)
     }
 
     @discardableResult
-    private func removeHistoryRecords(_ targets: [BuildRecord], deleteFiles: Bool) -> (removedCount: Int, freedBytes: Int64) {
+    func removeHistoryRecords(_ targets: [BuildRecord], deleteFiles: Bool) -> (removedCount: Int, freedBytes: Int64) {
+        let pending = Set(deliveryState.attempts.filter { !$0.confirmed }.compactMap(\.recordID))
+        guard !isBuildLaunchBusy, !isReuploadingDSYM, !isRedistributing, resendingNotificationRecordIDs.isEmpty,
+              !targets.contains(where: { pending.contains($0.id) }) else {
+            showToast("产物在用或回执待核对，已保留记录", isError: true)
+            return (0, 0)
+        }
         let removeIDs = Set(targets.map(\.id))
         guard !removeIDs.isEmpty else { return (0, 0) }
 
@@ -3237,6 +3691,7 @@ final class AppStore {
         }
 
         buildHistory.removeAll { removeIDs.contains($0.id) }
+        deliveryState.pruneOrphanedRecords(removedRecordIDs: removeIDs)
         if let latest = latestBuildRecord, removeIDs.contains(latest.id) {
             latestBuildRecord = nil
             if !isBuilding {
@@ -3356,6 +3811,14 @@ final class AppStore {
         }
 
         let rec = buildHistory[idx]
+        guard profile.identifiedDestination else {
+            return DistributionOutcome(profileName: profile.name, platform: profile.platform, succeeded: false,
+                                       message: "请在分发配置中填写平台账号与目标应用的公开标识")
+        }
+        guard rec.evidence == nil, profile.platform != .testFlight else {
+            return DistributionOutcome(profileName: profile.name, platform: profile.platform, succeeded: false,
+                message: profile.platform == .testFlight ? "无法排除平台自动分组或通知，暂停上传" : "归档来源未证明全程一致，已暂停交付")
+        }
         guard !isRedistributing, !resendingNotificationRecordIDs.contains(recordID) else {
             let message = "正在补传或发送通知，请等待当前任务结束"
             showToast(message, isError: true)
@@ -3371,9 +3834,16 @@ final class AppStore {
             redistributionProgressMessage = ""
         }
 
+        let staging = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let copy = staging.appendingPathComponent("Delivery.ipa")
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let frozen: FrozenDeliveryFile
         do {
+            frozen = try await Task.detached(priority: .utility) {
+                try FrozenDeliveryFile(source: ipaPath, destination: copy, expected: rec.evidence?.ipaDigest)
+            }.value
             let expected = BuildArtifactIdentity(identifier: rec.bundleIdentifier, version: rec.version, build: rec.buildNumber)
-            _ = try await BuildArtifactValidator.validate(URL(fileURLWithPath: ipaPath), expected: expected, expectedExtensions: rec.embeddedIdentifiers, cancellation: ProcessCancellationBox())
+            _ = try await BuildArtifactValidator.validate(copy, expected: expected, expectedExtensions: rec.embeddedIdentifiers, cancellation: ProcessCancellationBox())
             guard profile.isEnabled, profile.isConfigured, profile.platform.compatibility(with: rec.packagingType).compatible,
                   distributionProfiles.contains(profile), buildHistory.contains(where: { $0.id == recordID && $0.ipaPath == ipaPath }) else {
                 return DistributionOutcome(profileName: profile.name, platform: profile.platform, succeeded: false, message: "产物或渠道已变化，请重新确认")
@@ -3382,8 +3852,17 @@ final class AppStore {
             showToast(error.localizedDescription, isError: true)
             return DistributionOutcome(profileName: profile.name, platform: profile.platform, succeeded: false, message: error.localizedDescription)
         }
-        let outcome = await DistributionService.distribute(
-            ipaPath: ipaPath,
+        guard let key = try? DeliveryState.destination(rec, profile),
+              let permit = authorize("分发旧产物", recordID: recordID, target: key,
+                                     body: "来源未知，请人工核验\n\(rec.bundleIdentifier) · \(rec.version) (\(rec.buildNumber))\n\(profile.name) · \(profile.id)\n\(profile.deliveryDestinationLabel)\n\(profile.destinationIdentity.prefix(3).joined(separator: " · "))\n\(frozen.digest)\n\(changelog)"),
+              await frozen.unchanged(), distributionProfiles.contains(profile), buildHistory.contains(rec), !Task.isCancelled else {
+            return DistributionOutcome(profileName: profile.name, platform: profile.platform, succeeded: false, message: "未获批准或结果待核对")
+        }
+        // 外发前冻结本次请求的全部敏感凭据（含可能短于 4 字符的安装密码），防止请求在途轮换或删除配置后漏脱敏
+        let frozenRules = Self.frozenSecrets(for: profile, bots: selectedBots, emails: selectedEmails)
+        recordFrozenRedactionRules(frozenRules)
+        let rawOutcome = await DistributionService.distribute(
+            ipaPath: copy.path,
             bundleID: rec.bundleIdentifier,
             appName: rec.projectName,
             version: rec.version,
@@ -3394,10 +3873,26 @@ final class AppStore {
             let weakStore = self
             Task { @MainActor in
                 guard let weakStore, weakStore.redistributionID == operationID else { return }
-                weakStore.redistributionProgressMessage = line
+                weakStore.redistributionProgressMessage = weakStore.sanitizeDistributionText(
+                    line,
+                    frozenSecrets: frozenRules.secrets,
+                    frozenCustomHeaderNames: frozenRules.customHeaderNames
+                )
             }
         }
+        var outcome = rawOutcome
+        outcome.message = sanitizeDistributionText(
+            rawOutcome.message,
+            frozenSecrets: frozenRules.secrets,
+            frozenCustomHeaderNames: frozenRules.customHeaderNames
+        )
 
+        if outcome.succeeded {
+            deliveryState.confirmDelivery(permit, forward: nil, trusted: false)
+            persist(immediately: true)
+        } else {
+            completeAttempt(permit, success: false)
+        }
         var botResults: [BotNotificationOutcome] = []
         var emailResults: [EmailNotificationOutcome] = []
         if outcome.supportsNotification, !Task.isCancelled {
@@ -3418,23 +3913,43 @@ final class AppStore {
                     errorSummary: nil
                 )
                 redistributionProgressMessage = "上传成功，正在发送通知…"
-                let plan = NotificationResendPlan(record: rec, bots: selectedBots, emails: selectedEmails)
+                let plan = NotificationResendPlan(record: rec, delivery: outcome, bots: selectedBots, emails: selectedEmails)
                 (botResults, emailResults) = await sendHistoryNotifications(plan, context: ctx, requiresProjectSelection: false)
             }
         }
 
         if let freshIdx = buildHistory.firstIndex(where: { $0.id == recordID }) {
-            buildHistory[freshIdx].distributionOutcomes.insert(outcome, at: 0)
-            if !botResults.isEmpty {
-                buildHistory[freshIdx].botOutcomes.append(contentsOf: botResults)
+            let safeBotResults = botResults.map { item -> BotNotificationOutcome in
+                var copy = item
+                copy.message = sanitizeDistributionText(
+                    item.message,
+                    frozenSecrets: frozenRules.secrets,
+                    frozenCustomHeaderNames: frozenRules.customHeaderNames
+                )
+                return copy
             }
-            if !emailResults.isEmpty {
-                buildHistory[freshIdx].emailOutcomes.append(contentsOf: emailResults)
+            let safeEmailResults = emailResults.map { item -> EmailNotificationOutcome in
+                var copy = item
+                copy.message = sanitizeDistributionText(
+                    item.message,
+                    frozenSecrets: frozenRules.secrets,
+                    frozenCustomHeaderNames: frozenRules.customHeaderNames
+                )
+                return copy
+            }
+            buildHistory[freshIdx].distributionOutcomes.insert(outcome, at: 0)
+            if !safeBotResults.isEmpty {
+                buildHistory[freshIdx].botOutcomes.append(contentsOf: safeBotResults)
+            }
+            if !safeEmailResults.isEmpty {
+                buildHistory[freshIdx].emailOutcomes.append(contentsOf: safeEmailResults)
             }
             if !changelog.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 buildHistory[freshIdx].changelog = changelog
             }
             persist()
+            botResults = safeBotResults
+            emailResults = safeEmailResults
         }
 
         if !outcome.succeeded {
@@ -3447,6 +3962,53 @@ final class AppStore {
             showToast("已补传至「\(profile.name)」")
         }
         return outcome
+    }
+
+    /// 冻结单次外发请求发起前涉及的全部敏感凭据（含可能短于 4 字符的安装密码），防止请求在途轮换或删除配置后回执漏脱敏。
+    nonisolated static func frozenSecrets(
+        for profile: DistributionProfile,
+        bots: [BotConfig] = [],
+        emails: [EmailNotificationConfig] = []
+    ) -> (secrets: [String], customHeaderNames: [String]) {
+        Self.collectLogRedactionRules(
+            distributions: [profile],
+            bots: bots,
+            emails: emails,
+            dsymConfigs: []
+        )
+    }
+
+    /// 登记会话期内已冻结过的敏感凭据，供后续落盘统一联合脱敏（有界上限 128 项，绝不落盘）。
+    func recordFrozenRedactionRules(_ rules: (secrets: [String], customHeaderNames: [String])) {
+        for s in rules.secrets where !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if retiredRedactionSecrets.count >= 128, let first = retiredRedactionSecrets.first {
+                retiredRedactionSecrets.remove(first)
+            }
+            retiredRedactionSecrets.insert(s)
+        }
+        for h in rules.customHeaderNames where !h.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if retiredCustomHeaderNames.count >= 64, let first = retiredCustomHeaderNames.first {
+                retiredCustomHeaderNames.remove(first)
+            }
+            retiredCustomHeaderNames.insert(h)
+        }
+    }
+
+    /// 使用「外发前冻结凭据 ∪ 当前最新配置凭据」联合过滤回执摘要与提示（对本次请求的冻结凭据不跳过短密码）。
+    func sanitizeDistributionText(
+        _ raw: String,
+        frozenSecrets: [String],
+        frozenCustomHeaderNames: [String] = []
+    ) -> String {
+        let current = currentLogRedactionRules()
+        let unionExact = Array(Set(frozenSecrets).union(retiredRedactionSecrets))
+        let unionHeaders = Array(Set(current.customHeaderNames).union(frozenCustomHeaderNames).union(retiredCustomHeaderNames))
+        return BuildLogArchiveStore.sanitize(
+            raw,
+            knownSecrets: current.secrets,
+            exactSecrets: unionExact,
+            customHeaderNames: unionHeaders
+        )
     }
 
     // MARK: - v1.0.1: 团队配置安全导出 / 导入
@@ -3790,9 +4352,18 @@ final class AppStore {
         isReuploadingDSYM = true
         defer { isReuploadingDSYM = false }
 
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let frozen: FrozenDeliveryFile
+        do {
+            frozen = try await Task.detached(priority: .utility) {
+                try FrozenDeliveryFile(source: dsymPath, destination: directory.appendingPathComponent("Symbols.dSYM.zip"),
+                                       expected: record.evidence?.symbolsDigest)
+            }.value
+        } catch { showToast(error.localizedDescription, isError: true); return [] }
         let projScan = projects.first(where: { $0.id == record.projectID })?.lastScan
         let context = DSYMUploadContext(
-            dsymZipPath: dsymPath,
+            dsymZipPath: frozen.url.path,
             unzippedDSYMsDir: nil,
             bundleID: record.bundleIdentifier,
             version: record.version,
@@ -3804,7 +4375,12 @@ final class AppStore {
 
         var outcomes: [DSYMUploadOutcome] = []
         for cfg in targets {
+            guard record.evidence == nil, buildHistory.contains(record), dsymUploadConfigs.contains(cfg),
+                  let permit = authorize("上传符号", recordID: record.id, target: cfg.id.uuidString,
+                                         body: "\(record.bundleIdentifier) · \(record.version)\n\(cfg.name) · \(cfg.id)\n\(dsymPath)\n\(frozen.digest)"),
+                  await frozen.unchanged(), !Task.isCancelled, buildHistory.contains(record), dsymUploadConfigs.contains(cfg) else { continue }
             let outcome = await DSYMUploadService.upload(config: cfg, context: context) { _, _ in }
+            completeAttempt(permit, success: outcome.succeeded)
             outcomes.append(outcome)
         }
 
@@ -3821,6 +4397,7 @@ final class AppStore {
             persist()
         }
 
+        guard !outcomes.isEmpty else { showToast("未上传符号，请核对来源与审批状态", isError: true); return [] }
         let okCount = outcomes.filter(\.succeeded).count
         if okCount == outcomes.count {
             showToast("已成功补传 dSYM 至 \(okCount) 个平台")
@@ -3837,12 +4414,12 @@ final class AppStore {
     /// - Returns: 当前所属工程明确勾选且仍可用的通知方案，无法安全发送时返回空值。
     func notificationResendPlan(for record: BuildRecord) -> NotificationResendPlan? {
         guard buildHistory.contains(record),
-              record.canNotifyDelivery,
+              let delivery = record.distributionOutcomes.first(where: { $0.supportsNotification }),
               let project = projects.first(where: { $0.id == record.projectID }) else { return nil }
         let bots = botConfigs.filter { project.selectedBotIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
         let emails = emailConfigs.filter { project.selectedEmailIDs.contains($0.id) && $0.isEnabled && $0.isConfigured }
         guard !bots.isEmpty || !emails.isEmpty else { return nil }
-        return NotificationResendPlan(record: record, bots: bots, emails: emails)
+        return NotificationResendPlan(record: record, delivery: delivery, bots: bots, emails: emails)
     }
 
     func resendBotNotifications(confirmed plan: NotificationResendPlan) async {
@@ -3872,7 +4449,7 @@ final class AppStore {
             ipaSize: record.formattedFileSize,
             duration: record.formattedDuration,
             changelog: record.changelog,
-            downloadURL: record.primaryDownloadURL,
+            downloadURL: plan.delivery.installationLink,
             succeeded: record.canNotifyDelivery,
             errorSummary: nil
         )
@@ -3884,12 +4461,26 @@ final class AppStore {
             persist()
         }
         let okCount = bots.filter(\.succeeded).count + emails.filter(\.succeeded).count
+        let attemptedCount = bots.count + emails.count
         let firstError = bots.first(where: { !$0.succeeded })?.message ?? emails.first(where: { !$0.succeeded })?.message
-        if okCount == 0, let firstError {
+        if attemptedCount == 0 {
+            showToast("未发送任何通知，请检查链接、渠道状态与审批结果", isError: true)
+        } else if okCount == 0, let firstError {
             showToast("推送失败：\(firstError)", isError: true)
         } else {
             showToast("已重新发送通知：成功 \(okCount)/\(totalTargets)", isError: okCount < totalTargets)
         }
+    }
+
+    /// 供测试与发送路径统一确定通知锚点：常规渠道必须具合法安装链接，TestFlight 允许以唯一交付标识发送提交通知。
+    nonisolated static func notificationTargetAnchor(delivery: DistributionOutcome, downloadURL: String?) -> (anchor: String, displayLink: String)? {
+        if let link = downloadURL, !link.isEmpty {
+            return (link, link)
+        }
+        if delivery.platform == .testFlight && delivery.succeeded {
+            return ("testflight:\(delivery.id.uuidString)", "TestFlight 提交通知（无安装链接）")
+        }
+        return nil
     }
 
     /// 发送期间用户仍可编辑配置，每次异步返回后都要尊重已撤销的目标。
@@ -3905,7 +4496,12 @@ final class AppStore {
         var emails: [EmailNotificationOutcome] = []
         let reason = "产物或通知配置已变化，已跳过，请重新确认"
         func isCurrent() -> Bool {
-            buildHistory.contains(plan.record) && !Task.isCancelled
+            buildHistory.contains(plan.record) && !Task.isCancelled && plan.delivery.supportsNotification
+                && plan.delivery.installationLink == context.downloadURL
+                && (!requiresProjectSelection || plan.record.distributionOutcomes.contains(plan.delivery))
+        }
+        guard let targetInfo = Self.notificationTargetAnchor(delivery: plan.delivery, downloadURL: context.downloadURL) else {
+            return ([], [])
         }
         for bot in plan.bots {
             let project = projects.first { $0.id == plan.record.projectID }
@@ -3914,7 +4510,12 @@ final class AppStore {
                 bots.append(.init(botName: bot.name, platform: bot.platform, succeeded: false, message: reason))
                 continue
             }
-            bots.append(await BotNotifierService.send(bot: bot, context: context))
+            guard let permit = authorize("机器人通知", recordID: plan.record.id, target: bot.id.uuidString + "|" + targetInfo.anchor, deliveryID: plan.delivery.id,
+                                         body: "交付 \(plan.delivery.id)\n\(bot.name) · \(bot.id)\n\(targetInfo.displayLink)\n\(context.render(bot.customTitleTemplate))\n\(context.render(bot.customBodyTemplate))"),
+                  isCurrent(), botConfigs.contains(bot) else { continue }
+            let result = await BotNotifierService.send(bot: bot, context: context)
+            completeAttempt(permit, success: result.succeeded)
+            bots.append(result)
         }
         for email in plan.emails {
             let project = projects.first { $0.id == plan.record.projectID }
@@ -3923,7 +4524,20 @@ final class AppStore {
                 emails.append(.init(configName: email.name, recipientCount: 0, succeeded: false, message: reason))
                 continue
             }
-            emails.append(await EmailNotifierService.send(config: email, context: context))
+            for recipient in Set(email.parsedRecipients + email.parsedCCRecipients).sorted() {
+                let copyOnly = !email.parsedRecipients.contains(recipient)
+                let role = copyOnly ? "抄送" : "收件人"
+                guard isCurrent(), emailConfigs.contains(email),
+                      let permit = authorize("邮件通知", recordID: plan.record.id, target: [email.id.uuidString, recipient, targetInfo.anchor].joined(separator: "|"), deliveryID: plan.delivery.id,
+                                             body: "交付 \(plan.delivery.id)\n\(email.senderAddress) · \(email.smtpHost)\n\(role) \(recipient)\n\(targetInfo.displayLink)\n\(context.render(email.customSubjectTemplate))\n\(context.render(email.customBodyTemplate))"),
+                      isCurrent(), emailConfigs.contains(email) else { continue }
+                var single = email
+                single.recipients = recipient
+                single.ccRecipients = ""
+                let result = await EmailNotifierService.send(config: single, context: context, copyOnly: copyOnly)
+                completeAttempt(permit, success: result.succeeded)
+                emails.append(result)
+            }
         }
         return (bots, emails)
     }
@@ -4043,27 +4657,7 @@ final class AppStore {
                 }
 
                 if lookup.processingState == .valid {
-                    var autoNotes: [String] = []
-                    if tfProfile.ascAutoExportCompliance {
-                        if await AppStoreConnectAPIService.setExportCompliance(buildID: lookup.buildID, usesNonExemptEncryption: false, token: token) {
-                            autoNotes.append("已声明免加密合规")
-                        }
-                    }
-                    if tfProfile.ascAutoSyncWhatsNew && !record.changelog.isEmpty {
-                        if await AppStoreConnectAPIService.syncWhatToTest(buildID: lookup.buildID, whatsNew: record.changelog, token: token) {
-                            autoNotes.append("已同步 What to Test")
-                        }
-                    }
-                    let groupNames = tfProfile.ascDefaultBetaGroupName
-                        .split(separator: ",")
-                        .map { String($0).trimmingCharacters(in: .whitespaces) }
-                        .filter { !$0.isEmpty }
-                    if !groupNames.isEmpty {
-                        let count = await AppStoreConnectAPIService.dispatchToBetaGroups(buildID: lookup.buildID, appID: appID, groupNames: groupNames, token: token)
-                        if count > 0 { autoNotes.append("已分发至 \(count) 个测试组") }
-                    }
-
-                    let summaryNote = autoNotes.isEmpty ? "TestFlight 已就绪可测试" : autoNotes.joined(separator: " · ")
+                    let summaryNote = "处理完成，请逐项确认合规、测试说明和分组，尚未核对可测状态"
                     await MainActor.run {
                         self.ascTracker.updateState(
                             recordID: recordID,
@@ -4075,7 +4669,7 @@ final class AppStore {
                             ascBuildID: lookup.buildID,
                             note: summaryNote
                         )
-                        self.showToast("\(record.projectName) v\(record.version) (\(record.buildNumber)) TestFlight 已就绪：\(summaryNote)")
+                        self.showToast("\(record.projectName) v\(record.version) (\(record.buildNumber)) TestFlight：\(summaryNote)")
                     }
                     break
                 } else if lookup.processingState.isTerminal {
@@ -4140,10 +4734,10 @@ final class AppStore {
                 if let q = projectQuery?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
                     if let id = UUID(uuidString: q) { return projects.first { $0.id == id } }
                     let exact = projects.filter { $0.displayTitle.caseInsensitiveCompare(q) == .orderedSame }
-                    let matches = exact.isEmpty ? projects.filter { $0.displayTitle.localizedCaseInsensitiveContains(q) } : exact
+                    let matches = exact
                     return matches.count == 1 ? matches.first : nil
                 }
-                return selectedProject ?? projects.first
+                return nil
             }()
             guard let proj = targetProj else {
                 showToast("CLI 调度无法唯一确定工程，请使用工程 ID", isError: true)
@@ -4152,20 +4746,22 @@ final class AppStore {
             navigate(to: .build, projectID: proj.id)
             if let presetName {
                 let exact = proj.presets.filter { $0.name.caseInsensitiveCompare(presetName) == .orderedSame }
-                let matches = exact.isEmpty ? proj.presets.filter { $0.name.localizedCaseInsensitiveContains(presetName) } : exact
+                let matches = exact
                 guard matches.count == 1, let preset = matches.first else {
                     showToast("CLI 调度无法唯一确定打包方案，已停止", isError: true)
                     return
                 }
-                applyPreset(preset, for: proj.id, startAfterRefresh: true)
-            } else {
-                requestStartBuild(for: proj.id)
+                guard Self.review("应用方案", proj.displayTitle + " · " + preset.name) else { return }
+                applyPreset(preset, for: proj.id, startAfterRefresh: false)
             }
+            showToast("CLI 请求待审。请核对参数后在工作台启动本地构建")
 
         case .inspect(let ipaPath):
+            guard buildHistory.contains(where: { $0.ipaPath == ipaPath }), Self.review("检查历史产物", ipaPath) else { return }
             inspectIPA(at: ipaPath)
 
         case .resign(let ipaPath):
+            guard buildHistory.contains(where: { $0.ipaPath == ipaPath }), Self.review("打开历史产物", ipaPath) else { return }
             openResignWorkbench(forIPAPath: ipaPath)
 
         case .openDeviceHub:

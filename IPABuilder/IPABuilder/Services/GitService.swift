@@ -40,70 +40,57 @@ nonisolated struct GitWorkingTreeStatus: Sendable, Hashable {
 
 /// 安全的 Git 分支管理、远端更新检查与打包前代码卫士服务
 nonisolated enum GitService {
-    private static let nonInteractiveEnv: [String: String] = [
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_ASKPASS": "/usr/bin/true"
-    ]
+    /// 扫描、预检与可见历史必须使用同一个对象图，缺失对象不隐式联网。
+    static func read(_ arguments: [String]) async -> ShellResult {
+        await ShellRunner.inspect(executable: "/usr/bin/git",
+            arguments: ["--no-lazy-fetch", "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"] + arguments,
+            extraEnv: ["GIT_ASKPASS": "/usr/bin/false", "GIT_OPTIONAL_LOCKS": "0", "GIT_GRAFT_FILE": "/dev/null"],
+            timeout: .seconds(15))
+    }
 
     /// 检测工作区实时状态（已修改/暂存、未跟踪文件、Merge/Rebase 中间态、相对上游分支的落后/领先提交数）
     static func inspectWorkingTree(at repoPath: String) async -> GitWorkingTreeStatus {
-        let check = await ShellRunner.run(
-            executable: "/usr/bin/git",
-            arguments: ["-C", repoPath, "rev-parse", "--is-inside-work-tree"],
-            extraEnv: nonInteractiveEnv
-        )
-        guard check.succeeded, check.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true" else {
-            return GitWorkingTreeStatus(isGitRepo: false)
-        }
-
-        async let branchTask = ShellRunner.run(
-            executable: "/usr/bin/git",
-            arguments: ["-C", repoPath, "rev-parse", "--abbrev-ref", "HEAD"],
-            extraEnv: nonInteractiveEnv
-        )
-        async let statusTask = ShellRunner.run(
-            executable: "/usr/bin/git",
-            arguments: ["-C", repoPath, "status", "--porcelain"],
-            extraEnv: nonInteractiveEnv
-        )
-        async let gitDirTask = ShellRunner.run(
-            executable: "/usr/bin/git",
-            arguments: ["-C", repoPath, "rev-parse", "--git-dir"],
-            extraEnv: nonInteractiveEnv
-        )
-        async let upstreamTask = ShellRunner.run(
-            executable: "/usr/bin/git",
-            arguments: ["-C", repoPath, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-            extraEnv: nonInteractiveEnv
-        )
-
-        let (branch, status, directory, upstreamRes) = await (branchTask, statusTask, gitDirTask, upstreamTask)
-        // 状态读取失败不能被当作干净工作区，否则可能在未确认的情况下切换分支。
+        // 同一份机器可读状态同时包含分支、上游和领先落后数，避免跨进程读取不同代次。
+        async let statusTask = read(["-C", repoPath, "status", "--porcelain=v2", "-z", "--branch", "--ahead-behind"])
+        async let directoryTask = read(["-C", repoPath, "rev-parse", "--absolute-git-dir"])
+        let (status, directory) = await (statusTask, directoryTask)
         guard status.succeeded, directory.succeeded, !Task.isCancelled else {
             return GitWorkingTreeStatus(isGitRepo: false)
         }
-        let currentBranch = branch.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawStatus = status.stdout
-        let rawGitDir = directory.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        let upstreamBranch = upstreamRes.succeeded
-            ? upstreamRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            : ""
-
-        var stagedOrModified = 0
-        var untracked = 0
-        var files: [String] = []
-        for rawLine in rawStatus.split(separator: "\n") {
-            let line = String(rawLine)
-            guard line.count >= 3 else { continue }
-            let code = String(line.prefix(2))
-            let path = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-            if code == "??" {
+        let rawGitDir = directory.stdout.hasSuffix("\n") ? String(directory.stdout.dropLast()) : directory.stdout
+        var currentBranch = ""
+        var upstreamBranch = ""
+        var ahead = 0, behind = 0
+        var stagedOrModified = 0, untracked = 0
+        var files = [String]()
+        var lines = status.stdout.split(separator: "\0").makeIterator()
+        while let line = lines.next() {
+            if line.hasPrefix("# branch.head ") {
+                currentBranch = String(line.dropFirst("# branch.head ".count))
+                if currentBranch == "(detached)" { currentBranch = "HEAD" }
+            } else if line.hasPrefix("# branch.upstream ") {
+                upstreamBranch = String(line.dropFirst("# branch.upstream ".count))
+            } else if line.hasPrefix("# branch.ab ") {
+                let parts = line.split(separator: " ")
+                guard parts.count == 4, let local = Int(parts[2]), let remote = Int(parts[3]), local >= 0, remote <= 0,
+                      remote > Int.min else { return GitWorkingTreeStatus(isGitRepo: false) }
+                ahead = local
+                behind = -remote
+            } else if line.hasPrefix("? ") {
                 untracked += 1
-                if files.count < 30 { files.append("[未跟踪] \(path)") }
-            } else {
+                if files.count < 30 { files.append("[未跟踪] " + line.dropFirst(2)) }
+            } else if let kind = line.first, "12u".contains(kind) {
+                let count = kind == "1" ? 8 : (kind == "2" ? 9 : 10)
+                let parts = line.split(separator: " ", maxSplits: count, omittingEmptySubsequences: false)
+                guard parts.count == count + 1 else { return GitWorkingTreeStatus(isGitRepo: false) }
+                let origin = kind == "2" ? lines.next() : nil
+                guard kind != "2" || origin != nil else { return GitWorkingTreeStatus(isGitRepo: false) }
                 stagedOrModified += 1
-                if files.count < 30 { files.append("[\(code.trimmingCharacters(in: .whitespaces))] \(path)") }
-            }
+                if files.count < 30 {
+                    let name = (origin.map { String($0) + " → " } ?? "") + String(parts[count])
+                    files.append("[\(parts[1].filter { $0 != "." })] \(name)")
+                }
+            } else if !line.hasPrefix("# ") { return GitWorkingTreeStatus(isGitRepo: false) }
         }
 
         // 检查是否正处于 Merge / Rebase / Cherry-Pick / Revert 中间状态
@@ -113,30 +100,9 @@ nonisolated enum GitService {
                 ? rawGitDir
                 : URL(fileURLWithPath: repoPath).appendingPathComponent(rawGitDir).path
             let fm = FileManager.default
-            let markers = ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
+            let markers = ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "MERGE_AUTOSTASH", "BISECT_START"]
             return markers.contains { fm.fileExists(atPath: URL(fileURLWithPath: resolvedGitDir).appendingPathComponent($0).path) }
         }()
-
-        // 检查相对上游分支的落后（未拉取）与领先（未推送）提交数
-        var behind = 0
-        var ahead = 0
-        if !upstreamBranch.isEmpty {
-            let countRes = await ShellRunner.run(
-                executable: "/usr/bin/git",
-                arguments: ["-C", repoPath, "rev-list", "--left-right", "--count", "\(upstreamBranch)...HEAD"],
-                extraEnv: nonInteractiveEnv
-            )
-            if countRes.succeeded {
-                let parts = countRes.stdout
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .split(whereSeparator: { $0.isWhitespace })
-                    .compactMap { Int($0) }
-                if parts.count >= 2 {
-                    behind = parts[0]
-                    ahead = parts[1]
-                }
-            }
-        }
 
         return GitWorkingTreeStatus(
             isGitRepo: true,
@@ -153,35 +119,21 @@ nonisolated enum GitService {
     }
 
     /// 带超时保护的非交互式 git fetch（离线或无权访问远端时自动优雅超时，绝不卡死界面）
-    static func fetchRemote(at repoPath: String, timeoutSeconds: TimeInterval = 5.0) async -> Bool {
-        // 先确认确实配置了远端仓库，避免无远端仓库白等
-        let remotes = await ShellRunner.run(
-            executable: "/usr/bin/git",
-            arguments: ["-C", repoPath, "remote"],
-            extraEnv: nonInteractiveEnv
-        )
-        guard remotes.succeeded, !remotes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return false
-        }
-
-        let box = ProcessCancellationBox()
-        let timeoutTask = Task {
-            do { try await Task.sleep(for: .seconds(timeoutSeconds)) } catch { return }
-            box.cancel()
-        }
-        let res = await ShellRunner.stream(
-            executable: "/usr/bin/git",
-            arguments: ["-C", repoPath, "fetch", "--prune", "--quiet"],
-            extraEnv: nonInteractiveEnv,
-            cancellationBox: box
-        ) { _, _ in }
-        timeoutTask.cancel()
-        return res.succeeded && !box.isCancelled
+    static func fetchRemote(at repoPath: String, timeoutSeconds: TimeInterval = 5.0, approved: RepositorySession.Upstream? = nil) async -> Bool {
+        do {
+            let repo = try await RepositorySession.open(repoPath)
+            let lease = try RepositoryLease(directory: repo.common, operation: "抓取上游")
+            defer { withExtendedLifetime(lease) {} }
+            let current = try await repo.upstream()
+            guard approved == nil || current == approved else { return false }
+            _ = try await repo.fetch(current, timeout: timeoutSeconds)
+            return true
+        } catch { return false }
     }
 
     /// 打包前实时代码卫士：快速拉取远端引用索引 + 实时扫描未提交与未拉取提交
-    static func preBuildCheck(at repoPath: String, fetchTimeout: TimeInterval = 4.5) async -> GitWorkingTreeStatus {
-        let fetched = await fetchRemote(at: repoPath, timeoutSeconds: fetchTimeout)
+    static func preBuildCheck(at repoPath: String, fetchTimeout: TimeInterval = 4.5, approved: RepositorySession.Upstream? = nil) async -> GitWorkingTreeStatus {
+        let fetched = await fetchRemote(at: repoPath, timeoutSeconds: fetchTimeout, approved: approved)
         var status = await inspectWorkingTree(at: repoPath)
         status.fetchAttempted = true
         status.fetchSucceeded = fetched
@@ -192,16 +144,8 @@ nonisolated enum GitService {
     static func listBranches(at repoPath: String) async -> [GitBranchItem] {
         let fmt = "%(refname:short)\u{1F}%(HEAD)\u{1F}%(objectname:short)\u{1F}%(subject)\u{1F}%(committerdate:relative)"
 
-        async let localTask = ShellRunner.run(
-            executable: "/usr/bin/git",
-            arguments: ["-C", repoPath, "for-each-ref", "--sort=-committerdate", "--format=\(fmt)", "refs/heads"],
-            extraEnv: nonInteractiveEnv
-        )
-        async let remoteTask = ShellRunner.run(
-            executable: "/usr/bin/git",
-            arguments: ["-C", repoPath, "for-each-ref", "--sort=-committerdate", "--format=\(fmt)", "refs/remotes"],
-            extraEnv: nonInteractiveEnv
-        )
+        async let localTask = read(["-C", repoPath, "for-each-ref", "--sort=-committerdate", "--format=\(fmt)", "refs/heads"])
+        async let remoteTask = read(["-C", repoPath, "for-each-ref", "--sort=-committerdate", "--format=\(fmt)", "refs/remotes"])
 
         var locals: [GitBranchItem] = []
         var localNames: Set<String> = []
@@ -247,8 +191,25 @@ nonisolated enum GitService {
     static func switchBranch(
         at repoPath: String,
         target: GitBranchItem,
-        stashFirst: Bool = false
+        stashFirst: Bool = false,
+        confirm: @MainActor @Sendable (String) -> Bool = { _ in false }
     ) async -> (succeeded: Bool, message: String) {
+        let repo: RepositorySession
+        let lease: RepositoryLease
+        do {
+            repo = try await RepositorySession.open(repoPath)
+            lease = try RepositoryLease(directory: repo.common, operation: "切换分支")
+        } catch { return (false, error.localizedDescription) }
+        defer { withExtendedLifetime(lease) {} }
+        let ref = target.isRemote ? "refs/remotes/" + target.name : "refs/heads/" + target.name
+        guard !target.name.hasPrefix("-"), !target.name.contains("\n"),
+              let oid = try? await repo.git(["show-ref", "--verify", "--hash", ref]),
+              !target.shortHash.isEmpty, oid.hasPrefix(target.shortHash) else { return (false, "目标分支已变化") }
+        if !target.isRemote,
+           let holder = try? await repo.git(["for-each-ref", "--format=%(worktreepath)", ref]),
+           !holder.isEmpty, URL(fileURLWithPath: holder).resolvingSymlinksInPath().path != repo.root {
+            return (false, "该分支正被其他工作树占用，不可切换，可在 Git 管理中按完整提交号合并到当前分支")
+        }
         let status = await inspectWorkingTree(at: repoPath)
         guard status.isGitRepo else {
             return (false, "当前目录不是有效的 Git 仓库")
@@ -256,19 +217,22 @@ nonisolated enum GitService {
         if status.hasOngoingGitOperation {
             return (false, "仓库正处于 Merge / Rebase / Cherry-Pick 中间状态，请先在终端完成或中止当前操作后再切换分支。")
         }
+        guard !status.hasUncommittedChanges || stashFirst else { return (false, "工作树有未提交修改") }
+        do {
+            let snapshot = try await repo.snapshot()
+            let files = try await repo.git(["diff", "--no-ext-diff", "--no-textconv", "--name-status", "HEAD", oid])
+            let dirty = try await repo.git(["status", "--short", "--untracked-files=all"])
+            try await repo.checkCollisions(oid)
+            guard await confirm("\(repo.root)\n\(status.currentBranch) → \(ref) · \(oid)\n\(files)\n\(stashFirst ? "贮藏含未跟踪文件" : "")\n\(dirty)"),
+                  try await repo.snapshot() == snapshot else { return (false, "切换已取消或输入已变化") }
+        } catch { return (false, error.localizedDescription) }
         if status.hasUncommittedChanges {
             guard stashFirst else {
                 return (false, "检测到工作区存在 \(status.totalDirtyCount) 处未提交修改，Git 不允许直接切换分支。请先提交代码，或选择「暂存修改 (git stash) 并切换」。")
             }
             let stashMsg = "IPABuilder auto-stash before switching to \(target.localTrackingName)"
-            let stashRes = await ShellRunner.run(
-                executable: "/usr/bin/git",
-                arguments: ["-C", repoPath, "stash", "push", "-u", "-m", stashMsg],
-                extraEnv: nonInteractiveEnv
-            )
-            guard stashRes.succeeded else {
-                return (false, "暂存本地修改失败：\(cleanGitError(stashRes.combinedOutput))")
-            }
+            do { _ = try await repo.git(["stash", "push", "-u", "-m", stashMsg]) }
+            catch { return (false, "贮藏结果待核对，请检查索引和工作树") }
             let recheck = await inspectWorkingTree(at: repoPath)
             guard recheck.isGitRepo, !recheck.hasOngoingGitOperation else {
                 return (false, "修改已暂存，但无法确认当前工作区状态，已停止切换。")
@@ -278,67 +242,26 @@ nonisolated enum GitService {
             }
         }
 
-        let args: [String]
-        if target.isRemote {
-            args = ["-C", repoPath, "checkout", "--track", target.name]
-        } else {
-            args = ["-C", repoPath, "checkout", target.name]
-        }
-
-        let res = await ShellRunner.run(
-            executable: "/usr/bin/git",
-            arguments: args,
-            extraEnv: nonInteractiveEnv
-        )
-        if res.succeeded {
-            let suffix = stashFirst ? "（原本地修改已安全暂存至 git stash）" : ""
-            return (true, "已切换至分支「\(target.localTrackingName)」\(suffix)")
-        } else {
-            return (false, "切换分支失败：\(cleanGitError(res.combinedOutput))")
-        }
+        do {
+            try await repo.requireClean(ignoringUnrelated: true)
+            try await repo.checkCollisions(oid)
+        } catch { return (false, error.localizedDescription) }
+        guard (try? await repo.git(["show-ref", "--verify", "--hash", ref])) == oid else { return (false, "目标已变化") }
+        do {
+            let args = ["checkout", "--no-overwrite-ignore", "--no-recurse-submodules"] + (target.isRemote ? ["--track"] : []) + [target.name, "--"]
+            _ = try await repo.git(args)
+            guard try await repo.git(["rev-parse", "HEAD"]) == oid,
+                  try await repo.git(["symbolic-ref", "HEAD"]) == "refs/heads/" + target.localTrackingName else { return (false, "实际分支或提交不符，请复核现场") }
+            return (true, "已切换至 \(target.localTrackingName)")
+        } catch { return (false, "切换未确认，请核对分支、贮藏及工作树") }
     }
 
     /// 安全拉取当前分支最新代码（严格采用 --ff-only 并在未提交修改时拒绝，杜绝意外冲突与脏合并）
-    static func pullLatest(at repoPath: String) async -> (succeeded: Bool, message: String) {
-        let status = await inspectWorkingTree(at: repoPath)
-        guard status.isGitRepo else {
-            return (false, "当前目录不是有效的 Git 仓库")
-        }
-        if status.hasOngoingGitOperation {
-            return (false, "仓库正处于 Merge / Rebase 中间状态，无法自动拉取代码。")
-        }
-        if status.hasUncommittedChanges {
-            return (false, "工作区存在 \(status.totalDirtyCount) 处未提交修改，请先提交或暂存本地修改后再拉取最新代码。")
-        }
-
-        let box = ProcessCancellationBox()
-        let timeout = Task {
-            do { try await Task.sleep(for: .seconds(60)) } catch { return }
-            box.cancel()
-        }
-        defer { timeout.cancel() }
-        let res = await ShellRunner.stream(
-            executable: "/usr/bin/git",
-            arguments: ["-C", repoPath, "pull", "--ff-only"],
-            extraEnv: nonInteractiveEnv,
-            cancellationBox: box
-        ) { _, _ in }
-        if box.isCancelled && !res.succeeded {
-            return (false, "拉取超时，请检查网络和工作区状态后重试。")
-        }
-        if res.succeeded {
-            return (true, "已拉取「\(status.currentBranch)」最新代码")
-        } else {
-            let raw = cleanGitError(res.combinedOutput)
-            let lower = raw.lowercased()
-            if lower.contains("not possible to fast-forward") || lower.contains("divergent") {
-                return (false, "本地分支与远端存在分叉提交，无法自动快进拉取，请在终端执行 git pull --rebase 或手动合并。")
-            }
-            if lower.contains("no tracking information") {
-                return (false, "当前分支未关联远程上游分支，请先在终端设置上游跟踪分支。")
-            }
-            return (false, "拉取失败：\(raw)")
-        }
+    static func pullLatest(at repoPath: String, approved: RepositorySession.Upstream? = nil, confirm: @MainActor @Sendable (String) -> Bool = { _ in false }) async -> (succeeded: Bool, message: String) {
+        do {
+            let repo = try await RepositorySession.open(repoPath)
+            return (true, try await repo.pull(approved: approved, confirm: confirm))
+        } catch { return (false, error.localizedDescription) }
     }
 
     struct SmartChangelogResult: Sendable, Equatable {
@@ -371,83 +294,15 @@ nonisolated enum GitService {
         maxItems: Int = 6
     ) async -> SmartChangelogResult {
         let formatArg = "--pretty=format:%ct\u{1F}%h\u{1F}%s"
-        var rawLog = ""
-        var scopeLabel = "最近核心变更"
-
-        // 1. 优先：自上次成功打包以来的严格增量提交
-        if let hash = sinceCommitHash?.trimmingCharacters(in: .whitespacesAndNewlines), !hash.isEmpty {
-            let verify = await ShellRunner.run(
-                executable: "/usr/bin/git",
-                arguments: ["-C", repoPath, "cat-file", "-e", "\(hash)^{commit}"],
-                extraEnv: nonInteractiveEnv
-            )
-            if verify.succeeded {
-                let res = await ShellRunner.run(
-                    executable: "/usr/bin/git",
-                    arguments: ["-C", repoPath, "log", "--no-merges", "-n", "20", formatArg, "\(hash)..HEAD"],
-                    extraEnv: nonInteractiveEnv
-                )
-                let trimmed = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                if res.succeeded && !trimmed.isEmpty {
-                    rawLog = trimmed
-                    scopeLabel = "自上次打包以来的增量变更"
-                } else {
-                    // 距上次打包无任何新提交：仅返回最新 1 条，绝不把陈年历史全量倒出
-                    let latest = await ShellRunner.run(
-                        executable: "/usr/bin/git",
-                        arguments: ["-C", repoPath, "log", "--no-merges", "-n", "1", formatArg],
-                        extraEnv: nonInteractiveEnv
-                    )
-                    return formatSmartChangelogDetailed(
-                        fromTimestampedLog: latest.stdout,
-                        maxItems: 1,
-                        restrictToRecentWindow: false,
-                        scopeLabel: "距上次打包暂无新提交（已附最新提交）"
-                    )
-                }
-            }
+        do {
+            let range = try await RepositorySession.draftRange(repoPath, since: sinceCommitHash ?? "")
+            let log = try await range.repo.git(["log", "--no-merges", "-n", "20", formatArg, range.expression, "--"])
+            return formatSmartChangelogDetailed(fromTimestampedLog: log, maxItems: maxItems, restrictToRecentWindow: false,
+                                                scopeLabel: log.isEmpty ? "暂无新提交" : range.expression)
+        } catch {
+            return formatSmartChangelogDetailed(fromTimestampedLog: "", maxItems: maxItems,
+                                                restrictToRecentWindow: false, scopeLabel: error.localizedDescription)
         }
-
-        // 2. 其次：自最近 Tag 以来的增量提交（仅当数量合理 <= 15 时采用，避免半年前老 Tag 倒出几十条）
-        if rawLog.isEmpty {
-            let tagRes = await ShellRunner.run(
-                executable: "/usr/bin/git",
-                arguments: ["-C", repoPath, "describe", "--tags", "--abbrev=0"],
-                extraEnv: nonInteractiveEnv
-            )
-            let latestTag = tagRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            if tagRes.succeeded && !latestTag.isEmpty {
-                let res = await ShellRunner.run(
-                    executable: "/usr/bin/git",
-                    arguments: ["-C", repoPath, "log", "--no-merges", "-n", "16", formatArg, "\(latestTag)..HEAD"],
-                    extraEnv: nonInteractiveEnv
-                )
-                let lines = res.stdout.split(separator: "\n")
-                if res.succeeded && !lines.isEmpty && lines.count <= 15 {
-                    rawLog = res.stdout
-                    scopeLabel = "自 \(latestTag) 以来的新增变更"
-                }
-            }
-        }
-
-        // 3. 回退：未打过包且无近期 Tag 时，仅取最近一次活跃开发窗口（最近 48 小时内，最多 6 条），绝不倾倒全量历史
-        let useWindow = rawLog.isEmpty
-        if rawLog.isEmpty {
-            let res = await ShellRunner.run(
-                executable: "/usr/bin/git",
-                arguments: ["-C", repoPath, "log", "--no-merges", "-n", "15", formatArg],
-                extraEnv: nonInteractiveEnv
-            )
-            rawLog = res.stdout
-            scopeLabel = "最近活跃开发变更"
-        }
-
-        return formatSmartChangelogDetailed(
-            fromTimestampedLog: rawLog,
-            maxItems: maxItems,
-            restrictToRecentWindow: useWindow,
-            scopeLabel: scopeLabel
-        )
     }
 
     /// 纯函数：将 `hash<US>subject` 格式提交日志智能去噪、去重、精简并分组
@@ -603,11 +458,7 @@ nonisolated enum GitService {
 
     /// 获取仓库当前实时 HEAD 短哈希（用于打包成功后精准记录增量变更基线，无需依赖历史扫描缓存）
     static func currentHeadShortHash(at repoPath: String) async -> String? {
-        let res = await ShellRunner.run(
-            executable: "/usr/bin/git",
-            arguments: ["-C", repoPath, "rev-parse", "--short", "HEAD"],
-            extraEnv: nonInteractiveEnv
-        )
+        let res = await read(["-C", repoPath, "rev-parse", "--short", "HEAD"])
         guard res.succeeded else { return nil }
         let hash = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         return hash.isEmpty ? nil : hash

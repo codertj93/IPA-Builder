@@ -369,7 +369,7 @@ struct DistributionAndBotsView: View {
                 pendingDeleteDSYM = nil
             }
         } message: { target in
-            Text("删除后，打包与历史补传将不再自动上传 dSYM 至「\(target.name)」。")
+            Text("删除后，历史补传将无法上传 dSYM 至「\(target.name)」。")
         }
     }
 
@@ -614,6 +614,18 @@ struct DistributionAndBotsView: View {
                             .textFieldStyle(.roundedBorder)
                     }
 
+                    if current.platform != .testFlight {
+                        GridRow {
+                            Text("平台账号标识")
+                            TextField("公开账号编号，不填密钥", text: strBinding(\.deliveryAccount))
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                    GridRow {
+                        Text("目标应用标识")
+                        TextField("平台应用编号，变更后独立核对交付历史", text: strBinding(\.deliveryApplication))
+                            .textFieldStyle(.roundedBorder)
+                    }
                     switch current.platform {
                     case .pgyer:
                         GridRow {
@@ -1237,7 +1249,7 @@ struct DistributionAndBotsView: View {
                                 .foregroundStyle(.secondary)
                             Text("尚未配置邮件通知")
                                 .font(AppFont.sectionTitle)
-                            Text("支持配置多个发件箱或收件人群组，上传成功后自动发送含安装链接与二维码的 HTML 发版邮件")
+                            Text("支持配置多个发件箱或收件人群组，上传成功后单独审批发送含安装链接与二维码的 HTML 发版邮件")
                                 .font(AppFont.secondary)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -1350,7 +1362,7 @@ struct DistributionAndBotsView: View {
                             .font(AppFont.sectionTitle)
                             .lineLimit(2)
                             .help(current.name)
-                        Text("分发成功后自动发送下载链接")
+                        Text("分发成功后单独审批发送下载链接")
                             .font(AppFont.captionRegular)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

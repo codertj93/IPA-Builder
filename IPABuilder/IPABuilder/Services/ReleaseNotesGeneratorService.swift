@@ -46,67 +46,16 @@ nonisolated enum ReleaseNotesGeneratorService {
         version: String,
         buildNumber: String
     ) async -> GeneratedReleaseNotesBundle {
-        let trimmedSince = sinceCommit.trimmingCharacters(in: .whitespacesAndNewlines)
-        var rangeArg = "-n 30"
-        var rangeLabel = "最近 30 条提交"
-
-        if !trimmedSince.isEmpty {
-            let verify = await ShellRunner.inspect(
-                executable: "/usr/bin/git",
-                arguments: ["-C", repoPath, "cat-file", "-e", "\(trimmedSince)^{commit}"],
-                timeout: .seconds(6)
-            )
-            if verify.succeeded {
-                rangeArg = "\(trimmedSince)..HEAD"
-                rangeLabel = "自 \(String(trimmedSince.prefix(7))) 以来"
-            }
-        } else {
-            let tagRes = await ShellRunner.inspect(
-                executable: "/usr/bin/git",
-                arguments: ["-C", repoPath, "describe", "--tags", "--abbrev=0"],
-                timeout: .seconds(6)
-            )
-            let latestTag = tagRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            if tagRes.succeeded, !latestTag.isEmpty {
-                rangeArg = "\(latestTag)..HEAD"
-                rangeLabel = "自 \(latestTag) 以来"
-            }
+        let rawLines: [String]
+        let rangeLabel: String
+        do {
+            let range = try await RepositorySession.draftRange(repoPath, since: sinceCommit)
+            let log = try await range.repo.git(["log", "--no-merges", "--pretty=format:%h|%s", "-n", "60", range.expression, "--"])
+            rawLines = log.split(separator: "\n").map(String.init)
+            rangeLabel = range.expression
+        } catch {
+            return generate(fromCommitLines: [], appName: appName, version: version, buildNumber: buildNumber, rangeLabel: error.localizedDescription)
         }
-
-        var args = ["-C", repoPath, "log", "--no-merges", "--pretty=format:%h|%s"]
-        if rangeArg.hasPrefix("-n ") {
-            args += ["-n", "30"]
-        } else {
-            args += [rangeArg, "-n", "60"]
-        }
-
-        let logRes = await ShellRunner.inspect(
-            executable: "/usr/bin/git",
-            arguments: args,
-            timeout: .seconds(10)
-        )
-
-        var rawLines = logRes.succeeded
-            ? logRes.stdout.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-            : []
-
-        // 若 sinceCommit 恰好等于当前 HEAD（例如刚打包完立刻点击生成发版日志），自动回退到最近 20 条提交，避免产出空文案
-        if rawLines.isEmpty && !rangeArg.hasPrefix("-n ") {
-            let fallbackRes = await ShellRunner.inspect(
-                executable: "/usr/bin/git",
-                arguments: ["-C", repoPath, "log", "--no-merges", "--pretty=format:%h|%s", "-n", "20"],
-                timeout: .seconds(10)
-            )
-            if fallbackRes.succeeded {
-                rawLines = fallbackRes.stdout
-                    .components(separatedBy: .newlines)
-                    .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-                if !rawLines.isEmpty {
-                    rangeLabel = "最近 \(rawLines.count) 条提交"
-                }
-            }
-        }
-
         return generate(
             fromCommitLines: rawLines,
             appName: appName,
@@ -163,9 +112,9 @@ nonisolated enum ReleaseNotesGeneratorService {
                 commitCount: 0,
                 filteredNoiseCount: noiseCount,
                 rangeLabel: rangeLabel,
-                engineeringText: "[\(appName) v\(version) (\(buildNumber))]\n- 常规构建与稳定性更新",
-                teamQAText: "📱 \(appName) v\(version) (\(buildNumber)) 提测说明（\(rangeLabel)）\n1. 常规功能优化与问题修复\n👉 请重点回归核心业务主流程。",
-                appStoreReviewText: "本次更新优化了整体性能与使用体验，并修复了若干已知问题。"
+                engineeringText: "",
+                teamQAText: "",
+                appStoreReviewText: ""
             )
         }
 
@@ -195,16 +144,17 @@ nonisolated enum ReleaseNotesGeneratorService {
         }
         qaLines.append("👉 请测试同学按以上清单重点回归验证。")
 
-        // 3. App Store 对外版（仅保留用户可感知的新增 / 修复 / 优化，去除工程黑话与 Hash）
+        // 3. App Store 对外版（仅保留用户可感知的新增 / 修复 / 优化，无面向用户变更时绝不虚构默认文案）
         let publicItems = parsed.filter { $0.category != .engineering && !isInternalTechnicalJargon($0.cleanMessage) }
-        var storeLines: [String] = ["本次更新内容："]
+        let appStoreText: String
         if publicItems.isEmpty {
-            storeLines.append("• 优化了应用流畅度与整体稳定性")
-            storeLines.append("• 修复了若干已知问题，提升使用体验")
+            appStoreText = ""
         } else {
+            var storeLines: [String] = ["本次更新内容："]
             for item in publicItems.prefix(10) {
                 storeLines.append("• \(item.cleanMessage)")
             }
+            appStoreText = storeLines.joined(separator: "\n")
         }
 
         return GeneratedReleaseNotesBundle(
@@ -213,7 +163,7 @@ nonisolated enum ReleaseNotesGeneratorService {
             rangeLabel: rangeLabel,
             engineeringText: engSections.joined(separator: "\n"),
             teamQAText: qaLines.joined(separator: "\n"),
-            appStoreReviewText: storeLines.joined(separator: "\n")
+            appStoreReviewText: appStoreText
         )
     }
 

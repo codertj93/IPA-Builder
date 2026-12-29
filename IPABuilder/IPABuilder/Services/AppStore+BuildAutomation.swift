@@ -121,17 +121,13 @@ extension AppStore {
 
     // MARK: - .xcarchive 15 秒免编译换渠道极速再导出
 
-    func reexportFromArchive(archivePath: String, for projectID: UUID, targetPackagingType: PackagingType) {
+    func reexportFromArchive(archivePath: String, for projectID: UUID, targetPackagingType: PackagingType, parentRecordID: UUID? = nil) {
         guard !isBuildLaunchBusy else {
             showToast("当前已有构建任务正在准备或运行", isError: true)
             return
         }
-        guard let scan = projects.first(where: { $0.id == projectID })?.lastScan else {
+        guard projects.first(where: { $0.id == projectID })?.lastScan != nil else {
             showToast("请先扫描工程，确认 Bundle ID", isError: true)
-            return
-        }
-        if let issue = BuildEngine.archiveIssue(at: archivePath, expected: scan.bundleIdentifier) {
-            showToast(issue, isError: true)
             return
         }
         let appsDir = URL(fileURLWithPath: archivePath).appendingPathComponent("Products/Applications").path
@@ -141,7 +137,22 @@ extension AppStore {
             return
         }
         // 在改动任何工程配置前先原子预占重导请求，绑定工程、归档路径与目标打包类型，防止等待期并发请求串用或覆盖
+        let matches = buildHistory.filter { record in
+            record.projectID == projectID && record.retainedArchivePath == archivePath &&
+            (parentRecordID == nil ? record.isArchiveReexport != true : record.id == parentRecordID)
+        }
+        guard matches.count == 1, let parent = matches.first else {
+            showToast("无法唯一确定归档父记录，请在历史中选择原始归档", isError: true)
+            return
+        }
+        let identifier = parent.bundleIdentifier
+        if let issue = BuildEngine.archiveIssue(at: archivePath, expected: identifier) {
+            showToast(issue, isError: true)
+            return
+        }
         pendingReexportRequest = PendingReexportRequest(
+            parentRecordID: parent.id,
+            evidence: parent.evidence,
             projectID: projectID,
             archivePath: archivePath,
             targetPackagingType: targetPackagingType

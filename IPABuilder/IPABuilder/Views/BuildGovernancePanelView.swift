@@ -189,13 +189,13 @@ struct BuildGovernancePanelView: View {
                 title: "独立持久化 SwiftPM 缓存",
                 subtitle: "将 SourcePackages 存入隔离目录并持独立租约，Clean 不清除已拉取依赖",
                 isOn: Binding(
-                    get: { project.derivedDataPolicy == .persistentIsolated || project.useIsolatedSPMCache },
+                    get: { [.persistentIsolated, .freshDelivery].contains(project.derivedDataPolicy) || project.useIsolatedSPMCache },
                     set: { val in store.updateProject(project.id) { $0.useIsolatedSPMCache = val } }
                 ),
                 compact: true,
                 iconStyle: .quiet
             )
-            .disabled(project.derivedDataPolicy == .persistentIsolated)
+            .disabled([.persistentIsolated, .freshDelivery].contains(project.derivedDataPolicy))
 
             // 6.5 R3.1 编完即装 + 聚焦抓包开发联调快捷流（默认关闭，TestFlight 硬性禁用）
             SettingRowDivider()

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import OSLog
 
 nonisolated struct PersistFileWriteHandler: Sendable {
@@ -89,15 +90,155 @@ extension AppStore {
         loadedExternalLogCacheBytes = newBytes
     }
 
+    /// 收集当前已配置的全部敏感凭据值与自定义鉴权头名，供显示、归档与导出日志统一脱敏。
+    nonisolated static func collectLogRedactionRules(
+        distributions: [DistributionProfile],
+        bots: [BotConfig],
+        emails: [EmailNotificationConfig],
+        dsymConfigs: [DSYMUploadConfig]
+    ) -> (secrets: [String], customHeaderNames: [String]) {
+        var secrets: [String] = []
+        var headers: [String] = []
+        for d in distributions {
+            for v in [d.pgyerAPIKey, d.pgyerPassword, d.firAPIToken, d.ascIssuerID, d.s3AccessKeyID, d.s3SecretAccessKey, d.customAuthHeaderValue] where !v.isEmpty {
+                secrets.append(v)
+            }
+            if !d.customAuthHeaderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                headers.append(d.customAuthHeaderName)
+            }
+        }
+        for b in bots {
+            if !b.webhookURL.isEmpty {
+                secrets.append(b.webhookURL)
+                if let comps = URLComponents(string: b.webhookURL) {
+                    if let query = comps.query, !query.isEmpty { secrets.append(query) }
+                    if comps.path.count >= 8 { secrets.append(comps.path) }
+                }
+            }
+            if !b.signingSecret.isEmpty { secrets.append(b.signingSecret) }
+        }
+        for e in emails {
+            if !e.smtpPassword.isEmpty { secrets.append(e.smtpPassword) }
+        }
+        for c in dsymConfigs {
+            for v in [c.buglyAppKey, c.sentryAuthToken, c.umengOpenAPISecret, c.customAuthHeaderValue] where !v.isEmpty {
+                secrets.append(v)
+            }
+            if !c.customAuthHeaderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                headers.append(c.customAuthHeaderName)
+            }
+        }
+        return (secrets, headers)
+    }
+
+    func currentLogRedactionRules() -> (secrets: [String], customHeaderNames: [String]) {
+        Self.collectLogRedactionRules(
+            distributions: distributionProfiles,
+            bots: botConfigs,
+            emails: emailConfigs,
+            dsymConfigs: dsymUploadConfigs
+        )
+    }
+
+    /// 私有文件原子落盘：父目录拒软链并收紧 0700，临时文件以 O_CREAT|O_EXCL|O_NOFOLLOW 从创建起即 0600，fsync 后 renameat 替换目标（目标若已存在亦拒软链）。
+    nonisolated static func writePrivateFileAtomic(_ data: Data, to destination: URL) throws {
+        let dirURL = destination.deletingLastPathComponent()
+        let fileName = destination.lastPathComponent
+        guard !fileName.isEmpty, fileName != ".", fileName != "..", !fileName.contains("/") else {
+            throw RepositoryIssue("无效的私有持久化文件名")
+        }
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dirURL.path) {
+            try fm.createDirectory(at: dirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        let dirFD = Darwin.open(dirURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            let err = errno
+            if err == ELOOP || err == ENOTDIR {
+                throw RepositoryIssue("配置目录不能为符号链接")
+            }
+            throw RepositoryIssue("无法访问私有配置目录：\(String(cString: strerror(err)))")
+        }
+        defer { Darwin.close(dirFD) }
+
+        var dirStat = stat()
+        guard Darwin.fstat(dirFD, &dirStat) == 0,
+              (dirStat.st_mode & S_IFMT) == S_IFDIR,
+              dirStat.st_uid == Darwin.geteuid() else {
+            throw RepositoryIssue("配置目录归属或类型异常")
+        }
+        // 仅收紧组/其他用户权限位，绝不向只读目录偷偷补写权限
+        let currentDirPerm = dirStat.st_mode & 0o777
+        if (currentDirPerm & 0o077) != 0 {
+            _ = Darwin.fchmod(dirFD, currentDirPerm & 0o700)
+        }
+
+        var existingStat = stat()
+        if Darwin.fstatat(dirFD, fileName, &existingStat, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard (existingStat.st_mode & S_IFMT) == S_IFREG else {
+                throw RepositoryIssue("配置文件目标不能为符号链接或目录")
+            }
+        } else if errno != ENOENT {
+            throw RepositoryIssue("无法检查目标配置文件：\(String(cString: strerror(errno)))")
+        }
+
+        let tmpName = ".\(fileName).\(UUID().uuidString).tmp"
+        var tmpFD = Darwin.openat(dirFD, tmpName, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard tmpFD >= 0 else {
+            throw RepositoryIssue("无法独占创建私有临时文件：\(String(cString: strerror(errno)))")
+        }
+        var cleanupTemp = true
+        defer {
+            if tmpFD >= 0 {
+                _ = Darwin.close(tmpFD)
+                tmpFD = -1
+            }
+            if cleanupTemp {
+                _ = Darwin.unlinkat(dirFD, tmpName, 0)
+            }
+        }
+        guard Darwin.fchmod(tmpFD, 0o600) == 0 else {
+            throw RepositoryIssue("无法设置 0600 私有文件权限")
+        }
+        try data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            while written < data.count {
+                let n = Darwin.write(tmpFD, base.advanced(by: written), data.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    throw RepositoryIssue("写入私有配置文件失败：\(String(cString: strerror(errno)))")
+                }
+            }
+        }
+        guard Darwin.fsync(tmpFD) == 0 else {
+            throw RepositoryIssue("刷盘私有配置文件失败：\(String(cString: strerror(errno)))")
+        }
+        let closeResult = Darwin.close(tmpFD)
+        tmpFD = -1
+        guard closeResult == 0 else {
+            throw RepositoryIssue("关闭私有临时文件失败")
+        }
+        guard Darwin.renameat(dirFD, tmpName, dirFD, fileName) == 0 else {
+            throw RepositoryIssue("原子替换私有配置文件失败：\(String(cString: strerror(errno)))")
+        }
+        cleanupTemp = false
+    }
+
     /// 按需异步加载历史构建记录的完整日志（查看与复制日志共用；后台脱敏/读盘并校验取消与记录存活；`inMemoryOnly` 严格零磁盘读写）。
     func loadBuildLogText(for record: BuildRecord) async -> (text: String, missingExternalFile: Bool) {
         guard isBuildRecordAlive(record.id) else { return ("", false) }
+        let rules = currentLogRedactionRules()
         if let cached = loadedExternalLogCache[record.id] {
-            return (cached, false)
+            let reScrubbed = BuildLogArchiveStore.sanitize(cached, knownSecrets: rules.secrets, customHeaderNames: rules.customHeaderNames)
+            return (reScrubbed, false)
         }
         if let staged = pendingNewExternalLogs[record.id] {
             let sanitized = await Task.detached(priority: .userInitiated) {
-                BuildLogArchiveStore.sanitize(staged)
+                BuildLogArchiveStore.sanitize(staged, knownSecrets: rules.secrets, customHeaderNames: rules.customHeaderNames)
             }.value
             guard !Task.isCancelled, isBuildRecordAlive(record.id) else { return ("", false) }
             cacheLoadedExternalLog(sanitized, for: record.id)
@@ -107,7 +248,7 @@ extension AppStore {
             let raw = record.logSnippet
             if raw.isEmpty { return ("", false) }
             let sanitized = await Task.detached(priority: .userInitiated) {
-                BuildLogArchiveStore.sanitize(raw)
+                BuildLogArchiveStore.sanitize(raw, knownSecrets: rules.secrets, customHeaderNames: rules.customHeaderNames)
             }.value
             guard !Task.isCancelled, isBuildRecordAlive(record.id) else { return ("", false) }
             return (sanitized, false)
@@ -115,7 +256,8 @@ extension AppStore {
         let dir = storageDirectoryURL
         let recordID = record.id
         let diskText = await Task.detached(priority: .userInitiated) {
-            BuildLogArchiveStore.readLog(for: recordID, in: dir)
+            guard let loaded = BuildLogArchiveStore.readLog(for: recordID, in: dir) else { return nil as String? }
+            return BuildLogArchiveStore.sanitize(loaded, knownSecrets: rules.secrets, customHeaderNames: rules.customHeaderNames)
         }.value
         guard !Task.isCancelled, isBuildRecordAlive(recordID) else { return ("", false) }
         if let diskText {
@@ -124,11 +266,14 @@ extension AppStore {
         }
         let fallbackRaw = record.logSnippet
         let fallbackSanitized = await Task.detached(priority: .userInitiated) {
-            BuildLogArchiveStore.sanitize(fallbackRaw)
+            BuildLogArchiveStore.sanitize(fallbackRaw, knownSecrets: rules.secrets, customHeaderNames: rules.customHeaderNames)
         }.value
         guard !Task.isCancelled, isBuildRecordAlive(recordID) else { return ("", false) }
         return (fallbackSanitized, true)
     }
+
+    /// 区分尚未升级的旧配置，避免在用户确认前执行密钥迁移。
+    private struct StateMarker: Decodable { let deliveryState: DeliveryState? }
 
     func loadPersistedState() {
         isLoadingPersistedState = true
@@ -137,7 +282,36 @@ extension AppStore {
         let fm = FileManager.default
         let state: PersistedState
         do {
-            state = try JSONDecoder().decode(PersistedState.self, from: Data(contentsOf: storageURL))
+            if let dirVals = try? storageDirectoryURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]) {
+                guard dirVals.isSymbolicLink == false, dirVals.isDirectory == true else {
+                    throw RepositoryIssue("配置目录不能为符号链接")
+                }
+                if let perm = (try? fm.attributesOfItem(atPath: storageDirectoryURL.path)[.posixPermissions] as? NSNumber)?.intValue,
+                   (perm & 0o077) != 0 {
+                    try? fm.setAttributes([.posixPermissions: perm & 0o700], ofItemAtPath: storageDirectoryURL.path)
+                }
+            }
+            if fm.fileExists(atPath: storageURL.path) {
+                let fileVals = try storageURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+                guard fileVals.isSymbolicLink == false, fileVals.isRegularFile == true else {
+                    throw RepositoryIssue("配置文件不能为符号链接")
+                }
+                if let perm = (try? fm.attributesOfItem(atPath: storageURL.path)[.posixPermissions] as? NSNumber)?.intValue,
+                   (perm & 0o077) != 0 {
+                    try? fm.setAttributes([.posixPermissions: perm & 0o600], ofItemAtPath: storageURL.path)
+                }
+            }
+            let bytes = try Data(contentsOf: storageURL)
+            state = try JSONDecoder().decode(PersistedState.self, from: bytes)
+            let fields = try JSONDecoder().decode(StateMarker.self, from: bytes)
+            if fields.deliveryState == nil {
+                let backup = storageDirectoryURL.appendingPathComponent("BeforeDelivery-" + UUID().uuidString)
+                guard isCustomStorageDirectory || Self.review("升级交付配置", "旧 URL 和 CLI 只提交待审意图。构建、分发和通知分别确认。取消则暂停保存。\n备份目录 \(backup.path)") else {
+                    storageReadFailed = true
+                    return
+                }
+                try DeliveryMigrationBackup.capture(state: storageURL, bytes: bytes, companions: [vaultURL, vaultBackupURL], destination: backup)
+            }
         } catch CocoaError.fileReadNoSuchFile where !fm.fileExists(atPath: vaultURL.path) && !fm.fileExists(atPath: vaultBackupURL.path) {
             let tracker = persistCommitTracker
             Self.persistQueue.sync {
@@ -149,6 +323,20 @@ extension AppStore {
             showToast("无法读取本地配置，已暂停保存以保留原始数据。", isError: true)
             return
         }
+        self.deliveryState = state.deliveryState
+        self.buildQueue = (state.deliveryState.queue ?? []).map { row in
+            var recovered = row
+            if row.status == .queued && row.inputDigest == nil {
+                recovered.status = .failed
+                recovered.note = "上次采集输入时中断，需按当前工程重新入队"
+            }
+            if row.status == .running {
+                recovered.status = .cancelled
+                recovered.note = "上次运行中断，请检查进程和产物后再决定是否重新入队"
+            }
+            return recovered
+        }
+        self.deliveryState.queue = buildQueue
         self.projects = state.projects
         self.buildHistory = state.buildHistory
         let initialIDs = Set(state.buildHistory.map(\.id))
@@ -253,8 +441,7 @@ extension AppStore {
                backupMap[Self.vaultRevisionMetadataKey] == expectedRevision {
                 do {
                     let backupBytes = try Data(contentsOf: vaultBackupURL)
-                    try backupBytes.write(to: vaultURL, options: .atomic)
-                    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: vaultURL.path)
+                    try Self.writePrivateFileAtomic(backupBytes, to: vaultURL)
                     try? fm.removeItem(at: vaultBackupURL)
                 } catch {
                     // 恢复写盘失败时必须保留唯一备份并进入禁写保护，绝不删除 .bak
@@ -289,8 +476,7 @@ extension AppStore {
            backupMap[Self.vaultRevisionMetadataKey] == nil {
             do {
                 let backupBytes = try Data(contentsOf: vaultBackupURL)
-                try backupBytes.write(to: vaultURL, options: .atomic)
-                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: vaultURL.path)
+                try Self.writePrivateFileAtomic(backupBytes, to: vaultURL)
                 try? fm.removeItem(at: vaultBackupURL)
             } catch {
                 storageReadFailed = true
@@ -309,8 +495,7 @@ extension AppStore {
         if let backupMap {
             do {
                 let backupBytes = try Data(contentsOf: vaultBackupURL)
-                try backupBytes.write(to: vaultURL, options: .atomic)
-                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: vaultURL.path)
+                try Self.writePrivateFileAtomic(backupBytes, to: vaultURL)
                 try? fm.removeItem(at: vaultBackupURL)
             } catch {
                 storageReadFailed = true
@@ -344,6 +529,8 @@ extension AppStore {
         let writeHook = persistBeforeWriteHook
         let stateWriteOverride = persistStateWriteOverride
         let vaultRollbackOverride = persistVaultRollbackWriteOverride
+        let frozenSecretsSnapshot = Array(retiredRedactionSecrets)
+        let frozenHeadersSnapshot = Array(retiredCustomHeaderNames)
 
         pendingPersistState = snapshot
         pendingPersistStagedLogs = stagedNewLogs
@@ -363,6 +550,8 @@ extension AppStore {
                 vaultURL: targetVaultURL,
                 vaultBackupURL: targetVaultBackupURL,
                 tracker: tracker,
+                exactFrozenSecrets: frozenSecretsSnapshot,
+                extraCustomHeaderNames: frozenHeadersSnapshot,
                 stateWriteOverride: stateWriteOverride,
                 vaultRollbackWriteOverride: vaultRollbackOverride
             )
@@ -388,6 +577,8 @@ extension AppStore {
         let writeHook = persistBeforeWriteHook
         let stateWriteOverride = persistStateWriteOverride
         let vaultRollbackOverride = persistVaultRollbackWriteOverride
+        let frozenSecretsSnapshot = Array(retiredRedactionSecrets)
+        let frozenHeadersSnapshot = Array(retiredCustomHeaderNames)
         let outcome = Self.persistQueue.sync {
             writeHook?(generation)
             return Self.writePersistedSnapshot(
@@ -398,6 +589,8 @@ extension AppStore {
                 vaultURL: targetVaultURL,
                 vaultBackupURL: targetVaultBackupURL,
                 tracker: tracker,
+                exactFrozenSecrets: frozenSecretsSnapshot,
+                extraCustomHeaderNames: frozenHeadersSnapshot,
                 stateWriteOverride: stateWriteOverride,
                 vaultRollbackWriteOverride: vaultRollbackOverride
             )
@@ -510,12 +703,24 @@ extension AppStore {
         vaultURL: URL,
         vaultBackupURL: URL,
         tracker: PersistenceCommitTracker,
+        exactFrozenSecrets: [String] = [],
+        extraCustomHeaderNames: [String] = [],
         stateWriteOverride: PersistFileWriteHandler? = nil,
         vaultRollbackWriteOverride: PersistFileWriteHandler? = nil
     ) -> PersistenceWriteOutcome {
         let storageDir = storageURL.deletingLastPathComponent()
         let logger = Logger(subsystem: "IPABuilder", category: "Persistence")
 
+        let baseRedactionRules = collectLogRedactionRules(
+            distributions: raw.distributionProfiles,
+            bots: raw.botConfigs,
+            emails: raw.emailConfigs,
+            dsymConfigs: raw.dsymUploadConfigs
+        )
+        let redactionRules = (
+            secrets: Array(Set(baseRedactionRules.secrets).union(exactFrozenSecrets)),
+            customHeaderNames: Array(Set(baseRedactionRules.customHeaderNames).union(extraCustomHeaderNames))
+        )
         let (cleanDists, cleanBots, cleanEmails, cleanDSYMs, secrets) = KeychainService.extractAndRedact(
             distributions: raw.distributionProfiles,
             bots: raw.botConfigs,
@@ -527,6 +732,11 @@ extension AppStore {
         state.botConfigs = cleanBots
         state.emailConfigs = cleanEmails
         state.dsymUploadConfigs = cleanDSYMs
+        for idx in state.projects.indices {
+            if let remote = state.projects[idx].lastScan?.gitInfo.remoteURL, !remote.isEmpty {
+                state.projects[idx].lastScan?.gitInfo.remoteURL = GitRepositoryInfo.sanitizeRemoteURL(remote)
+            }
+        }
 
         var externalizedPreviews: [UUID: String] = [:]
         var sanitizedInlinePreviews: [UUID: String] = [:]
@@ -535,7 +745,11 @@ extension AppStore {
         for idx in state.buildHistory.indices {
             let rec = state.buildHistory[idx]
             if let newlyStagedRaw = stagedNewLogs[rec.id] {
-                let sanitized = BuildLogArchiveStore.sanitize(newlyStagedRaw)
+                let sanitized = BuildLogArchiveStore.sanitize(
+                    newlyStagedRaw,
+                    knownSecrets: redactionRules.secrets,
+                    customHeaderNames: redactionRules.customHeaderNames
+                )
                 if sanitized.utf8.count <= BuildLogArchiveStore.maxInlinePreviewBytes {
                     // 短日志同样强制脱敏后再内嵌写入 state.json
                     state.buildHistory[idx].logSnippet = sanitized
@@ -543,7 +757,13 @@ extension AppStore {
                     sanitizedInlinePreviews[rec.id] = sanitized
                 } else {
                     do {
-                        let preview = try BuildLogArchiveStore.writeLog(newlyStagedRaw, for: rec.id, in: storageDir)
+                        let preview = try BuildLogArchiveStore.writeLog(
+                            newlyStagedRaw,
+                            for: rec.id,
+                            in: storageDir,
+                            knownSecrets: redactionRules.secrets,
+                            customHeaderNames: redactionRules.customHeaderNames
+                        )
                         state.buildHistory[idx].logSnippet = preview
                         state.buildHistory[idx].hasExternalLogFile = true
                         externalizedPreviews[rec.id] = preview
@@ -553,7 +773,9 @@ extension AppStore {
                         state.buildHistory[idx].logSnippet = BuildLogArchiveStore.inlinePreview(
                             from: newlyStagedRaw,
                             externalized: false,
-                            includeWriteFailureNotice: true
+                            includeWriteFailureNotice: true,
+                            knownSecrets: redactionRules.secrets,
+                            customHeaderNames: redactionRules.customHeaderNames
                         )
                         state.buildHistory[idx].hasExternalLogFile = false
                         failedNewLogIDs.insert(rec.id)
@@ -562,15 +784,111 @@ extension AppStore {
             } else if !rec.hasExternalLogFile && rec.logSnippet.utf8.count > BuildLogArchiveStore.maxInlinePreviewBytes {
                 // 旧版内嵌长片段平滑迁移：写盘失败时保留旧内嵌片段不动，绝不丢数据
                 do {
-                    let preview = try BuildLogArchiveStore.writeLog(rec.logSnippet, for: rec.id, in: storageDir)
+                    let preview = try BuildLogArchiveStore.writeLog(
+                        rec.logSnippet,
+                        for: rec.id,
+                        in: storageDir,
+                        knownSecrets: redactionRules.secrets,
+                        customHeaderNames: redactionRules.customHeaderNames
+                    )
                     state.buildHistory[idx].logSnippet = preview
                     state.buildHistory[idx].hasExternalLogFile = true
                     externalizedPreviews[rec.id] = preview
                 } catch {
                     logger.error("旧版日志迁移写入失败，保留原内嵌片段：\(error.localizedDescription)")
                 }
+            } else if rec.hasExternalLogFile {
+                // 既有外置归档日志（如从旧版升级）：读取完整磁盘归档并按新规则二次脱敏；若存在明文残留，0600 独占原子回写净化后的完整日志（绝不拿 1 KiB 摘要反写覆盖）
+                if let diskFull = BuildLogArchiveStore.readLog(for: rec.id, in: storageDir) {
+                    let scrubbedDisk = BuildLogArchiveStore.sanitize(
+                        diskFull,
+                        knownSecrets: redactionRules.secrets,
+                        customHeaderNames: redactionRules.customHeaderNames
+                    )
+                    if scrubbedDisk != diskFull {
+                        do {
+                            let preview = try BuildLogArchiveStore.writeLog(
+                                scrubbedDisk,
+                                for: rec.id,
+                                in: storageDir,
+                                knownSecrets: redactionRules.secrets,
+                                customHeaderNames: redactionRules.customHeaderNames
+                            )
+                            state.buildHistory[idx].logSnippet = preview
+                            externalizedPreviews[rec.id] = preview
+                        } catch {
+                            logger.error("既有外置日志升级脱敏回写失败：\(error.localizedDescription)")
+                        }
+                    }
+                }
+                if !state.buildHistory[idx].logSnippet.isEmpty {
+                    let scrubbedSnippet = BuildLogArchiveStore.sanitize(
+                        state.buildHistory[idx].logSnippet,
+                        knownSecrets: redactionRules.secrets,
+                        customHeaderNames: redactionRules.customHeaderNames
+                    )
+                    if scrubbedSnippet != state.buildHistory[idx].logSnippet {
+                        state.buildHistory[idx].logSnippet = scrubbedSnippet
+                    }
+                }
+            } else if !rec.logSnippet.isEmpty {
+                let scrubbed = BuildLogArchiveStore.sanitize(
+                    rec.logSnippet,
+                    knownSecrets: redactionRules.secrets,
+                    customHeaderNames: redactionRules.customHeaderNames
+                )
+                if scrubbed != rec.logSnippet {
+                    state.buildHistory[idx].logSnippet = scrubbed
+                    sanitizedInlinePreviews[rec.id] = scrubbed
+                }
             }
-            // 已标记 hasExternalLogFile == true 且不在 stagedNewLogs 中的记录保持只读引用，绝不反写覆盖长日志！
+            for distIdx in state.buildHistory[idx].distributionOutcomes.indices {
+                let rawMsg = state.buildHistory[idx].distributionOutcomes[distIdx].message
+                let safeMsg = BuildLogArchiveStore.sanitize(
+                    rawMsg,
+                    knownSecrets: redactionRules.secrets,
+                    exactSecrets: exactFrozenSecrets,
+                    customHeaderNames: redactionRules.customHeaderNames
+                )
+                if safeMsg != rawMsg {
+                    state.buildHistory[idx].distributionOutcomes[distIdx].message = safeMsg
+                }
+            }
+            for botIdx in state.buildHistory[idx].botOutcomes.indices {
+                let rawMsg = state.buildHistory[idx].botOutcomes[botIdx].message
+                let safeMsg = BuildLogArchiveStore.sanitize(
+                    rawMsg,
+                    knownSecrets: redactionRules.secrets,
+                    exactSecrets: exactFrozenSecrets,
+                    customHeaderNames: redactionRules.customHeaderNames
+                )
+                if safeMsg != rawMsg {
+                    state.buildHistory[idx].botOutcomes[botIdx].message = safeMsg
+                }
+            }
+            for emailIdx in state.buildHistory[idx].emailOutcomes.indices {
+                let rawMsg = state.buildHistory[idx].emailOutcomes[emailIdx].message
+                let safeMsg = BuildLogArchiveStore.sanitize(
+                    rawMsg,
+                    knownSecrets: redactionRules.secrets,
+                    exactSecrets: exactFrozenSecrets,
+                    customHeaderNames: redactionRules.customHeaderNames
+                )
+                if safeMsg != rawMsg {
+                    state.buildHistory[idx].emailOutcomes[emailIdx].message = safeMsg
+                }
+            }
+            if let errSummary = state.buildHistory[idx].errorSummary, !errSummary.isEmpty {
+                let safeSummary = BuildLogArchiveStore.sanitize(
+                    errSummary,
+                    knownSecrets: redactionRules.secrets,
+                    exactSecrets: exactFrozenSecrets,
+                    customHeaderNames: redactionRules.customHeaderNames
+                )
+                if safeSummary != errSummary {
+                    state.buildHistory[idx].errorSummary = safeSummary
+                }
+            }
         }
 
         let committedIDs = Set(state.buildHistory.map(\.id))
@@ -579,14 +897,14 @@ extension AppStore {
             if let stateWriteOverride {
                 try stateWriteOverride.write(payload, dest)
             } else {
-                try payload.write(to: dest, options: .atomic)
+                try writePrivateFileAtomic(payload, to: dest)
             }
         }
         let writeRollbackVault: (Data, URL) throws -> Void = { payload, dest in
             if let vaultRollbackWriteOverride {
                 try vaultRollbackWriteOverride.write(payload, dest)
             } else {
-                try payload.write(to: dest, options: .atomic)
+                try writePrivateFileAtomic(payload, to: dest)
             }
         }
 
@@ -631,8 +949,7 @@ extension AppStore {
 
             let previous = hasVault ? try Data(contentsOf: vaultURL) : nil
             if let previous {
-                try previous.write(to: vaultBackupURL, options: .atomic)
-                try? files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: vaultBackupURL.path)
+                try writePrivateFileAtomic(previous, to: vaultBackupURL)
             }
             guard KeychainService.saveSecretsMap(pairedSecrets, vaultURL: vaultURL) else {
                 logger.error("保险箱保存失败，取消配置写入")
@@ -713,5 +1030,48 @@ extension AppStore {
                 vaultRollbackFailed: false
             )
         }
+    }
+}
+
+
+/// 只有完整校验过的同代文件组才能作为回退副本；未完成的临时目录不会被认作可用备份。
+nonisolated enum DeliveryMigrationBackup {
+    /// - Parameters:
+    ///   - state: 已解析的配置文件。
+    ///   - bytes: 审批时读取的配置字节。
+    ///   - companions: 关联的加密库和上代库。
+    ///   - destination: 当前配置目录中的唯一新目录。
+    ///   - capacity: 隔离测试可注入的可用容量上限。
+    /// - Throws: 文件组变化、空间不足、文件类型异常或落盘失败均中止迁移。
+    static func capture(state: URL, bytes: Data, companions: [URL], destination: URL, capacity: Int? = nil) throws {
+        let fm = FileManager.default
+        let root = state.deletingLastPathComponent()
+        let all = [state] + companions
+        guard destination.deletingLastPathComponent().path == root.path,
+              all.allSatisfy({ $0.deletingLastPathComponent().path == root.path }),
+              Set(all.map(\.lastPathComponent)).count == all.count else { throw RepositoryIssue("升级目录不一致") }
+        let files = all.filter { fm.fileExists(atPath: $0.path) }
+        let required = try files.reduce(Int64(0)) { total, file in
+            let fields = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+            guard fields.isRegularFile == true, fields.isSymbolicLink == false, let size = fields.fileSize else {
+                throw RepositoryIssue("配置文件类型异常，暂停升级")
+            }
+            return total + Int64(size)
+        }
+        let volume = try root.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+        guard let free = capacity ?? volume.volumeAvailableCapacity, Int64(free) / 2 > required,
+              try Data(contentsOf: state) == bytes else { throw RepositoryIssue("磁盘空间不足或配置已变化") }
+        let temporary = root.appendingPathComponent(".migration-" + UUID().uuidString)
+        try fm.createDirectory(at: temporary, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: temporary) }
+        for file in files {
+            let copy = temporary.appendingPathComponent(file.lastPathComponent)
+            try fm.copyItem(at: file, to: copy)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: copy.path)
+        }
+        guard files == all.filter({ fm.fileExists(atPath: $0.path) }),
+              files.allSatisfy({ fm.contentsEqual(atPath: $0.path, andPath: temporary.appendingPathComponent($0.lastPathComponent).path) }),
+              try Data(contentsOf: state) == bytes else { throw RepositoryIssue("备份期间文件组已变化") }
+        try fm.moveItem(at: temporary, to: destination)
     }
 }

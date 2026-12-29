@@ -8,7 +8,8 @@ import AppKit
 /// - 密码通过临时 0600 配置文件传入 curl，绝不暴露在命令行进程参数中；
 /// - 内置 QQ / 163 / 腾讯企业邮 / 阿里企业邮 / 飞书邮箱 / Gmail / Outlook 等主流 SMTP 报错中文诊断。
 nonisolated enum EmailNotifierService {
-    static func send(config: EmailNotificationConfig, context: BotMessageContext) async -> EmailNotificationOutcome {
+    static func send(config: EmailNotificationConfig, context: BotMessageContext, copyOnly: Bool = false) async -> EmailNotificationOutcome {
+        var config = config
         if let warning = config.configurationWarning {
             return EmailNotificationOutcome(
                 configName: config.name,
@@ -18,6 +19,14 @@ nonisolated enum EmailNotifierService {
             )
         }
 
+        let recipientCount = config.parsedRecipients.count
+        if copyOnly {
+            guard recipientCount == 1, config.parsedCCRecipients.isEmpty else {
+                return EmailNotificationOutcome(configName: config.name, recipientCount: 0, succeeded: false, message: "请逐个确认抄送地址")
+            }
+            config.ccRecipients = config.recipients
+            config.recipients = ""
+        }
         let toList = config.parsedRecipients
         let ccList = config.parsedCCRecipients
         let allEnvelopeRecipients = Array(Set(toList + ccList))
@@ -32,12 +41,11 @@ nonisolated enum EmailNotifierService {
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("ipabuilder-smtp-\(UUID().uuidString)", isDirectory: true)
         do {
-            try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tempDir.path)
+            try fm.createDirectory(at: tempDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         } catch {
             return EmailNotificationOutcome(
                 configName: config.name,
-                recipientCount: toList.count,
+                recipientCount: recipientCount,
                 succeeded: false,
                 message: "无法创建临时邮件目录：\(error.localizedDescription)"
             )
@@ -45,31 +53,28 @@ nonisolated enum EmailNotifierService {
         defer { try? fm.removeItem(at: tempDir) }
 
         let emlURL = tempDir.appendingPathComponent("message.eml")
-        let cfgURL = tempDir.appendingPathComponent("curl.cfg")
         do {
-            try mimeData.write(to: emlURL, options: .atomic)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: emlURL.path)
-
-            let escapedUser = escapeCurlConfigValue("\(config.effectiveUsername):\(config.smtpPassword)")
-            let cfgContent = "user = \"\(escapedUser)\"\n"
-            try Data(cfgContent.utf8).write(to: cfgURL, options: .atomic)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cfgURL.path)
+            try writeExclusivePrivateFile(mimeData, to: emlURL)
         } catch {
             return EmailNotificationOutcome(
                 configName: config.name,
-                recipientCount: toList.count,
+                recipientCount: recipientCount,
                 succeeded: false,
                 message: "生成临时邮件数据失败：\(error.localizedDescription)"
             )
         }
 
+        // SMTP 凭据通过匿名管道经 stdin 传入 curl (--config -)，绝不以明文临时文件落盘
+        let escapedUser = escapeCurlConfigValue("\(config.effectiveUsername):\(config.smtpPassword)")
+        let cfgStdinData = Data("user = \"\(escapedUser)\"\n".utf8)
+
         let sender = config.senderAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         var args: [String] = [
-            "--silent",
+            "--disable", "--silent",
             "--show-error",
             "--connect-timeout", "12",
             "--max-time", "25",
-            "--config", cfgURL.path,
+            "--config", "-",
             "--url", smtpURL,
             "--mail-from", sender
         ]
@@ -81,22 +86,48 @@ nonisolated enum EmailNotifierService {
         }
         args.append(contentsOf: ["--upload-file", emlURL.path])
 
-        let res = await ShellRunner.run(executable: "/usr/bin/curl", arguments: args)
+        let res = await ShellRunner.run(executable: "/usr/bin/curl", arguments: args, stdinData: cfgStdinData)
         if res.succeeded {
             let ccNote = ccList.isEmpty ? "" : "（抄送 \(ccList.count) 人）"
             return EmailNotificationOutcome(
                 configName: config.name,
-                recipientCount: toList.count,
+                recipientCount: recipientCount,
                 succeeded: true,
                 message: "邮件已发送至 \(toList.count) 位收件人\(ccNote)"
             )
         } else {
             return EmailNotificationOutcome(
                 configName: config.name,
-                recipientCount: toList.count,
+                recipientCount: recipientCount,
                 succeeded: false,
                 message: friendlySMTPError(rawOutput: res.combinedOutput, exitCode: res.exitCode)
             )
+        }
+    }
+
+    /// 独占创建 0600 私有临时文件（拒符号链接），确保仅当前用户可读。
+    private static func writeExclusivePrivateFile(_ data: Data, to url: URL) throws {
+        let fd = Darwin.open(url.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw RepositoryIssue("无法独占创建临时文件：\(String(cString: strerror(errno)))")
+        }
+        defer { Darwin.close(fd) }
+        guard Darwin.fchmod(fd, 0o600) == 0 else {
+            throw RepositoryIssue("无法限制临时文件权限")
+        }
+        try data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            while written < data.count {
+                let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    throw RepositoryIssue("写入临时文件失败：\(String(cString: strerror(errno)))")
+                }
+            }
         }
     }
 
@@ -123,7 +154,7 @@ nonisolated enum EmailNotifierService {
             ? "<\(senderAddr)>"
             : "\(encodeMIMEHeaderUTF8(displayName)) <\(senderAddr)>"
 
-        let toHeader = config.parsedRecipients.joined(separator: ", ")
+        let toHeader = config.parsedRecipients.isEmpty ? "undisclosed-recipients:;" : config.parsedRecipients.joined(separator: ", ")
         let ccList = config.parsedCCRecipients
         let subject = context.render(config.customSubjectTemplate)
         let domain = senderAddr.split(separator: "@").last.map(String.init) ?? "ipabuilder.local"
