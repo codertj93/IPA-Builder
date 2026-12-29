@@ -642,6 +642,7 @@ final class AppStore {
     init(
         inMemoryOnly: Bool = false,
         storageDirectory: URL? = nil,
+        interactiveStartup: Bool = false,
         signingAssetsLoader customSigningLoader: SigningAssetsLoader? = nil
     ) {
         self.inMemoryOnly = inMemoryOnly
@@ -691,14 +692,42 @@ final class AppStore {
         self.storageURL = dir.appendingPathComponent("state.json")
         self.vaultURL = dir.appendingPathComponent(".secrets.vault")
 
+        if !inMemoryOnly && (!isCustomStorageDirectory || interactiveStartup) {
+            // SwiftUI 会在场景求值时创建状态，弹窗和主题变更必须等本次主线程更新退出后再执行。
+            isLoadingPersistedState = true
+            Task { @MainActor [weak self] in self?.finishStartup(interactiveStartup: true) }
+        } else {
+            finishStartup(interactiveStartup: false)
+        }
+    }
+
+    private(set) var startupComplete = false
+    @ObservationIgnored private var pendingURLs: [URL] = []
+
+    /// - Parameter url: 冷启动收到的请求须等工程列表和授权策略就绪后再解析。
+    func openWhenReady(_ url: URL) {
+        if startupComplete {
+            handleIncomingURL(url)
+        } else if pendingURLs.count < 32 {
+            pendingURLs.append(url)
+        }
+    }
+
+    private func finishStartup(interactiveStartup: Bool) {
+        defer {
+            startupComplete = true
+            let urls = pendingURLs
+            pendingURLs.removeAll()
+            for url in urls { handleIncomingURL(url) }
+        }
         if !inMemoryOnly {
-            loadPersistedState()
+            loadPersistedState(requireMigrationReview: interactiveStartup)
             if selectedProjectID == nil {
                 selectedProjectID = projects.first?.id
             }
             syncResolvedColorScheme()
             themeMode.applyToApplication()
-            if storageDirectory == nil {
+            if !isCustomStorageDirectory {
                 NotificationService.requestAuthorizationIfNeeded()
                 setupAppearanceAndLifecycleObservers()
                 deviceHub.onDeviceConnectionEvent = { [weak self] event in

@@ -231,8 +231,10 @@ final class ControlledEvidenceTests: XCTestCase {
         defer { try? fm.removeItem(at: root) }
         let marker = root.appendingPathComponent("port")
         let server = Process()
-        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("docs/delivery-loopback.py")
+        // 从测试包取出固定样本，子进程无需访问用户文稿目录或依赖源码树布局。
+        let resource = try XCTUnwrap(Bundle(for: ControlledEvidenceTests.self).url(forResource: "delivery-loopback", withExtension: "py"))
+        let fixture = root.appendingPathComponent("delivery-loopback.py")
+        try Data(contentsOf: resource).write(to: fixture, options: .withoutOverwriting)
         server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         server.arguments = ["-I", "-B", fixture.path, marker.path]
         server.environment = ["HOME": root.path, "TMPDIR": root.path]
@@ -241,7 +243,11 @@ final class ControlledEvidenceTests: XCTestCase {
             if server.isRunning { server.terminate() }
             server.waitUntilExit()
         }
-        for _ in 0..<100 where !fm.fileExists(atPath: marker.path) {
+        // 首次加载系统 Python 可能与双架构编译竞争资源，子进程退出时直接报告原因。
+        let deadline = ContinuousClock.now + .seconds(20)
+        while !fm.fileExists(atPath: marker.path) {
+            guard server.isRunning else { return XCTFail("回环服务提前退出，状态码 \(server.terminationStatus)") }
+            guard ContinuousClock.now < deadline else { return XCTFail("回环服务启动超时") }
             try await Task.sleep(for: .milliseconds(50))
         }
         let port = try XCTUnwrap(UInt16(String(contentsOf: marker, encoding: .ascii)))

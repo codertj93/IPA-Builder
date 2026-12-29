@@ -6,7 +6,7 @@
 
 **原生 macOS 工艺 · 为 iOS 工程师打造的原生 Git 安全管理、工程体检、多类型 IPA 打包、真机调试与网络抓包一体化工作台**
 
-[![Download macOS](https://img.shields.io/badge/Download-macOS%20DMG%20v1.8.0-0071E3?style=flat-square&logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/releases/download/v1.8.0/IPABuilder-v1.8.0-macOS.dmg)
+[![Download macOS](https://img.shields.io/badge/Download-macOS%20DMG%20v1.8.1-0071E3?style=flat-square&logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/releases/download/v1.8.1/IPABuilder-v1.8.1-macOS.dmg)
 [![macOS 14.0+](https://img.shields.io/badge/macOS-14.0%2B%20(Universal)-10B981?style=flat-square)](https://github.com/codertj93/IPA-Builder/releases/latest)
 [![SwiftUI](https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white)](https://developer.apple.com/xcode/swiftui/)
 [![License](https://img.shields.io/badge/License-MIT-6366F1?style=flat-square)](LICENSE)
@@ -23,6 +23,8 @@ https://github.com/user-attachments/assets/90930d11-b890-4b6a-bdad-ea338010eefb
 
 ## 核心能力
 
+> **v1.8.1 启动修复**　若 v1.8.0 在升级旧配置时闪退，请直接安装 [v1.8.1](docs/release-notes/v1.8.1.md)，无需删除配置或保险箱。
+>
 > **v1.8.0 升级与安全提示**：本版本起，本地构建与云端上传/通知彻底解耦，CLI 与 URL Scheme 请求仅创建桌面待审工作台，构建、分发与通知均需在桌面逐项确认；首次从旧版本升级时自动创建同代受限备份以支持安全回退。详见 [v1.8.0 发布说明与回退指南](docs/release-notes/v1.8.0.md)。
 
 - **原生 Git 源码安全管理面板**：完整覆盖仓库初始化与克隆（信任预览、独占暂存目录、磁盘空间检查与受限残留清理）、远端读写端核验（HTTPS 与受控 SSH 均支持只读/Fetch/克隆，生产原子推送要求支持 `--receive-pack` 约束的受控 SSH 远端，当前版本不启用 HTTPS 推送）、多 worktree 占用租约锁、工作区/暂存区双栏逐文件与按块暂存、标签与按 OID 精准贮藏管理、反向提交、冲突备份与双确认中止恢复；推送前执行唯一写端校验、`--force-with-lease` 旧值原子比较与快进双约束，丢回执时保留待核对账本并支持「核对写端」与双确认人工结案。
@@ -97,7 +99,7 @@ https://github.com/user-attachments/assets/90930d11-b890-4b6a-bdad-ea338010eefb
 
 ### 直接下载安装包（推荐）
 - **macOS 通用版（Apple Silicon & Intel，macOS 14.0+）**：
-  👉 前往 [GitHub Releases（含 `.dmg` / `.zip` 与 `SHA256SUMS.txt`）](https://github.com/codertj93/IPA-Builder/releases/latest) 下载，或直接获取 [IPABuilder-v1.8.0-macOS.dmg](https://github.com/codertj93/IPA-Builder/releases/download/v1.8.0/IPABuilder-v1.8.0-macOS.dmg) / [IPABuilder-v1.8.0-macOS.zip](https://github.com/codertj93/IPA-Builder/releases/download/v1.8.0/IPABuilder-v1.8.0-macOS.zip)
+  👉 前往 [GitHub Releases（含 `.dmg` / `.zip` 与 `SHA256SUMS.txt`）](https://github.com/codertj93/IPA-Builder/releases/latest) 下载，或直接获取 [IPABuilder-v1.8.1-macOS.dmg](https://github.com/codertj93/IPA-Builder/releases/download/v1.8.1/IPABuilder-v1.8.1-macOS.dmg) / [IPABuilder-v1.8.1-macOS.zip](https://github.com/codertj93/IPA-Builder/releases/download/v1.8.1/IPABuilder-v1.8.1-macOS.zip)
 - 双击 `.dmg` 将 **IPA Builder** 拖入 `Applications` 即可使用。
   > 首次打开如提示「无法验证开发者」（开源未公证应用正常提示），可在「系统设置 → 隐私与安全性」点击 **仍要打开**，或在终端执行：`xattr -cr "/Applications/IPA Builder.app"`。
 
@@ -123,6 +125,7 @@ open IPABuilder/IPABuilder.xcodeproj
 
 ## 更新日志
 
+- **[v1.8.1 (Build 18)](docs/release-notes/v1.8.1.md)**　修复旧配置启动崩溃，保留升级确认和同代备份，避免确认并成功保存后重复提示。
 - **[v1.8.0 (Build 17)](docs/release-notes/v1.8.0.md)**：新增原生 Git 源码安全管理面板（初始化/克隆、双栏按块暂存、多 worktree 租约锁、冲突备份与双确认中止、原子推送与丢回执对账结案）、跨工程有序构建模板与队列输入/工具链双核校验、「交付核验」只读副本隔离构建与历史来源摘要、多渠道独立基线与手选提交范围草稿、TestFlight 驾驶舱代次隔离与逐组对账、本地构建与外发解耦的桌面分段审批，并全面升级凭据托管（Webhook URL 与 ASC Issuer ID 入加密库、`0700`/`0600` 原子落盘、匿名管道/内存流式上传、全链路日志脱敏）及主线程并发 I/O 隔离。
 - **[v1.7.0 (Build 16)](docs/release-notes/v1.7.0.md)**：预览 Build 号策略，改进签名预检、历史归档重导、产物校验和失败重试，优化窄窗口操作与长日志刷新。
 - **v1.6.0 (Build 15)**：全局性能与稳定性架构重构——以共享异步背压代理池、纯 Swift 内存 X.509 叶子证书、2,000 条记忆化缓存与两阶段异步语法高亮全面提速网络抓包；新增**实时请求/响应断点（Breakpoints）**、**四步连通性实证诊断**、**纯内存会话快照与批量接口 Diff**及**严格白名单异常摘要直推办公群**；落地**三态持久化隔离构建缓存**（租约锁保护且不触碰 Xcode 共享 DerivedData）与**双层内容摘要热扫描缓存**；新增**「编完即装 + 聚焦抓包」快捷流**、**编译耗时同条件同比洞察与就地自愈**、签名三态防误改投、构建长日志脱敏外置归档与保险箱跨代配对校验，并升级 `⌘K` 全域中枢与侧边栏辅助工具精简定制。

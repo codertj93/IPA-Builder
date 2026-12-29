@@ -275,9 +275,15 @@ extension AppStore {
     /// 区分尚未升级的旧配置，避免在用户确认前执行密钥迁移。
     private struct StateMarker: Decodable { let deliveryState: DeliveryState? }
 
-    func loadPersistedState() {
+    /// - Parameter requireMigrationReview: 正式工作区必须经用户确认；隔离测试可预授权。
+    func loadPersistedState(requireMigrationReview: Bool) {
+        var confirmedMigration = false
         isLoadingPersistedState = true
-        defer { isLoadingPersistedState = false }
+        defer {
+            isLoadingPersistedState = false
+            // 仅在同代备份与凭据配对均成功后提交，避免未做编辑即退出导致下次重复升级。
+            if confirmedMigration && !storageReadFailed { persist(immediately: true) }
+        }
 
         let fm = FileManager.default
         let state: PersistedState
@@ -306,13 +312,15 @@ extension AppStore {
             let fields = try JSONDecoder().decode(StateMarker.self, from: bytes)
             if fields.deliveryState == nil {
                 let backup = storageDirectoryURL.appendingPathComponent("BeforeDelivery-" + UUID().uuidString)
-                guard isCustomStorageDirectory || Self.review("升级交付配置", "旧 URL 和 CLI 只提交待审意图。构建、分发和通知分别确认。取消则暂停保存。\n备份目录 \(backup.path)") else {
+                guard !requireMigrationReview || Self.review("升级交付配置", "旧 URL 和 CLI 只提交待审意图。构建、分发和通知分别确认。取消则暂停保存。\n备份目录 \(backup.path)") else {
                     storageReadFailed = true
+                    showToast("已取消升级，未加载旧配置，本次运行暂停保存。重启后可重新确认。", isError: true)
                     return
                 }
                 try DeliveryMigrationBackup.capture(state: storageURL, bytes: bytes, companions: [vaultURL, vaultBackupURL], destination: backup)
+                confirmedMigration = requireMigrationReview
             }
-        } catch CocoaError.fileReadNoSuchFile where !fm.fileExists(atPath: vaultURL.path) && !fm.fileExists(atPath: vaultBackupURL.path) {
+        } catch CocoaError.fileReadNoSuchFile where !fm.fileExists(atPath: storageURL.path) && !fm.fileExists(atPath: vaultURL.path) && !fm.fileExists(atPath: vaultBackupURL.path) {
             let tracker = persistCommitTracker
             Self.persistQueue.sync {
                 tracker.committedHistoryIDs = []

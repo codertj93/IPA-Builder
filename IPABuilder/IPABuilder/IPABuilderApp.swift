@@ -11,14 +11,26 @@ final class IPABuilderAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct IPABuilderApp: App {
     @NSApplicationDelegateAdaptor(IPABuilderAppDelegate.self) private var appDelegate
-    #if DEBUG
-    // 宿主测试与界面自动化不能读取用户工程或启动真实设备扫描。
-    @State private var store = AppStore(inMemoryOnly:
-        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ||
-        ProcessInfo.processInfo.arguments.contains("--isolated-ui-test"))
-    #else
-    @State private var store = AppStore()
-    #endif
+    @State private var store = makeStore()
+
+    private static func makeStore() -> AppStore {
+        #if DEBUG
+        let isolated = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ||
+            ProcessInfo.processInfo.arguments.contains("--isolated-ui-test")
+        if isolated, let value = ProcessInfo.processInfo.environment["IPA_MIGRATION_FIXTURE"],
+           let id = UUID(uuidString: value) {
+            // UI 测试运行器使用独立沙盒，不能用宿主进程的临时目录定位样本。
+            let directory = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Containers/com.ipabuilder.mac.IPABuilderUITests.xctrunner/Data/tmp")
+                .appendingPathComponent(id.uuidString)
+            return AppStore(storageDirectory: directory, interactiveStartup: true)
+        } else {
+            return AppStore(inMemoryOnly: isolated)
+        }
+        #else
+        return AppStore()
+        #endif
+    }
 
     init() {
         AppTypography.registerBundledFonts()
@@ -29,11 +41,15 @@ struct IPABuilderApp: App {
 
     var body: some Scene {
         WindowGroup("IPA Builder") {
-            ContentView(store: store)
-                .frame(minWidth: 1060, minHeight: 700)
-                .onOpenURL { url in
-                    store.handleIncomingURL(url)
+            ZStack {
+                if store.startupComplete {
+                    ContentView(store: store)
+                } else {
+                    ProgressView("正在加载配置…")
                 }
+            }
+            .frame(minWidth: 1060, minHeight: 700)
+            .onOpenURL { url in store.openWhenReady(url) }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)
@@ -174,23 +190,27 @@ struct IPABuilderApp: App {
         }
 
         Window("网络抓包工作台", id: "network-workbench") {
-            NetworkDebuggerView(store: store, standalone: true)
-                .padding(12)
-                .frame(minWidth: 960, minHeight: 640)
-                .overlay(alignment: .bottom) {
-                    if let toast = store.toastMessage {
-                        WorkbenchToastView(message: toast, isError: store.toastIsError).padding()
+            if store.startupComplete {
+                NetworkDebuggerView(store: store, standalone: true)
+                    .padding(12)
+                    .frame(minWidth: 960, minHeight: 640)
+                    .overlay(alignment: .bottom) {
+                        if let toast = store.toastMessage {
+                            WorkbenchToastView(message: toast, isError: store.toastIsError).padding()
+                        }
                     }
-                }
-                .preferredColorScheme(store.resolvedColorScheme)
+                    .preferredColorScheme(store.resolvedColorScheme)
+            }
         }
         .defaultSize(width: 1280, height: 820)
 
         // 多态感知菜单栏图标：实时透传打包进度 / TestFlight 云端处理 / 队列 / 过期提醒
         MenuBarExtra(isInserted: $store.showMenuBarExtra) {
-            MenuBarConsoleView(store: store)
-                .environment(\.colorScheme, store.resolvedColorScheme)
-                .preferredColorScheme(store.resolvedColorScheme)
+            if store.startupComplete {
+                MenuBarConsoleView(store: store)
+                    .environment(\.colorScheme, store.resolvedColorScheme)
+                    .preferredColorScheme(store.resolvedColorScheme)
+            }
         } label: {
             if store.isBuilding {
                 Label("\(Int(store.buildProgress * 100))% · \(store.currentBuildStage.title)", systemImage: "shippingbox.fill")
@@ -205,10 +225,12 @@ struct IPABuilderApp: App {
         .menuBarExtraStyle(.window)
 
         Settings {
-            SettingsView(store: store)
-                .frame(width: 680, height: 580)
-                .environment(\.colorScheme, store.resolvedColorScheme)
-                .preferredColorScheme(store.resolvedColorScheme)
+            if store.startupComplete {
+                SettingsView(store: store)
+                    .frame(width: 680, height: 580)
+                    .environment(\.colorScheme, store.resolvedColorScheme)
+                    .preferredColorScheme(store.resolvedColorScheme)
+            }
         }
     }
 }
