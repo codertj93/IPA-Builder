@@ -951,6 +951,29 @@ private struct SidebarNavigationRow: View {
                     Circle()
                         .fill(Color.orange)
                         .frame(width: 8, height: 8)
+                } else if tab == .gitRepository, let git = store.selectedProject?.lastScan?.gitInfo, git.isGitRepo {
+                    if git.modifiedFileCount > 0 {
+                        Text("\(git.modifiedFileCount)")
+                            .font(AppFont.code(11, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                    } else if git.behindCount > 0 {
+                        Text("↓\(git.behindCount)")
+                            .font(AppFont.code(11, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                    } else if git.aheadCount > 0 {
+                        Text("↑\(git.aheadCount)")
+                            .font(AppFont.code(11, weight: .semibold))
+                            .foregroundStyle(.teal)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(Color.teal.opacity(0.14), in: Capsule())
+                    }
                 } else if tab == .networkDebugger {
                     if store.networkCapture.isRunning {
                         HStack(spacing: 4) {

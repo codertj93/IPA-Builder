@@ -46,22 +46,102 @@ nonisolated enum ReleaseNotesGeneratorService {
         version: String,
         buildNumber: String
     ) async -> GeneratedReleaseNotesBundle {
-        let rawLines: [String]
-        let rangeLabel: String
-        do {
-            let range = try await RepositorySession.draftRange(repoPath, since: sinceCommit)
-            let log = try await range.repo.git(["log", "--no-merges", "--pretty=format:%h|%s", "-n", "60", range.expression, "--"])
-            rawLines = log.split(separator: "\n").map(String.init)
-            rangeLabel = range.expression
-        } catch {
-            return generate(fromCommitLines: [], appName: appName, version: version, buildNumber: buildNumber, rangeLabel: error.localizedDescription)
+        let env = ["GIT_TERMINAL_PROMPT": "0"]
+        var rangeExpr = ""
+        var rangeLabel = "最近提交"
+
+        let cleanSince = sinceCommit.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSince.isEmpty {
+            let check = await ShellRunner.run(
+                executable: "/usr/bin/git",
+                arguments: ["cat-file", "-e", "\(cleanSince)^{commit}"],
+                workingDirectory: repoPath,
+                extraEnv: env
+            )
+            if check.succeeded {
+                rangeExpr = "\(cleanSince)..HEAD"
+                rangeLabel = "自 \(cleanSince.prefix(7)) 以来"
+            }
         }
+
+        if rangeExpr.isEmpty {
+            let tagRes = await ShellRunner.run(
+                executable: "/usr/bin/git",
+                arguments: ["describe", "--tags", "--abbrev=0"],
+                workingDirectory: repoPath,
+                extraEnv: env
+            )
+            let latestTag = tagRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if tagRes.succeeded, !latestTag.isEmpty {
+                rangeExpr = "\(latestTag)..HEAD"
+                rangeLabel = "自 \(latestTag) 以来"
+            }
+        }
+
+        var args = ["log", "--no-merges", "--pretty=format:%h|%s", "-n", rangeExpr.isEmpty ? "20" : "60"]
+        if !rangeExpr.isEmpty {
+            args.append(rangeExpr)
+        }
+        let logRes = await ShellRunner.run(
+            executable: "/usr/bin/git",
+            arguments: args,
+            workingDirectory: repoPath,
+            extraEnv: env
+        )
+        var rawLines = logRes.succeeded
+            ? logRes.stdout.split(separator: "\n").map(String.init)
+            : []
+
+        // 若上次提交/标签后尚无新提交，回退读取最近 15 条供参考
+        if rawLines.isEmpty && !rangeExpr.isEmpty {
+            let fallbackRes = await ShellRunner.run(
+                executable: "/usr/bin/git",
+                arguments: ["log", "--no-merges", "--pretty=format:%h|%s", "-n", "15"],
+                workingDirectory: repoPath,
+                extraEnv: env
+            )
+            if fallbackRes.succeeded {
+                rawLines = fallbackRes.stdout.split(separator: "\n").map(String.init)
+                rangeLabel = "最近 15 条提交"
+            }
+        }
+
         return generate(
             fromCommitLines: rawLines,
             appName: appName,
             version: version,
             buildNumber: buildNumber,
             rangeLabel: rangeLabel
+        )
+    }
+
+    /// 从指定的起止提交区间生成三版发版文案（供代码仓库提交历史一键选用）
+    static func generateFromGitRange(
+        repoPath: String,
+        sinceCommit: String,
+        untilCommit: String = "HEAD",
+        appName: String,
+        version: String,
+        buildNumber: String
+    ) async -> GeneratedReleaseNotesBundle {
+        let env = ["GIT_TERMINAL_PROMPT": "0"]
+        let expr = "\(sinceCommit)..\(untilCommit)"
+        let logRes = await ShellRunner.run(
+            executable: "/usr/bin/git",
+            arguments: ["log", "--no-merges", "--pretty=format:%h|%s", "-n", "120", expr],
+            workingDirectory: repoPath,
+            extraEnv: env
+        )
+        let rawLines = logRes.succeeded
+            ? logRes.stdout.split(separator: "\n").map(String.init)
+            : []
+        let label = "\(sinceCommit.prefix(7))..\(untilCommit == "HEAD" ? "HEAD" : String(untilCommit.prefix(7)))"
+        return generate(
+            fromCommitLines: rawLines,
+            appName: appName,
+            version: version,
+            buildNumber: buildNumber,
+            rangeLabel: label
         )
     }
 

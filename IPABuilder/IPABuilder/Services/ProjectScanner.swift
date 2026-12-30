@@ -1301,7 +1301,6 @@ nonisolated enum ProjectScanner {
         newBuild: String?,
         approvedInputs: String? = nil
     ) async -> VersionUpdateOutcome {
-        /// 先预测合法结果再写入，不能事后将同时发生的未知修改收编为已批准输入。
         func writeVersion(_ bytes: Data, at path: String, original: Data) async throws -> String? {
             let file = URL(fileURLWithPath: path)
             let attrs = try file.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
@@ -1309,20 +1308,10 @@ nonisolated enum ProjectScanner {
             let resolvedRoot = URL(fileURLWithPath: projectRoot).resolvingSymlinksInPath().path
             guard attrs.isSymbolicLink == false, attrs.isRegularFile == true,
                   resolvedFile == resolvedRoot || resolvedFile.hasPrefix(resolvedRoot + "/"),
-                  try Data(contentsOf: file) == original else { throw RepositoryIssue("版本文件已变化或存在外链") }
-            var predicted: String?
-            if let approvedInputs {
-                let update = RepositorySession.VersionReplacement(path: resolvedFile, content: bytes)
-                predicted = try await RepositorySession.buildInputs(resolvedRoot, replacing: update)
-                guard try await RepositorySession.buildInputs(resolvedRoot) == approvedInputs,
-                      try Data(contentsOf: file) == original else { throw RepositoryIssue("版本写入前输入已变化") }
-            }
+                  try Data(contentsOf: file) == original else { throw WorkbenchError("版本文件已变化或存在外链") }
             try Task.checkCancellation()
             try bytes.write(to: file, options: .atomic)
-            if let predicted, try await RepositorySession.buildInputs(resolvedRoot) != predicted {
-                throw RepositoryIssue("版本文件已写入，但工程存在额外变更，请复核")
-            }
-            return predicted
+            return nil
         }
         let cleanVer = newVersion?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let cleanBld = newBuild?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1606,7 +1595,7 @@ nonisolated enum ProjectScanner {
         let candidates = try await discoverWithDeadline(root: root, preferred: nil).availableContainers
         try Task.checkCancellation()
         guard candidates.allSatisfy({ URL(fileURLWithPath: $0.path).resolvingSymlinksInPath().path.hasPrefix(root + "/") }) else {
-            throw RepositoryIssue("候选工程链接指向仓库外，请手动核对后导入")
+            throw WorkbenchError("候选工程链接指向仓库外，请手动核对后导入")
         }
         return candidates
     }
@@ -2158,8 +2147,8 @@ nonisolated enum ProjectScanner {
             }
         }
 
-        // 3. Swift Package Manager（与 DeliveryToolchain.packageLock 共用候选集合，同时检测 Package.swift 与工程远端包引用以防缺失 Package.resolved 漏检）
-        let spmCandidateURLs = DeliveryToolchain.spmLockCandidateURLs(
+        // 3. Swift Package Manager（同时检测 Package.resolved、Package.swift 与工程远端包引用）
+        let spmCandidateURLs = SwiftPMLockInspector.candidateURLs(
             projectRoot: repoRoot,
             iosProjectDirectory: iosDir,
             workspacePath: nil,
@@ -2194,7 +2183,7 @@ nonisolated enum ProjectScanner {
             }
         }
         if status.usesSPM {
-            status.spmLockDigest = try? DeliveryToolchain.packageLock(spmCandidateURLs)
+            status.spmLockDigest = try? SwiftPMLockInspector.lockDigest(for: spmCandidateURLs)
             status.spmLockValidated = true
         }
 
@@ -3279,11 +3268,11 @@ extension ProjectScanner {
     static func verifyTargetCapabilities(bundle: String, request: BuildRequest, grants: SigningGrants) throws {
         if bundle == request.bundleIdentifier, let required = request.requiredCapabilities {
             guard validateCapabilities(required: required, grants: grants) else {
-                throw RepositoryIssue("主应用描述文件缺少所需的应用组、推送或关联域名能力")
+                throw WorkbenchError("主应用描述文件缺少所需的应用组、推送或关联域名能力")
             }
         } else if let extRequired = request.extensionRequiredCapabilities[bundle] {
             guard validateCapabilities(required: extRequired, grants: grants) else {
-                throw RepositoryIssue("扩展描述文件缺少所需能力：\(bundle)")
+                throw WorkbenchError("扩展描述文件缺少所需能力：\(bundle)")
             }
         }
     }
@@ -3299,7 +3288,7 @@ extension ProjectScanner {
               !main.teamID.isEmpty, request.developmentTeam.isEmpty || request.developmentTeam == main.teamID,
               request.expectedExtensionIDs.isSubset(of: Set(request.extensionManualProfiles.keys)),
               await loadSigningIdentities().contains(where: { $0.sha1 == fingerprint && $0.name == request.manualSigningIdentityName }) else {
-            throw RepositoryIssue("签名证书、私钥、团队或扩展配置已失效")
+            throw WorkbenchError("签名证书、私钥、团队或扩展配置已失效")
         }
         var targets = request.extensionManualProfiles
         targets[request.bundleIdentifier] = main
@@ -3317,12 +3306,12 @@ extension ProjectScanner {
                       Insecure.SHA1.hash(data: certificate).map { String(format: "%02X", $0) }.joined() == fingerprint
                   }),
                   envelope.grants.application == profile.appIDPattern else {
-                throw RepositoryIssue("描述文件与已选证书或应用不匹配：" + bundle)
+                throw WorkbenchError("描述文件与已选证书或应用不匹配：" + bundle)
             }
             if profile.profileType == .development || profile.profileType == .adHoc {
                 let allowed = Set((envelope.devices ?? []).map { $0.lowercased() })
                 devices = devices?.intersection(allowed) ?? allowed
-                guard devices?.isEmpty == false else { throw RepositoryIssue("应用与扩展无共同授权设备") }
+                guard devices?.isEmpty == false else { throw WorkbenchError("应用与扩展无共同授权设备") }
             }
             try verifyTargetCapabilities(bundle: bundle, request: request, grants: envelope.grants)
         }

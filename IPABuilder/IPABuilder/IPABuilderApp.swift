@@ -17,16 +17,7 @@ struct IPABuilderApp: App {
         #if DEBUG
         let isolated = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ||
             ProcessInfo.processInfo.arguments.contains("--isolated-ui-test")
-        if isolated, let value = ProcessInfo.processInfo.environment["IPA_MIGRATION_FIXTURE"],
-           let id = UUID(uuidString: value) {
-            // UI 测试运行器使用独立沙盒，不能用宿主进程的临时目录定位样本。
-            let directory = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Containers/com.ipabuilder.mac.IPABuilderUITests.xctrunner/Data/tmp")
-                .appendingPathComponent(id.uuidString)
-            return AppStore(storageDirectory: directory, interactiveStartup: true)
-        } else {
-            return AppStore(inMemoryOnly: isolated)
-        }
+        return AppStore(inMemoryOnly: isolated)
         #else
         return AppStore()
         #endif
@@ -41,15 +32,9 @@ struct IPABuilderApp: App {
 
     var body: some Scene {
         WindowGroup("IPA Builder") {
-            ZStack {
-                if store.startupComplete {
-                    ContentView(store: store)
-                } else {
-                    ProgressView("正在加载配置…")
-                }
-            }
-            .frame(minWidth: 1060, minHeight: 700)
-            .onOpenURL { url in store.openWhenReady(url) }
+            ContentView(store: store)
+                .frame(minWidth: 1060, minHeight: 700)
+                .onOpenURL { url in store.handleIncomingURL(url) }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)
@@ -63,12 +48,6 @@ struct IPABuilderApp: App {
 
                 Button("导入 iOS 工程…") { store.presentAddProjectPanel() }
 
-                if store.repositoryImport != nil {
-                    Button("取消仓库导入并保留现场") { store.repositoryImport?.cancel() }
-                } else {
-                    Button("初始化 Git 仓库…") { store.prepareRepository(clone: false) }
-                    Button("克隆 Git 仓库…") { store.prepareRepository(clone: true) }
-                }
                 Button("体检本地 IPA 安装包...") {
                     store.presentOpenIPAPanel()
                 }
@@ -142,19 +121,21 @@ struct IPABuilderApp: App {
 
                 Button("工程概览") { store.navigate(to: .overview) }
                     .keyboardShortcut("1", modifiers: [.command])
-                Button("打包与日志") { store.navigate(to: .build) }
+                Button("代码仓库") { store.navigate(to: .gitRepository) }
                     .keyboardShortcut("2", modifiers: [.command])
-                Button("产物与历史") { store.navigate(to: .history) }
+                Button("打包与日志") { store.navigate(to: .build) }
                     .keyboardShortcut("3", modifiers: [.command])
+                Button("产物与历史") { store.navigate(to: .history) }
+                    .keyboardShortcut("4", modifiers: [.command])
                 Divider()
                 Button("IPA 体检仪") { store.navigate(to: .ipaInspector) }
-                    .keyboardShortcut("4", modifiers: [.command])
-                Button("证书与描述文件") { store.navigate(to: .signingAssets) }
                     .keyboardShortcut("5", modifiers: [.command])
-                Button("分发与通知") { store.navigate(to: .distribute) }
+                Button("证书与描述文件") { store.navigate(to: .signingAssets) }
                     .keyboardShortcut("6", modifiers: [.command])
-                Button("环境与设置") { store.navigate(to: .settings) }
+                Button("分发与通知") { store.navigate(to: .distribute) }
                     .keyboardShortcut("7", modifiers: [.command])
+                Button("环境与设置") { store.navigate(to: .settings) }
+                    .keyboardShortcut("8", modifiers: [.command])
                 Divider()
                 Button("检查软件更新...") {
                     Task { await store.checkForUpdates(userInitiated: true) }
@@ -190,27 +171,23 @@ struct IPABuilderApp: App {
         }
 
         Window("网络抓包工作台", id: "network-workbench") {
-            if store.startupComplete {
-                NetworkDebuggerView(store: store, standalone: true)
-                    .padding(12)
-                    .frame(minWidth: 960, minHeight: 640)
-                    .overlay(alignment: .bottom) {
-                        if let toast = store.toastMessage {
-                            WorkbenchToastView(message: toast, isError: store.toastIsError).padding()
-                        }
+            NetworkDebuggerView(store: store, standalone: true)
+                .padding(12)
+                .frame(minWidth: 960, minHeight: 640)
+                .overlay(alignment: .bottom) {
+                    if let toast = store.toastMessage {
+                        WorkbenchToastView(message: toast, isError: store.toastIsError).padding()
                     }
-                    .preferredColorScheme(store.resolvedColorScheme)
-            }
+                }
+                .preferredColorScheme(store.resolvedColorScheme)
         }
         .defaultSize(width: 1280, height: 820)
 
         // 多态感知菜单栏图标：实时透传打包进度 / TestFlight 云端处理 / 队列 / 过期提醒
         MenuBarExtra(isInserted: $store.showMenuBarExtra) {
-            if store.startupComplete {
-                MenuBarConsoleView(store: store)
-                    .environment(\.colorScheme, store.resolvedColorScheme)
-                    .preferredColorScheme(store.resolvedColorScheme)
-            }
+            MenuBarConsoleView(store: store)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
         } label: {
             if store.isBuilding {
                 Label("\(Int(store.buildProgress * 100))% · \(store.currentBuildStage.title)", systemImage: "shippingbox.fill")
@@ -225,12 +202,10 @@ struct IPABuilderApp: App {
         .menuBarExtraStyle(.window)
 
         Settings {
-            if store.startupComplete {
-                SettingsView(store: store)
-                    .frame(width: 680, height: 580)
-                    .environment(\.colorScheme, store.resolvedColorScheme)
-                    .preferredColorScheme(store.resolvedColorScheme)
-            }
+            SettingsView(store: store)
+                .frame(width: 680, height: 580)
+                .environment(\.colorScheme, store.resolvedColorScheme)
+                .preferredColorScheme(store.resolvedColorScheme)
         }
     }
 }

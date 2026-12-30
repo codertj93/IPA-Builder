@@ -145,7 +145,7 @@ extension AppStore {
         let dirURL = destination.deletingLastPathComponent()
         let fileName = destination.lastPathComponent
         guard !fileName.isEmpty, fileName != ".", fileName != "..", !fileName.contains("/") else {
-            throw RepositoryIssue("无效的私有持久化文件名")
+            throw WorkbenchError("无效的私有持久化文件名")
         }
         let fm = FileManager.default
         if !fm.fileExists(atPath: dirURL.path) {
@@ -155,9 +155,9 @@ extension AppStore {
         guard dirFD >= 0 else {
             let err = errno
             if err == ELOOP || err == ENOTDIR {
-                throw RepositoryIssue("配置目录不能为符号链接")
+                throw WorkbenchError("配置目录不能为符号链接")
             }
-            throw RepositoryIssue("无法访问私有配置目录：\(String(cString: strerror(err)))")
+            throw WorkbenchError("无法访问私有配置目录：\(String(cString: strerror(err)))")
         }
         defer { Darwin.close(dirFD) }
 
@@ -165,7 +165,7 @@ extension AppStore {
         guard Darwin.fstat(dirFD, &dirStat) == 0,
               (dirStat.st_mode & S_IFMT) == S_IFDIR,
               dirStat.st_uid == Darwin.geteuid() else {
-            throw RepositoryIssue("配置目录归属或类型异常")
+            throw WorkbenchError("配置目录归属或类型异常")
         }
         // 仅收紧组/其他用户权限位，绝不向只读目录偷偷补写权限
         let currentDirPerm = dirStat.st_mode & 0o777
@@ -176,16 +176,16 @@ extension AppStore {
         var existingStat = stat()
         if Darwin.fstatat(dirFD, fileName, &existingStat, AT_SYMLINK_NOFOLLOW) == 0 {
             guard (existingStat.st_mode & S_IFMT) == S_IFREG else {
-                throw RepositoryIssue("配置文件目标不能为符号链接或目录")
+                throw WorkbenchError("配置文件目标不能为符号链接或目录")
             }
         } else if errno != ENOENT {
-            throw RepositoryIssue("无法检查目标配置文件：\(String(cString: strerror(errno)))")
+            throw WorkbenchError("无法检查目标配置文件：\(String(cString: strerror(errno)))")
         }
 
         let tmpName = ".\(fileName).\(UUID().uuidString).tmp"
         var tmpFD = Darwin.openat(dirFD, tmpName, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard tmpFD >= 0 else {
-            throw RepositoryIssue("无法独占创建私有临时文件：\(String(cString: strerror(errno)))")
+            throw WorkbenchError("无法独占创建私有临时文件：\(String(cString: strerror(errno)))")
         }
         var cleanupTemp = true
         defer {
@@ -198,7 +198,7 @@ extension AppStore {
             }
         }
         guard Darwin.fchmod(tmpFD, 0o600) == 0 else {
-            throw RepositoryIssue("无法设置 0600 私有文件权限")
+            throw WorkbenchError("无法设置 0600 私有文件权限")
         }
         try data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
@@ -210,20 +210,20 @@ extension AppStore {
                 } else if n < 0 && errno == EINTR {
                     continue
                 } else {
-                    throw RepositoryIssue("写入私有配置文件失败：\(String(cString: strerror(errno)))")
+                    throw WorkbenchError("写入私有配置文件失败：\(String(cString: strerror(errno)))")
                 }
             }
         }
         guard Darwin.fsync(tmpFD) == 0 else {
-            throw RepositoryIssue("刷盘私有配置文件失败：\(String(cString: strerror(errno)))")
+            throw WorkbenchError("刷盘私有配置文件失败：\(String(cString: strerror(errno)))")
         }
         let closeResult = Darwin.close(tmpFD)
         tmpFD = -1
         guard closeResult == 0 else {
-            throw RepositoryIssue("关闭私有临时文件失败")
+            throw WorkbenchError("关闭私有临时文件失败")
         }
         guard Darwin.renameat(dirFD, tmpName, dirFD, fileName) == 0 else {
-            throw RepositoryIssue("原子替换私有配置文件失败：\(String(cString: strerror(errno)))")
+            throw WorkbenchError("原子替换私有配置文件失败：\(String(cString: strerror(errno)))")
         }
         cleanupTemp = false
     }
@@ -272,79 +272,55 @@ extension AppStore {
         return (fallbackSanitized, true)
     }
 
-    /// 区分尚未升级的旧配置，避免在用户确认前执行密钥迁移。
-    private struct StateMarker: Decodable { let deliveryState: DeliveryState? }
-
-    /// - Parameter requireMigrationReview: 正式工作区必须经用户确认；隔离测试可预授权。
-    func loadPersistedState(requireMigrationReview: Bool) {
-        var confirmedMigration = false
+    /// 启动时静默向后兼容加载持久化状态（无弹窗、无锁死，完整兼容旧版及 v1.8.x 配置）。
+    func loadPersistedState() {
         isLoadingPersistedState = true
-        defer {
-            isLoadingPersistedState = false
-            // 仅在同代备份与凭据配对均成功后提交，避免未做编辑即退出导致下次重复升级。
-            if confirmedMigration && !storageReadFailed { persist(immediately: true) }
-        }
+        defer { isLoadingPersistedState = false }
 
         let fm = FileManager.default
         let state: PersistedState
         do {
-            if let dirVals = try? storageDirectoryURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]) {
-                guard dirVals.isSymbolicLink == false, dirVals.isDirectory == true else {
-                    throw RepositoryIssue("配置目录不能为符号链接")
-                }
-                if let perm = (try? fm.attributesOfItem(atPath: storageDirectoryURL.path)[.posixPermissions] as? NSNumber)?.intValue,
-                   (perm & 0o077) != 0 {
-                    try? fm.setAttributes([.posixPermissions: perm & 0o700], ofItemAtPath: storageDirectoryURL.path)
-                }
+            if !fm.fileExists(atPath: storageDirectoryURL.path) {
+                try fm.createDirectory(at: storageDirectoryURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            }
+            let directory = try storageDirectoryURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+            guard directory.isSymbolicLink == false, directory.isDirectory == true else {
+                throw WorkbenchError("配置目录不能为符号链接")
+            }
+            let permissions = try fm.attributesOfItem(atPath: storageDirectoryURL.path)[.posixPermissions] as? NSNumber
+            if let mode = permissions?.intValue, mode & 0o077 != 0 {
+                try fm.setAttributes([.posixPermissions: mode & 0o700], ofItemAtPath: storageDirectoryURL.path)
             }
             if fm.fileExists(atPath: storageURL.path) {
                 let fileVals = try storageURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
                 guard fileVals.isSymbolicLink == false, fileVals.isRegularFile == true else {
-                    throw RepositoryIssue("配置文件不能为符号链接")
+                    throw WorkbenchError("配置文件不能为符号链接")
                 }
-                if let perm = (try? fm.attributesOfItem(atPath: storageURL.path)[.posixPermissions] as? NSNumber)?.intValue,
+                if let perm = (try fm.attributesOfItem(atPath: storageURL.path)[.posixPermissions] as? NSNumber)?.intValue,
                    (perm & 0o077) != 0 {
-                    try? fm.setAttributes([.posixPermissions: perm & 0o600], ofItemAtPath: storageURL.path)
+                    try fm.setAttributes([.posixPermissions: perm & 0o600], ofItemAtPath: storageURL.path)
                 }
             }
             let bytes = try Data(contentsOf: storageURL)
             state = try JSONDecoder().decode(PersistedState.self, from: bytes)
-            let fields = try JSONDecoder().decode(StateMarker.self, from: bytes)
-            if fields.deliveryState == nil {
-                let backup = storageDirectoryURL.appendingPathComponent("BeforeDelivery-" + UUID().uuidString)
-                guard !requireMigrationReview || Self.review("升级交付配置", "旧 URL 和 CLI 只提交待审意图。构建、分发和通知分别确认。取消则暂停保存。\n备份目录 \(backup.path)") else {
-                    storageReadFailed = true
-                    showToast("已取消升级，未加载旧配置，本次运行暂停保存。重启后可重新确认。", isError: true)
-                    return
-                }
-                try DeliveryMigrationBackup.capture(state: storageURL, bytes: bytes, companions: [vaultURL, vaultBackupURL], destination: backup)
-                confirmedMigration = requireMigrationReview
-            }
         } catch CocoaError.fileReadNoSuchFile where !fm.fileExists(atPath: storageURL.path) && !fm.fileExists(atPath: vaultURL.path) && !fm.fileExists(atPath: vaultBackupURL.path) {
             let tracker = persistCommitTracker
-            Self.persistQueue.sync {
-                tracker.committedHistoryIDs = []
-            }
+            Self.persistQueue.sync { tracker.committedHistoryIDs = [] }
             return
         } catch {
             storageReadFailed = true
-            showToast("无法读取本地配置，已暂停保存以保留原始数据。", isError: true)
+            Logger(subsystem: "IPABuilder", category: "Startup").error("配置加载失败，错误码 \((error as NSError).code)")
+            showToast("本地配置读取失败，已暂停保存以保护原始数据，请检查配置文件后重启。", isError: true)
             return
         }
-        self.deliveryState = state.deliveryState
-        self.buildQueue = (state.deliveryState.queue ?? []).map { row in
+        self.buildQueue = state.buildQueue.map { row in
             var recovered = row
-            if row.status == .queued && row.inputDigest == nil {
-                recovered.status = .failed
-                recovered.note = "上次采集输入时中断，需按当前工程重新入队"
-            }
             if row.status == .running {
                 recovered.status = .cancelled
-                recovered.note = "上次运行中断，请检查进程和产物后再决定是否重新入队"
+                recovered.note = "上次运行意外中断，可重新入队"
             }
             return recovered
         }
-        self.deliveryState.queue = buildQueue
         self.projects = state.projects
         self.buildHistory = state.buildHistory
         let initialIDs = Set(state.buildHistory.map(\.id))
@@ -1038,48 +1014,5 @@ extension AppStore {
                 vaultRollbackFailed: false
             )
         }
-    }
-}
-
-
-/// 只有完整校验过的同代文件组才能作为回退副本；未完成的临时目录不会被认作可用备份。
-nonisolated enum DeliveryMigrationBackup {
-    /// - Parameters:
-    ///   - state: 已解析的配置文件。
-    ///   - bytes: 审批时读取的配置字节。
-    ///   - companions: 关联的加密库和上代库。
-    ///   - destination: 当前配置目录中的唯一新目录。
-    ///   - capacity: 隔离测试可注入的可用容量上限。
-    /// - Throws: 文件组变化、空间不足、文件类型异常或落盘失败均中止迁移。
-    static func capture(state: URL, bytes: Data, companions: [URL], destination: URL, capacity: Int? = nil) throws {
-        let fm = FileManager.default
-        let root = state.deletingLastPathComponent()
-        let all = [state] + companions
-        guard destination.deletingLastPathComponent().path == root.path,
-              all.allSatisfy({ $0.deletingLastPathComponent().path == root.path }),
-              Set(all.map(\.lastPathComponent)).count == all.count else { throw RepositoryIssue("升级目录不一致") }
-        let files = all.filter { fm.fileExists(atPath: $0.path) }
-        let required = try files.reduce(Int64(0)) { total, file in
-            let fields = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
-            guard fields.isRegularFile == true, fields.isSymbolicLink == false, let size = fields.fileSize else {
-                throw RepositoryIssue("配置文件类型异常，暂停升级")
-            }
-            return total + Int64(size)
-        }
-        let volume = try root.resourceValues(forKeys: [.volumeAvailableCapacityKey])
-        guard let free = capacity ?? volume.volumeAvailableCapacity, Int64(free) / 2 > required,
-              try Data(contentsOf: state) == bytes else { throw RepositoryIssue("磁盘空间不足或配置已变化") }
-        let temporary = root.appendingPathComponent(".migration-" + UUID().uuidString)
-        try fm.createDirectory(at: temporary, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: temporary) }
-        for file in files {
-            let copy = temporary.appendingPathComponent(file.lastPathComponent)
-            try fm.copyItem(at: file, to: copy)
-            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: copy.path)
-        }
-        guard files == all.filter({ fm.fileExists(atPath: $0.path) }),
-              files.allSatisfy({ fm.contentsEqual(atPath: $0.path, andPath: temporary.appendingPathComponent($0.lastPathComponent).path) }),
-              try Data(contentsOf: state) == bytes else { throw RepositoryIssue("备份期间文件组已变化") }
-        try fm.moveItem(at: temporary, to: destination)
     }
 }

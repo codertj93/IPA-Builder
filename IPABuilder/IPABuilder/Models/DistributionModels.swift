@@ -98,10 +98,6 @@ nonisolated struct DistributionProfile: Identifiable, Codable, Sendable, Hashabl
     var platform: DistributionPlatform
     var isEnabled: Bool = true
 
-    /// 与可轮换的鉴权材料分开，使用平台公开账号和目标应用编号。
-    var deliveryAccount = ""
-    var deliveryApplication = ""
-
     // 蒲公英配置
     var pgyerAPIKey: String = ""
     var pgyerInstallType: PgyerInstallType = .publicInstall
@@ -140,7 +136,7 @@ nonisolated struct DistributionProfile: Identifiable, Codable, Sendable, Hashabl
     var customDownloadURLJSONKey: String = "url"
 
     enum CodingKeys: String, CodingKey {
-        case id, name, platform, isEnabled, deliveryAccount, deliveryApplication
+        case id, name, platform, isEnabled
         case pgyerAPIKey, pgyerInstallType, pgyerPassword
         case firAPIToken
         case ascKeyID, ascIssuerID, ascP8FilePath
@@ -219,8 +215,6 @@ nonisolated struct DistributionProfile: Identifiable, Codable, Sendable, Hashabl
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         platform = try c.decodeIfPresent(DistributionPlatform.self, forKey: .platform) ?? .pgyer
         isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
-        deliveryAccount = try c.decodeIfPresent(String.self, forKey: .deliveryAccount) ?? ""
-        deliveryApplication = try c.decodeIfPresent(String.self, forKey: .deliveryApplication) ?? ""
         pgyerAPIKey = try c.decodeIfPresent(String.self, forKey: .pgyerAPIKey) ?? ""
         pgyerInstallType = try c.decodeIfPresent(PgyerInstallType.self, forKey: .pgyerInstallType) ?? .publicInstall
         pgyerPassword = try c.decodeIfPresent(String.self, forKey: .pgyerPassword) ?? ""

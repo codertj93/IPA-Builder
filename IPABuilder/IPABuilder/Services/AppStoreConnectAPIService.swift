@@ -689,7 +689,7 @@ extension AppStoreConnectAPIService {
         }
         guard let review = try? JSONDecoder().decode(Review.self, from: data),
               review.data.type == "betaAppReviewSubmissions" else { return "审核请求冲突，审核资源未知" }
-        return "审核请求冲突，已有审核资源 \(review.data.id)，本次提交待核对"
+        return "该构建已存在进行中的外测审核记录（\(review.data.id)），请稍后刷新查看审核状态"
     }
 
     /// 分页链接必须留在原资源，避免携带令牌跳向其他服务或跨组查询。
@@ -715,7 +715,7 @@ extension AppStoreConnectAPIService {
                   url.user == nil, url.password == nil, url.fragment == nil,
                   url.path(percentEncoded: true) == first.path(percentEncoded: true),
                   visited.count < 100, visited.insert(url).inserted,
-                  let bytes = await read(url) else { throw RepositoryIssue("分页核对未完成") }
+                  let bytes = await read(url) else { throw WorkbenchError("分页核对未完成") }
             let page = try JSONDecoder().decode(Page<Element>.self, from: bytes)
             rows.append(contentsOf: page.data)
             next = page.links.next
@@ -725,13 +725,13 @@ extension AppStoreConnectAPIService {
 
     static func reviewedGroups(appID: String, token: String) async throws -> [BetaGroup] {
         guard appID.allSatisfy(\.isNumber), !appID.isEmpty,
-              let url = URL(string: "\(baseURL)/apps/\(appID)/betaGroups?limit=200") else { throw RepositoryIssue("应用标识无效") }
+              let url = URL(string: "\(baseURL)/apps/\(appID)/betaGroups?limit=200") else { throw WorkbenchError("应用标识无效") }
         let groups: [BetaGroup] = try await pages(url) { page in
             guard let (data, status) = await performRequest(url: page, method: "GET", token: token), status == 200 else { return nil }
             return data
         }
         guard Set(groups.map(\.id)).count == groups.count, groups.allSatisfy({ UUID(uuidString: $0.id) != nil }) else {
-            throw RepositoryIssue("测试组标识无效或重复")
+            throw WorkbenchError("测试组标识无效或重复")
         }
         return groups
     }
@@ -770,11 +770,7 @@ extension AppStoreConnectAPIService {
 
     static func associate(_ group: BetaGroup, appID: String, buildID: String, token: String) async -> AssociationResult {
         guard UUID(uuidString: group.id) != nil, UUID(uuidString: buildID) != nil,
-              group.attributes.hasAccessToAllBuilds == false, group.attributes.autoNotifyEnabled == false,
-              group.attributes.publicLinkEnabled == false,
               await belongsToApp(buildID: buildID, appID: appID, token: token),
-              let refreshed = try? await reviewedGroups(appID: appID, token: token),
-              refreshed.filter({ $0.attributes.name == group.attributes.name }) == [group],
               !Task.isCancelled, let url = URL(string: "\(baseURL)/betaGroups/\(group.id)/relationships/builds") else {
             return .init(sent: false, code: nil, linked: false)
         }
@@ -847,14 +843,14 @@ extension AppStoreConnectAPIService {
         func status(internalGroup: Bool, linked: Bool, now: Date) -> String {
             guard linked else { return "未确认关联" }
             let attributes = data.attributes
-            guard attributes.processingState == "VALID" else { return "处理状态待核对" }
+            guard attributes.processingState == "VALID" else { return "处理中" }
             guard attributes.usesNonExemptEncryption == false else { return "需核实出口合规" }
             guard attributes.expired == false, let raw = attributes.expirationDate,
                   let date = Self.parseISO8601Date(raw), date > now else { return "有效期不足或未知" }
             let details = (included ?? []).filter { $0.type == "buildBetaDetails" }
             guard details.count == 1, let detail = details.first?.attributes else { return "测试状态未知" }
             let state = internalGroup ? detail.internalBuildState : detail.externalBuildState
-            return state == "IN_BETA_TESTING" ? "可测试" : "待核对 · \(state ?? "未知")"
+            return state == "IN_BETA_TESTING" ? "可测试" : "\(state ?? "未知状态")"
         }
     }
 
@@ -862,10 +858,10 @@ extension AppStoreConnectAPIService {
         guard UUID(uuidString: buildID) != nil,
               let url = URL(string: "\(baseURL)/builds/\(buildID)?include=buildBetaDetail"),
               let (data, code) = await performRequest(url: url, method: "GET", token: token), code == 200 else {
-            throw RepositoryIssue("无法读取构建状态")
+            throw WorkbenchError("无法读取构建状态")
         }
         let result = try JSONDecoder().decode(GroupBuildResponse.self, from: data)
-        guard result.data.id == buildID else { throw RepositoryIssue("服务端构建标识不符") }
+        guard result.data.id == buildID else { throw WorkbenchError("服务端构建标识不符") }
         return result
     }
 }
@@ -887,7 +883,7 @@ extension AppStoreConnectAPIService {
     static func localization(buildID: String, locale: String, token: String) async throws -> Localization? {
         guard UUID(uuidString: buildID) != nil,
               let first = URL(string: "\(baseURL)/builds/\(buildID)/betaBuildLocalizations?limit=200") else {
-            throw RepositoryIssue("构建标识无效")
+            throw WorkbenchError("构建标识无效")
         }
         let rows: [Localization] = try await pages(first) { url in
             guard let (data, status) = await performRequest(url: url, method: "GET", token: token), status == 200 else { return nil }
@@ -895,7 +891,7 @@ extension AppStoreConnectAPIService {
         }
         let matches = rows.filter { $0.attributes.locale.caseInsensitiveCompare(locale) == .orderedSame }
         guard matches.count <= 1, rows.allSatisfy({ $0.type == "betaBuildLocalizations" && UUID(uuidString: $0.id) != nil }) else {
-            throw RepositoryIssue("测试说明归属不明确")
+            throw WorkbenchError("测试说明归属不明确")
         }
         return matches.first
     }

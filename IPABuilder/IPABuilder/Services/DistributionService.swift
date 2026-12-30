@@ -343,11 +343,11 @@ nonisolated enum DistributionService {
             let p8Data = try Data(contentsOf: URL(fileURLWithPath: p8Path))
             let fd = Darwin.open(ephemeralKeyURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard fd >= 0 else {
-                throw RepositoryIssue("无法独占写入隔离私钥文件")
+                throw WorkbenchError("无法独占写入隔离私钥文件")
             }
             defer { Darwin.close(fd) }
             guard Darwin.fchmod(fd, 0o600) == 0 else {
-                throw RepositoryIssue("无法设置隔离私钥文件 0600 权限")
+                throw WorkbenchError("无法设置隔离私钥文件 0600 权限")
             }
             try p8Data.withUnsafeBytes { rawBuf in
                 guard let base = rawBuf.baseAddress else { return }
@@ -356,7 +356,7 @@ nonisolated enum DistributionService {
                     let n = Darwin.write(fd, base.advanced(by: written), p8Data.count - written)
                     if n > 0 { written += n }
                     else if n < 0 && errno == EINTR { continue }
-                    else { throw RepositoryIssue("写入隔离私钥文件失败") }
+                    else { throw WorkbenchError("写入隔离私钥文件失败") }
                 }
             }
         } catch {
@@ -552,7 +552,7 @@ nonisolated enum DistributionService {
         let fileURL = URL(fileURLWithPath: filePath)
         let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
         guard let fileSize = (attrs[.size] as? NSNumber)?.int64Value, fileSize >= 0 else {
-            throw RepositoryIssue("无法获取上传文件大小")
+            throw WorkbenchError("无法获取上传文件大小")
         }
 
         var prefixData = Data()
@@ -575,7 +575,7 @@ nonisolated enum DistributionService {
         var outputStream: OutputStream?
         Stream.getBoundStreams(withBufferSize: 65_536, inputStream: &inputStream, outputStream: &outputStream)
         guard let bodyStream = inputStream, let outStream = outputStream else {
-            throw RepositoryIssue("无法初始化内存上传流")
+            throw WorkbenchError("无法初始化内存上传流")
         }
 
         let producerPrefix = prefixData

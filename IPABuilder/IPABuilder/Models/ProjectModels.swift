@@ -1,4 +1,70 @@
 import Foundation
+import CryptoKit
+
+/// 通用领域错误类型（向用户展示明确、可操作的中文提示）
+nonisolated struct WorkbenchError: LocalizedError, Sendable, Equatable {
+    let message: String
+
+    init(_ message: String) {
+        self.message = message
+    }
+
+    var errorDescription: String? { message }
+}
+
+/// SwiftPM `Package.resolved` 定位与摘要工具
+nonisolated enum SwiftPMLockInspector {
+    private struct LockFile: Decodable {
+        struct Pin: Decodable {
+            struct State: Decodable { let revision: String }
+            let state: State
+        }
+        struct Legacy: Decodable { let pins: [Pin] }
+        let object: Legacy?
+        let pins: [Pin]?
+    }
+
+    static func candidateURLs(
+        projectRoot: String,
+        iosProjectDirectory: String,
+        workspacePath: String?,
+        xcodeprojPath: String?
+    ) -> [URL] {
+        var files: [URL] = [
+            URL(fileURLWithPath: iosProjectDirectory).appendingPathComponent("Package.resolved"),
+            URL(fileURLWithPath: projectRoot).appendingPathComponent("Package.resolved")
+        ]
+        if let workspace = workspacePath, !workspace.isEmpty {
+            files.append(URL(fileURLWithPath: workspace).appendingPathComponent("xcshareddata/swiftpm/Package.resolved"))
+        }
+        if let project = xcodeprojPath, !project.isEmpty {
+            files.append(URL(fileURLWithPath: project).appendingPathComponent("project.xcworkspace/xcshareddata/swiftpm/Package.resolved"))
+        }
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: iosProjectDirectory) {
+            let iosURL = URL(fileURLWithPath: iosProjectDirectory)
+            for entry in entries where entry.hasSuffix(".xcworkspace") || entry.hasSuffix(".xcodeproj") {
+                files.append(iosURL.appendingPathComponent(entry).appendingPathComponent("xcshareddata/swiftpm/Package.resolved"))
+                files.append(iosURL.appendingPathComponent(entry).appendingPathComponent("project.xcworkspace/xcshareddata/swiftpm/Package.resolved"))
+            }
+        }
+        return files
+    }
+
+    static func lockDigest(for candidates: [URL]) throws -> String {
+        let paths = Set(candidates.map { $0.standardizedFileURL }).filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard paths.count == 1, let file = paths.first,
+              try FileManager.default.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType == .typeRegular else {
+            throw WorkbenchError("依赖锁缺失、重复或为符号链接")
+        }
+        let contents = try Data(contentsOf: file)
+        let lock = try JSONDecoder().decode(LockFile.self, from: contents)
+        guard let pins = lock.pins ?? lock.object?.pins, !pins.isEmpty,
+              pins.allSatisfy({ $0.state.revision.range(of: #"^([a-f0-9]{40}|[a-f0-9]{64})$"#, options: .regularExpression) != nil }) else {
+            throw WorkbenchError("依赖没有固定到明确提交")
+        }
+        return Data(SHA256.hash(data: contents)).base64EncodedString()
+    }
+}
 
 /// 识别到的工程技术栈（支持原生 iOS 与常见跨端混编项目）
 nonisolated enum ProjectTechStack: String, Codable, Sendable, Hashable {
@@ -1448,17 +1514,21 @@ nonisolated struct IOSProjectRecord: Identifiable, Codable, Sendable, Hashable {
 /// - `legacyUnset`：旧版升级默认沿用 Xcode 默认路径（避免老工程升级后首次冷编占盘），确认占锁重试成功后自动记忆为持久化隔离；
 /// - `explicitlyDisabled`：用户显式关闭，任何场景均尊重用户选择不自动转持久化。
 nonisolated enum BuildDerivedDataPolicy: String, Codable, CaseIterable, Identifiable, Sendable {
-    case freshDelivery = "freshDelivery"
     case persistentIsolated = "persistentIsolated"
     case legacyUnset = "legacyUnset"
     case explicitlyDisabled = "explicitlyDisabled"
 
     var id: String { rawValue }
 
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? Self.persistentIsolated.rawValue
+        self = BuildDerivedDataPolicy(rawValue: raw) ?? .persistentIsolated
+    }
+
     var title: String {
         switch self {
-        case .freshDelivery: return "交付核验 · 冻结副本与全新缓存"
-        case .persistentIsolated: return "日常增量 · 持久化隔离缓存"
+        case .persistentIsolated: return "持久化隔离缓存（推荐）"
         case .legacyUnset: return "沿用 Xcode 默认路径"
         case .explicitlyDisabled: return "显式关闭隔离缓存"
         }
@@ -1466,9 +1536,8 @@ nonisolated enum BuildDerivedDataPolicy: String, Codable, CaseIterable, Identifi
 
     var shortSubtitle: String {
         switch self {
-        case .freshDelivery: return "仅原生工程，独立生成区。缺少脚本、插件或资源读取证据时仅保留本地结果"
-        case .persistentIsolated: return "未声明的脚本输入可能使增量结果过期。仅供日常使用。专属分区 + 独立 SwiftPM 缓存，与 Xcode IDE 零占锁冲突"
-        case .legacyUnset: return "沿用旧版默认路径；确认与 Xcode 撞锁重试成功后可自动切为持久化隔离"
+        case .persistentIsolated: return "工程专属 DerivedData 分区与独立 SwiftPM 缓存，与 Xcode IDE 零占锁冲突"
+        case .legacyUnset: return "沿用旧版默认路径；确认与 Xcode 撞锁重试成功后自动切为持久化隔离"
         case .explicitlyDisabled: return "尊重显式关闭设置，遇锁仅做一次性临时兜底且绝不自动改写策略"
         }
     }

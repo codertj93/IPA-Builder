@@ -94,8 +94,13 @@ struct ASCTestFlightCockpitView: View {
         self.credentials = credentials
         self.defaultBundleID = defaultBundleID
         self.defaultBetaGroupsText = defaultBetaGroupsText
-        self._bundleIDInput = State(initialValue: initialSession?.activeTarget?.bundleID ?? "")
-        self._session = State(initialValue: initialSession ?? ASCCockpitSessionState())
+        let initialBundleID = initialSession?.activeTarget?.bundleID ?? defaultBundleID
+        self._bundleIDInput = State(initialValue: initialBundleID)
+        var seededSession = initialSession ?? ASCCockpitSessionState()
+        if initialSession == nil && !initialBundleID.isEmpty {
+            _ = seededSession.syncTarget(ASCCockpitTargetKey(credentials: credentials, bundleID: initialBundleID))
+        }
+        self._session = State(initialValue: seededSession)
     }
 
     private var currentTarget: ASCCockpitTargetKey {
@@ -121,7 +126,7 @@ struct ASCTestFlightCockpitView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("TestFlight 云端发布驾驶舱")
                         .font(AppFont.sectionTitle)
-                    Text("直连 App Store Connect，查看最近 10 个云端构建并逐项审批出口合规、测试说明、测试组关联、可用性核对与外测提审")
+                    Text("直连 App Store Connect，查看最近 10 个云端构建，一键处理出口合规、同步测试说明、关联测试组与提交外测审核")
                         .font(AppFont.captionRegular)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -201,12 +206,15 @@ struct ASCTestFlightCockpitView: View {
             _ = session.syncTarget(currentTarget)
         }
         .onChange(of: currentTarget) { _, nextTarget in
+            let hadLoadedBuilds = !session.builds.isEmpty
             if session.syncTarget(nextTarget) {
                 editingWhatsNewBuild = nil
                 dispatchTargetBuild = nil
                 workingBuildID = nil
-                statusBanner = "目标账号或 Bundle ID 已切换，旧列表已清空，请重新拉取云端构建"
-                isErrorBanner = false
+                if hadLoadedBuilds {
+                    statusBanner = "目标账号或 Bundle ID 已切换，旧列表已清空，请重新拉取云端构建"
+                    isErrorBanner = false
+                }
             }
         }
         .sheet(item: $editingWhatsNewBuild) { target in
@@ -239,7 +247,7 @@ struct ASCTestFlightCockpitView: View {
                     if let date = item.uploadedDate {
                         Text(date, style: .relative)
                             .font(AppFont.micro)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                 }
@@ -257,30 +265,6 @@ struct ASCTestFlightCockpitView: View {
                 }
             }
 
-            if let appID = session.appID {
-                Button {
-                    Task {
-                        workingBuildID = item.id
-                        await store.reconcileGroups(buildID: item.id, appID: appID, credentials: credentials)
-                        workingBuildID = nil
-                    }
-                } label: {
-                    Label("只读核对各组可用性", systemImage: "checkmark.circle")
-                        .font(AppFont.caption)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .fixedSize()
-                .disabled(actionsDisabled)
-                let key = [credentials.issuerID, appID, item.id].joined(separator: "/")
-                if let rows = store.deliveryState.groupObservations?[key] {
-                    Text(rows.joined(separator: "\n"))
-                        .font(.caption)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityLabel("各组可用性观测，\(rows.joined(separator: "，"))")
-                }
-            }
             if !item.assignedBetaGroups.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("已关联测试组")
@@ -527,7 +511,7 @@ struct ASCTestFlightCockpitView: View {
         case "EXPIRED": return "已过期"
         case "MISSING_EXPORT_COMPLIANCE": return "缺出口合规"
         case "PROCESSING": return "云端处理中"
-        default: return "状态待核对"
+        default: return "状态未知"
         }
     }
 }

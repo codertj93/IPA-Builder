@@ -530,7 +530,7 @@ nonisolated enum DSYMUploadService {
         let boundary = "IPABuilder-dSYM-\(UUID().uuidString)"
         let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
         guard let fileSize = (attrs[.size] as? NSNumber)?.int64Value, fileSize >= 0 else {
-            throw RepositoryIssue("无法读取 dSYM 压缩包体积")
+            throw WorkbenchError("无法读取 dSYM 压缩包体积")
         }
 
         var prefixData = Data()
@@ -553,7 +553,7 @@ nonisolated enum DSYMUploadService {
         var outputStream: OutputStream?
         Stream.getBoundStreams(withBufferSize: 65_536, inputStream: &inputStream, outputStream: &outputStream)
         guard let bodyStream = inputStream, let outStream = outputStream else {
-            throw RepositoryIssue("无法初始化 dSYM 内存上传流")
+            throw WorkbenchError("无法初始化 dSYM 内存上传流")
         }
 
         let producerPrefix = prefixData

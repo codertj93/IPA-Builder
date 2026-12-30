@@ -14,7 +14,6 @@ struct GitBranchSwitcherSheet: View {
     @State private var isFetchingRemote = false
     @State private var isSwitching = false
     @State private var errorMessage: String?
-    @State private var manage = false
     @State private var showStashConfirm = false
 
     private var isProjectBuilding: Bool {
@@ -71,15 +70,13 @@ struct GitBranchSwitcherSheet: View {
 
                 Spacer()
 
-                Button("Git 管理") { manage = true }
+                Button("打开代码仓库") {
+                    dismiss()
+                    store.navigate(to: .gitRepository, projectID: project.id)
+                }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .fixedSize()
-                    .sheet(isPresented: $manage, onDismiss: {
-                        Task {
-                            await reload(fetchRemote: false)
-                        }
-                    }) { RepositoryPanel(store: store, project: project) }
                 Button("拉取") { Task {
                     _ = await store.pullLatestGit(for: project.id)
                     await reload(fetchRemote: false)
@@ -114,15 +111,15 @@ struct GitBranchSwitcherSheet: View {
                 )
             } else if status.hasOngoingGitOperation {
                 blockingBanner(
-                    title: "Git 正处于 Merge / Rebase 中间状态，禁止切换分支",
-                    detail: "请先在终端完成冲突解决或执行 git merge --abort / git rebase --abort 后再切换分支。",
+                    title: "Git 正处于 \(status.ongoingOperationLabel.isEmpty ? "Merge / Rebase 中间状态" : status.ongoingOperationLabel)，禁止切换分支",
+                    detail: "请前往「代码仓库」解决冲突或中止当前操作后再切换分支。",
                     tint: .red,
                     showFiles: false
                 )
             } else if status.hasUncommittedChanges {
                 blockingBanner(
                     title: "存在 \(status.totalDirtyCount) 处未提交修改（\(status.stagedOrModifiedCount) 处已修改、\(status.untrackedCount) 个未跟踪），禁止直接切换分支",
-                    detail: "根据 Git 原理，工作区存在未提交变更时直接切换分支可能导致文件覆盖冲突或代码污染。请先在终端提交代码，或选择下方「暂存修改 (Stash) 并切换」。",
+                    detail: "根据 Git 原理，工作区存在未提交变更时直接切换分支可能导致文件覆盖冲突或代码污染。请前往「代码仓库」提交变更，或选择下方「暂存修改 (Stash) 并切换」。",
                     tint: .orange,
                     showFiles: true
                 )
@@ -252,7 +249,7 @@ struct GitBranchSwitcherSheet: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将执行 git stash push -u 保护全部已修改及未跟踪文件，随后安全切换分支；后续可在「Git 管理」中使用「恢复贮藏和索引」安全恢复（保留原贮藏）。")
+            Text("将执行 git stash push -u 保护全部已修改及未跟踪文件，随后安全切换分支；后续可在「代码仓库 → 贮藏与标签」中一键恢复。")
         }
     }
 
@@ -440,13 +437,15 @@ struct PreBuildGitAlertSheet: View {
                     alertCard(
                         icon: "xmark.octagon.fill",
                         tint: .red,
-                        title: "检测到未完成的 Merge / Rebase 操作",
-                        detail: "当前仓库正处于合并或变基中间态，代码可能包含未解决的冲突标记，强烈建议先在终端处理完成后再打包。"
+                        title: "检测到未完成的 \(currentStatus.ongoingOperationLabel.isEmpty ? "Merge / Rebase 操作" : currentStatus.ongoingOperationLabel)",
+                        detail: "当前仓库正处于合并或变基中间态，代码可能包含未解决的冲突标记，强烈建议前往「代码仓库」解决或中止后再打包。"
                     ) {
                         Button {
-                            store.openInTerminal(path: context.rootPath)
+                            store.pendingPreBuildGitAlert = nil
+                            dismiss()
+                            store.navigate(to: .gitRepository, projectID: context.projectID)
                         } label: {
-                            Label("打开终端处理", systemImage: "terminal")
+                            Label("前往代码仓库", systemImage: "arrow.triangle.branch")
                                 .font(AppFont.caption)
                         }
                         .buttonStyle(.bordered)
@@ -479,7 +478,7 @@ struct PreBuildGitAlertSheet: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(isPulling || currentStatus.hasUncommittedChanges || currentStatus.hasOngoingGitOperation)
-                        .help(currentStatus.hasUncommittedChanges ? "存在本地未提交修改，请先提交或暂存后再拉取" : "先受控抓取上游并预览差异，确认后仅快进当前分支")
+                        .help(currentStatus.hasUncommittedChanges ? "存在本地未提交修改，请先提交或暂存后再拉取" : "执行安全快进拉取 (git pull --ff-only)")
                     }
                 }
 
@@ -489,12 +488,14 @@ struct PreBuildGitAlertSheet: View {
                             icon: "pencil.circle.fill",
                             tint: .orange,
                             title: "本地存在 \(currentStatus.totalDirtyCount) 处未提交代码（\(currentStatus.stagedOrModifiedCount) 处已修改、\(currentStatus.untrackedCount) 个未跟踪）",
-                            detail: "打包将会把当前本地未提交的改动一并编入 IPA；若属于临时调试代码，建议先清理或提交后再打发版包。"
+                            detail: "打包将会把当前本地未提交的改动一并编入 IPA；若属于临时调试代码，建议先在「代码仓库」查看 Diff 并清理或提交后再打发版包。"
                         ) {
                             Button {
-                                store.openInTerminal(path: context.rootPath)
+                                store.pendingPreBuildGitAlert = nil
+                                dismiss()
+                                store.navigate(to: .gitRepository, projectID: context.projectID)
                             } label: {
-                                Label("终端查看", systemImage: "terminal")
+                                Label("查看差异 / 提交", systemImage: "arrow.triangle.branch")
                                     .font(AppFont.caption)
                             }
                             .buttonStyle(.bordered)
@@ -513,7 +514,7 @@ struct PreBuildGitAlertSheet: View {
                                 if currentStatus.changedFiles.count > 6 {
                                     Text("... 共 \(currentStatus.totalDirtyCount) 处本地变更")
                                         .font(.system(size: 11))
-                                        .foregroundStyle(.tertiary)
+                                        .foregroundStyle(.secondary)
                                 }
                             }
                             .padding(9)

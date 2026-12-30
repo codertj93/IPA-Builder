@@ -1727,9 +1727,9 @@ final class PersistenceAndSigningGovernanceTests: XCTestCase {
         proj.manualSigningIdentityName = devCert.name
         proj.manualProfileUUID = profDev.uuid
         store.projects = [proj]
-        // 按 v1.8.0 统一归档父记录门禁，预置两个对应父历史记录与不可变归档摘要
-        store.buildHistory = try [archiveA, archiveB].map { arch in
-            var record = BuildRecord(
+        // 预置两个对应父历史记录
+        store.buildHistory = [archiveA, archiveB].map { arch in
+            BuildRecord(
                 projectID: proj.id,
                 projectName: "Demo",
                 bundleIdentifier: "com.demo.reexport",
@@ -1745,13 +1745,6 @@ final class PersistenceAndSigningGovernanceTests: XCTestCase {
                 status: .succeeded,
                 retainedArchivePath: arch.path
             )
-            record.evidence = ArchiveEvidence(
-                head: nil,
-                branch: nil,
-                inputs: nil,
-                archiveDigest: try RepositorySession.digest(arch.path, excludeGit: false)
-            )
-            return record
         }
 
         // 1. 首轮进入 ready 态

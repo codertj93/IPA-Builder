@@ -319,25 +319,40 @@ struct BuildWorkbenchView: View {
                             }
                         }
 
-                        Group {
+                        if git.behindCount > 0 {
                             HStack(spacing: 8) {
                                 Text(git.hasUncommittedChanges
-                                     ? "存在本地未提交修改，请先提交或暂存后再拉取远端最新代码。"
-                                     : "拉取将先抓取上游，再确认快进。")
+                                     ? "存在本地未提交修改，请先在「代码仓库」提交或贮藏后再拉取远端最新代码。"
+                                     : "检测到远端分支有 \(git.behindCount) 个新提交，建议先快进拉取再打包。")
                                     .font(AppFont.captionRegular)
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                Group {
-                                    Button {
-                                        Task { _ = await store.pullLatestGit(for: project.id) }
-                                    } label: {
-                                        Label("拉取最新", systemImage: "arrow.down.to.line")
-                                            .font(AppFont.caption)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-                                    .disabled(store.isOperatingGit || store.isBuilding)
+                                Button("代码仓库") {
+                                    store.navigate(to: .gitRepository, projectID: project.id)
                                 }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                Button {
+                                    Task { _ = await store.pullLatestGit(for: project.id) }
+                                } label: {
+                                    Label("拉取最新", systemImage: "arrow.down.to.line")
+                                        .font(AppFont.caption)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(store.isOperatingGit || store.isBuilding || git.hasUncommittedChanges)
+                            }
+                        } else if git.hasUncommittedChanges {
+                            HStack(spacing: 8) {
+                                Text("工作区有 \(git.modifiedFileCount) 处未提交代码，可前往「代码仓库」查看 Diff 并提交。")
+                                    .font(AppFont.captionRegular)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("打开代码仓库 →") {
+                                    store.navigate(to: .gitRepository, projectID: project.id)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
                         }
                     }
@@ -364,7 +379,7 @@ struct BuildWorkbenchView: View {
                     if project.presets.isEmpty {
                         Text("可将当前「类型 + 签名 + 分发」存为一键方案，下次直接切换。")
                             .font(AppFont.captionRegular)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
                     } else {
                         FlowLayout(spacing: 6) {
                             ForEach(project.presets) { preset in
@@ -1130,7 +1145,7 @@ struct BuildWorkbenchView: View {
         let isLocalOnly = activeDist == nil
 
         let sectionTitle = "分发与通知（可选）"
-        let sectionSubtitle = "构建仅保存本地产物。上传与通知需要在历史中分别审批。"
+        let sectionSubtitle = "选择云端分发渠道后，打包完成即自动上传并按勾选推送群机器人与发版邮件"
 
         return SurfaceCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
@@ -1240,7 +1255,7 @@ struct BuildWorkbenchView: View {
                             }
                             .buttonStyle(.plain)
                             .opacity(selectable ? 1.0 : 0.72)
-                            .help(profile.configurationWarning ?? "保存为分发偏好，另行审批后上传至 \(profile.name)")
+                            .help(profile.configurationWarning ?? "打包完成后自动上传至 \(profile.name)")
                         }
                     }
 
@@ -1329,7 +1344,7 @@ struct BuildWorkbenchView: View {
                                     .buttonStyle(.plain)
                                     .disabled(!interactive)
                                     .opacity(interactive ? 1.0 : 0.5)
-                                    .help(notifyAvailable ? (bot.isConfigured ? "上传后单独审批通知「\(bot.name)」" : "请先完善该机器人 Webhook URL") : "请先在上方选择云端分发渠道后再启用群机器人通知")
+                                    .help(notifyAvailable ? (bot.isConfigured ? "打包上传完成后自动推送至「\(bot.name)」" : "请先完善该机器人 Webhook URL") : "请先在上方选择云端分发渠道后再启用群机器人通知")
                                 }
                             }
                         }
@@ -1479,7 +1494,7 @@ struct BuildWorkbenchView: View {
                                 .buttonStyle(.plain)
                                 .disabled(!interactive)
                                 .opacity(interactive ? 1.0 : 0.65)
-                                .help(cfg.configurationWarning ?? "单独审批后上传 .dSYM 至「\(cfg.name)」(\(cfg.scopeSummary))")
+                                .help(cfg.configurationWarning ?? "打包完成后自动上传 .dSYM 至「\(cfg.name)」(\(cfg.scopeSummary))")
                             }
                         }
                     } else if otherAppDSYMCount > 0 {
@@ -1505,7 +1520,7 @@ struct BuildWorkbenchView: View {
                             .fixedSize()
                         }
                     } else if unconfiguredDetectedSDKs.isEmpty {
-                        Text("尚未配置 Bugly / Firebase / Sentry / 友盟 U-APM 符号表通道；按 Bundle ID 独立配置后，在历史中单独审批上传。")
+                        Text("尚未配置 Bugly / Firebase / Sentry / 友盟 U-APM 符号表通道；按 Bundle ID 独立配置后，打包完成即可自动上传。")
                             .font(AppFont.captionRegular)
                             .foregroundStyle(.secondary)
                     }

@@ -106,6 +106,71 @@ struct CommandPaletteSheet: View {
                     store.openInXcode(project: proj)
                 }
             ))
+            list.append(PaletteCommand(
+                id: "act-git-workbench",
+                title: "打开代码仓库工作台（\(proj.displayTitle)）",
+                subtitle: proj.lastScan?.gitInfo.isGitRepo == true
+                    ? "当前分支：\(proj.lastScan?.gitInfo.currentBranch ?? "") · 查看 Diff、提交、切分支与同步"
+                    : "初始化并管理当前工程的 Git 源码仓库",
+                icon: "arrow.triangle.branch",
+                tint: .orange,
+                moduleTab: .gitRepository,
+                keywords: "git repo branch diff commit 代码仓库 分支 提交 差异",
+                action: {
+                    store.navigate(to: .gitRepository, projectID: proj.id)
+                }
+            ))
+            if proj.lastScan?.gitInfo.isGitRepo == true {
+                list.append(PaletteCommand(
+                    id: "act-git-pull",
+                    title: "Git 拉取远端最新代码（\(proj.displayTitle)）",
+                    subtitle: "安全快进拉取（git pull --ff-only），脏工作区自动拦截保护",
+                    icon: "arrow.down.circle.fill",
+                    tint: .teal,
+                    keywords: "git pull fetch sync 拉取 同步 更新 代码",
+                    action: {
+                        Task { _ = await store.pullLatestGit(for: proj.id) }
+                    }
+                ))
+                list.append(PaletteCommand(
+                    id: "act-git-push",
+                    title: "Git 推送当前分支到远端（\(proj.displayTitle)）",
+                    subtitle: "原生支持 HTTPS 与 SSH，无上游跟踪分支时自动绑定",
+                    icon: "arrow.up.circle.fill",
+                    tint: .green,
+                    keywords: "git push 推送 上传 提交 远端",
+                    action: {
+                        let rootPath = proj.rootPath
+                        let projectID = proj.id
+                        Task {
+                            let res = await GitService.pushCurrentBranch(at: rootPath)
+                            store.showToast(res.message, isError: !res.succeeded)
+                            if res.succeeded {
+                                await store.rescanProject(id: projectID)
+                            }
+                        }
+                    }
+                ))
+                list.append(PaletteCommand(
+                    id: "act-git-stash",
+                    title: "Git 一键贮藏本地未提交修改（\(proj.displayTitle)）",
+                    subtitle: "执行 git stash push -u，保护当前工作区改动与未跟踪文件",
+                    icon: "tray.full.fill",
+                    tint: .purple,
+                    keywords: "git stash 贮藏 暂存 清理 工作区",
+                    action: {
+                        let rootPath = proj.rootPath
+                        let projectID = proj.id
+                        Task {
+                            let res = await GitService.createStash(at: rootPath, message: "Quick stash from Command Palette", includeUntracked: true)
+                            store.showToast(res.message, isError: !res.succeeded)
+                            if res.succeeded {
+                                await store.rescanProject(id: projectID)
+                            }
+                        }
+                    }
+                ))
+            }
         }
 
         // 3. 工作台导航

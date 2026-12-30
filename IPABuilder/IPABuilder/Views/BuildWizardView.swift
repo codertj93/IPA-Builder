@@ -241,7 +241,7 @@ struct BuildWizardView: View {
 
                 // 自动交付渠道一键选择（无需切回专家模式）
                 HStack(spacing: 10) {
-                    Text("分发偏好（另行审批）")
+                    Text("云端分发（可选）")
                         .font(AppFont.caption)
                         .foregroundStyle(.secondary)
                     if compatibleProfiles.isEmpty {
@@ -303,8 +303,6 @@ struct BuildWizardView: View {
                             return
                         }
                         guard formatted != original else { return }
-                        guard AppStore.review("润色并替换更新说明", "原稿\n\(original)\n\n润色稿（\(selectedAudience.title)）\n\(formatted)"),
-                              store.effectiveChangelog(for: project.id) == original else { return }
                         store.setChangelogDraft(formatted, for: project.id)
                         store.showToast("已按「\(selectedAudience.title)」润色更新说明")
                     } label: {

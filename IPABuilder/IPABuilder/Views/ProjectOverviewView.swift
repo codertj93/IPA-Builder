@@ -863,39 +863,35 @@ struct ProjectOverviewView: View {
                 ) {
                     HStack(spacing: 7) {
                         Button {
+                            store.navigate(to: .gitRepository, projectID: project.id)
+                        } label: {
+                            Label("代码仓库", systemImage: "arrow.triangle.branch")
+                                .font(AppFont.caption)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(store.accentPalette.color)
+                        .controlSize(.small)
+
+                        Button {
                             showBranchSwitcher = true
                         } label: {
-                            Label("切换分支", systemImage: "arrow.triangle.branch")
+                            Label("切换分支", systemImage: "arrow.left.arrow.right")
                                 .font(AppFont.caption)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
-                        Button {
-                            Task { _ = await store.refreshGitStatus(for: project.id, fetchRemote: true) }
-                        } label: {
-                            if store.isOperatingGit {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Label("检查远程", systemImage: "arrow.triangle.2.circlepath")
-                                    .font(AppFont.caption)
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(store.isOperatingGit)
-
-                        Group {
+                        if scan.gitInfo.behindCount > 0 {
                             Button {
                                 Task { _ = await store.pullLatestGit(for: project.id) }
                             } label: {
                                 Label("拉取 (\(scan.gitInfo.behindCount))", systemImage: "arrow.down.to.line")
                                     .font(AppFont.caption)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .disabled(store.isOperatingGit)
-                            .help(scan.gitInfo.hasUncommittedChanges ? "工作区有未提交修改，请先提交或暂存后再拉取" : "安全快进拉取远端最新代码")
+                            .disabled(store.isOperatingGit || scan.gitInfo.hasUncommittedChanges)
+                            .help(scan.gitInfo.hasUncommittedChanges ? "工作区有未提交修改，请先提交或贮藏后再拉取" : "安全快进拉取远端最新代码")
                         }
 
                         if !scan.gitInfo.recentCommits.isEmpty {
@@ -908,7 +904,7 @@ struct ProjectOverviewView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(store.isGeneratingChangelog)
-                            .help("按真实提交范围对比生成更新说明，覆盖已有草稿前需确认")
+                            .help("按 Git 提交记录智能提炼更新说明并填入打包工作台")
                         }
                     }
                     .fixedSize()

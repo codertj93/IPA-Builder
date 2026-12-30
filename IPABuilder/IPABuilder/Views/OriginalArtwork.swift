@@ -146,6 +146,8 @@ struct StudioModuleIcon: View {
         switch tab {
         case .overview:
             return [Color(red: 0.22, green: 0.58, blue: 1.00), Color(red: 0.10, green: 0.36, blue: 0.88)]
+        case .gitRepository:
+            return [Color(red: 0.96, green: 0.46, blue: 0.20), Color(red: 0.78, green: 0.26, blue: 0.10)]
         case .build:
             return [Color(red: 0.42, green: 0.48, blue: 1.00), Color(red: 0.26, green: 0.24, blue: 0.78)]
         case .history:
@@ -170,6 +172,13 @@ struct StudioModuleIcon: View {
             switch tab {
             case .overview:
                 StudioBentoGridView()
+                    .padding(1)
+            case .gitRepository:
+                Image(systemName: "arrow.triangle.branch")
+                    .resizable()
+                    .scaledToFit()
+                    .fontWeight(.bold)
+                    .foregroundStyle(.white)
                     .padding(1)
             case .build:
                 StudioIsometricCubeShape()

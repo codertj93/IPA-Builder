@@ -156,11 +156,6 @@ struct ReleaseNotesComposerSheet: View {
                 .disabled(editableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 Button {
-                    let previous = store.effectiveChangelog(for: project.id)
-                    if !previous.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && previous != editableText {
-                        guard AppStore.review("覆盖工作台更新说明", "原稿\n\(previous)\n\n新稿\n\(editableText)"),
-                              store.effectiveChangelog(for: project.id) == previous else { return }
-                    }
                     store.setChangelogDraft(editableText, for: project.id)
                     store.showToast("已将「\(selectedAudience.title)」填入本次更新说明")
                     dismiss()
@@ -187,16 +182,6 @@ struct ReleaseNotesComposerSheet: View {
         isLoading = true
         let generated = await store.generateSmartReleaseNotesBundle(for: project.id)
         let incoming = generated.text(for: selectedAudience)
-        if let previous = editedByAudience[selectedAudience],
-           !previous.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           previous != bundle?.text(for: selectedAudience),
-           previous != incoming {
-            if !AppStore.review("覆盖已编辑的受众草稿", "当前编辑稿（\(selectedAudience.title)）\n\(previous)\n\n重新提取稿\n\(incoming)") {
-                bundle = generated
-                isLoading = false
-                return
-            }
-        }
         bundle = generated
         editedByAudience.removeAll()
         editableText = incoming

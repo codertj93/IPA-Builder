@@ -163,8 +163,7 @@ nonisolated enum BuildRetryOption: Sendable, Hashable {
         case .increment: request.buildIncrementStrategy = .injectOnly
         case .scriptPermission: request.injectDisableUserScriptSandboxing = true
         case .packages: request.useIsolatedSPMCache = true
-        case .isolated:
-            if request.derivedDataPolicy != .freshDelivery { request.derivedDataPolicy = .persistentIsolated }
+        case .isolated: request.derivedDataPolicy = .persistentIsolated
         }
     }
 }

@@ -152,7 +152,6 @@ extension AppStore {
         }
         pendingReexportRequest = PendingReexportRequest(
             parentRecordID: parent.id,
-            evidence: parent.evidence,
             projectID: projectID,
             archivePath: archivePath,
             targetPackagingType: targetPackagingType

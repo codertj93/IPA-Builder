@@ -110,7 +110,7 @@ nonisolated enum CLIBridgeService {
             open "ipabuilder://theme?mode=$(urlencode "$mode")"
             ;;
           *)
-            echo "IPA Builder CLI Bridge · 构建仅创建桌面待审请求，分发与通知需要分别确认"
+            echo "IPA Builder CLI Bridge · 命令行一键触发打包、体检与重签"
             echo "  ipabuilder build [--project <name>] [--preset <lane>]"
             echo "  ipabuilder inspect <file.ipa>"
             echo "  ipabuilder resign <file.ipa>"

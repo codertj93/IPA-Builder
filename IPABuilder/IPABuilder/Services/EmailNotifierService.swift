@@ -109,11 +109,11 @@ nonisolated enum EmailNotifierService {
     private static func writeExclusivePrivateFile(_ data: Data, to url: URL) throws {
         let fd = Darwin.open(url.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
-            throw RepositoryIssue("无法独占创建临时文件：\(String(cString: strerror(errno)))")
+            throw WorkbenchError("无法独占创建临时文件：\(String(cString: strerror(errno)))")
         }
         defer { Darwin.close(fd) }
         guard Darwin.fchmod(fd, 0o600) == 0 else {
-            throw RepositoryIssue("无法限制临时文件权限")
+            throw WorkbenchError("无法限制临时文件权限")
         }
         try data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
@@ -125,7 +125,7 @@ nonisolated enum EmailNotifierService {
                 } else if n < 0 && errno == EINTR {
                     continue
                 } else {
-                    throw RepositoryIssue("写入临时文件失败：\(String(cString: strerror(errno)))")
+                    throw WorkbenchError("写入临时文件失败：\(String(cString: strerror(errno)))")
                 }
             }
         }

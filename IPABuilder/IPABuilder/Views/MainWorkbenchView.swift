@@ -786,6 +786,12 @@ private struct CachedTabRootView: View {
                 } else {
                     WelcomeOnboardingView(store: store)
                 }
+            case .gitRepository:
+                if let project = store.selectedProject {
+                    GitWorkbenchView(store: store, project: project)
+                } else {
+                    WelcomeOnboardingView(store: store)
+                }
             case .build:
                 if let project = store.selectedProject {
                     BuildWorkbenchView(store: store, project: project)

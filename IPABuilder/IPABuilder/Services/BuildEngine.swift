@@ -48,16 +48,12 @@ nonisolated enum BuildEngine {
         return nil
     }
 
-    /// 执行完整的 5 阶段 iOS 打包流水线（支持混编前置校验、自动/手动证书签名、沙盒归档、分阶段耗时与结构化诊断）
+    /// 执行完整的 5 阶段 iOS 打包流水线（支持混编前置校验、自动/手动证书签名、沙盒归档、云端分发、dSYM 上传、通知推送与结构化诊断）
     @concurrent static func execute(
         request original: BuildRequest,
         cancellationBox: ProcessCancellationBox,
         callbacks rawCallbacks: BuildEngineCallbacks
     ) async -> BuildRecord {
-        #if DEBUG
-        RepositorySession.recordExecutionThread("buildExecute")
-        #endif
-        var evidence = original.parentEvidence
         var request = original
         let startedAt = Date()
         let buildID = UUID()
@@ -173,44 +169,16 @@ nonisolated enum BuildEngine {
             )
             delivery.finish(status: status, stage: lastStage)
             record.deliveryReport = delivery
-            if var source = evidence {
-                source.checkProducts(ipa: record.ipaPath, symbols: record.dsymZipPath,
-                                     archive: isArchiveReexportRun ? nil : record.retainedArchivePath)
-                record.evidence = source
-                record.gitBranch = source.branch ?? ""
-            }
             record.embeddedIdentifiers = delivery.archive == .succeeded ? embedded : nil
             record.didWriteBuild = request.reusesWrittenBuild || (request.buildIncrementStrategy == .writeToSource && effectiveBuildNumber != request.buildNumber)
             return record
         }
 
-        let repository = try? await RepositorySession.open(request.projectRootPath)
-        let lease: RepositoryLease
-        do { lease = try RepositoryLease(directory: repository?.common ?? request.projectRootPath, operation: "\(request.projectName) · \(isArchiveReexportRun ? "本地重导" : "本地构建")") }
-        catch { return finishRecord(status: .failed, errorSummary: error.localizedDescription) }
-        defer { withExtendedLifetime(lease) {} }
         let isEffectiveManualSigning = request.signingMode == .manual
             || (request.signingMode == .projectDefault && request.projectDefaultSignStyle.lowercased() == "manual")
-        if isEffectiveManualSigning && (request.approvedInputs != nil || request.parentRecordID != nil) {
+        if isEffectiveManualSigning, request.manualProfile != nil, request.signingFingerprint != nil {
             do { try await ProjectScanner.verifyManualSigning(request) }
             catch { return finishRecord(status: .failed, errorSummary: error.localizedDescription) }
-        }
-        if let expected = request.approvedToolchain, (try? await DeliveryToolchain.capture(request.customDeveloperDir)) != expected {
-            return finishRecord(status: .failed, errorSummary: "工具链或 SDK 已变化，请重新预检")
-        }
-        if let expected = request.approvedInputs, (try? await RepositorySession.buildInputs(request.projectRootPath)) != expected {
-            return finishRecord(status: .failed, errorSummary: "批准后工程输入已变化，请重新核对")
-        }
-        if let archive = request.existingArchivePath {
-            if evidence == nil {
-                // 旧归档没有提交证据，仅绑定本次人工选定的文件，禁止从当前工作树推断历史。
-                evidence = ArchiveEvidence(head: nil, branch: nil, inputs: nil)
-                evidence?.archiveDigest = try? RepositorySession.digest(archive, excludeGit: false)
-            }
-            do {
-                guard let parent = evidence else { throw RepositoryIssue("原归档证据缺失") }
-                evidence = try parent.reexport(path: archive, recordID: request.parentRecordID)
-            } catch { return finishRecord(status: .failed, errorSummary: error.localizedDescription) }
         }
 
         if let path = request.existingArchivePath,
@@ -236,15 +204,6 @@ nonisolated enum BuildEngine {
         if !effectiveDeveloperDir.isEmpty,
            !FileManager.default.isExecutableFile(atPath: URL(fileURLWithPath: effectiveDeveloperDir).appendingPathComponent("usr/bin/xcodebuild").path) {
             return finishRecord(status: .failed, errorSummary: "指定的 Xcode 工具链不可用，请重新选择")
-        }
-
-        let fresh = !isArchiveReexportRun && request.derivedDataPolicy == .freshDelivery
-        if fresh {
-            guard request.approvedToolchain != nil, request.approvedInputs != nil, request.techStack == .nativeIOS,
-                  request.extraXcodebuildArgs.isEmpty, request.preBuildScript.isEmpty, request.postBuildScript.isEmpty,
-                  !request.injectDisableUserScriptSandboxing, request.buildIncrementStrategy != .writeToSource else {
-                return finishRecord(status: .failed, errorSummary: "交付核验需要已预检的原生工程、启用脚本沙盒、关闭额外参数与前后脚本。请改用编译期注入版本号")
-            }
         }
 
         // MARK: - Stage 1: 环境与依赖检查
@@ -362,7 +321,6 @@ nonisolated enum BuildEngine {
             }()
 
             if !fm.fileExists(atPath: podsPbx) || lockMismatch {
-                if fresh { return finishRecord(status: .failed, errorSummary: "请先核对并准备锁定的 Pods 依赖，再重新预检") }
                 callbacks.onStageChange(.prepare, "检测到 CocoaPods 不完整，正在执行 pod install...")
                 emit(.warning, "⚠️ 检测到 CocoaPods 依赖不完整或锁文件不一致，正在自动执行 pod install...")
                 let podCmd = "if command -v pod >/dev/null 2>&1; then env -u BUNDLE_GEMFILE -u RUBYOPT pod install; elif [ -f Gemfile ] || [ -f ../Gemfile ]; then bundle exec pod install; else pod install; fi"
@@ -403,10 +361,6 @@ nonisolated enum BuildEngine {
             return finishRecord(status: .failed, errorSummary: error.localizedDescription)
         }
         guard !cancellationBox.isCancelled else { return finishRecord(status: .cancelled) }
-        var expectedInputs = request.approvedInputs
-        if let expectedInputs, (try? await RepositorySession.buildInputs(request.projectRootPath)) != expectedInputs {
-            return finishRecord(status: .failed, errorSummary: "准备阶段输入有变动，请复核依赖及源码")
-        }
         switch request.buildIncrementStrategy {
         case .injectOnly:
             effectiveBuildNumber = nextStr
@@ -418,16 +372,10 @@ nonisolated enum BuildEngine {
                 xcodeprojPath: request.xcodeprojPath,
                 infoPlistPath: request.infoPlistPath,
                 newVersion: nil,
-                newBuild: nextStr, approvedInputs: expectedInputs
+                newBuild: nextStr
             )
             if outcome.succeeded {
                 effectiveBuildNumber = nextStr
-                if expectedInputs != nil {
-                    guard let updated = outcome.resultingInputs else {
-                        return finishRecord(status: .failed, errorSummary: "版本写入后无法确认工程状态，请复验")
-                    }
-                    expectedInputs = updated
-                }
                 emit(.success, "🔢 Build 号已自动自增并写回源码：\(effectiveBuildNumber)（\(outcome.storageSource)）")
             } else {
                 return finishRecord(status: .failed, errorSummary: "Build 写回失败：\(outcome.message)")
@@ -446,7 +394,7 @@ nonisolated enum BuildEngine {
 
         let workTempDir = fm.temporaryDirectory.appendingPathComponent("IPABuilder-\(UUID().uuidString)")
         try? fm.createDirectory(at: workTempDir, withIntermediateDirectories: true)
-        defer { DeliveryWorkspace.removeReadOnlyTree(at: workTempDir) }
+        defer { try? fm.removeItem(at: workTempDir) }
 
         let archivePath = workTempDir.appendingPathComponent("Application.xcarchive").path
 
@@ -510,7 +458,7 @@ nonisolated enum BuildEngine {
             activeSPMLease?.release()
         }
 
-        if !isArchiveReexportRun && !fresh && request.derivedDataPolicy == .persistentIsolated {
+        if !isArchiveReexportRun && request.derivedDataPolicy == .persistentIsolated {
             if let lease = BuildCacheManager.acquireDerivedDataLease(at: persistentDDURL) {
                 activeDDLease = lease
                 activeDerivedDataPath = persistentDDURL.path
@@ -523,7 +471,7 @@ nonisolated enum BuildEngine {
             }
         }
 
-        if !isArchiveReexportRun && !fresh && (request.derivedDataPolicy == .persistentIsolated || request.useIsolatedSPMCache) {
+        if !isArchiveReexportRun && (request.derivedDataPolicy == .persistentIsolated || request.useIsolatedSPMCache) {
             if let spmLease = BuildCacheManager.acquireSourcePackagesLease(at: persistentSPMURL) {
                 activeSPMLease = spmLease
                 activeSPMCachePath = persistentSPMURL.path
@@ -539,21 +487,11 @@ nonisolated enum BuildEngine {
         if request.runUnitTestsBeforeBuild {
             callbacks.onStageChange(.prepare, "正在运行打包前单元测试编译校验（build-for-testing）...")
             var testArgs: [String] = []
-            var testDirectory = request.iosProjectDirectory
-            let testInputs: DeliveryWorkspace?
-            do {
-                testInputs = fresh ? try DeliveryWorkspace(root: URL(fileURLWithPath: request.projectRootPath),
-                                                          directory: workTempDir.appendingPathComponent("TestOnly")) : nil
-                if let testInputs {
-                    testArgs += testInputs.arguments
-                    testDirectory = try testInputs.mapped(request.iosProjectDirectory)
-                }
-                if let ws = request.workspacePath, !ws.isEmpty {
-                    testArgs += ["-workspace", try testInputs?.mapped(ws) ?? ws]
-                } else if let proj = request.xcodeprojPath, !proj.isEmpty {
-                    testArgs += ["-project", try testInputs?.mapped(proj) ?? proj]
-                }
-            } catch { return finishRecord(status: .failed, errorSummary: error.localizedDescription) }
+            if let ws = request.workspacePath, !ws.isEmpty {
+                testArgs += ["-workspace", ws]
+            } else if let proj = request.xcodeprojPath, !proj.isEmpty {
+                testArgs += ["-project", proj]
+            }
             testArgs += ["-scheme", request.scheme, "-destination", "generic/platform=iOS Simulator"]
             if let ddPath = activeDerivedDataPath {
                 testArgs += ["-derivedDataPath", ddPath]
@@ -566,16 +504,13 @@ nonisolated enum BuildEngine {
             var testRes = await ShellRunner.stream(
                 executable: "/usr/bin/xcodebuild",
                 arguments: testArgs,
-                workingDirectory: testDirectory,
+                workingDirectory: request.iosProjectDirectory,
                 extraEnv: buildEnv,
                 cancellationBox: cancellationBox
             ) { line, isErr in
                 emit(classifyXcodebuildLine(line, isStdErr: isErr), "[test] \(line)")
             }
 
-            if let testInputs, (try? testInputs.changed()) != false {
-                return finishRecord(status: .failed, errorSummary: "测试编译期间输入已变化，请检查生成脚本后重新预检")
-            }
             // 老工程或非隔离态若在 build-for-testing 先撞 Xcode DerivedData 锁，一次性临时隔离重试，避免未到 archive 即失败
             if !cancellationBox.isCancelled && !testRes.succeeded
                 && !testArgs.contains("-derivedDataPath")
@@ -629,10 +564,6 @@ nonisolated enum BuildEngine {
                 emit(.error, "❌ 复制复用 .xcarchive 失败：\(cpRes.stderr)")
                 return finishRecord(status: .failed, errorSummary: "复用 .xcarchive 失败")
             }
-            guard let expected = evidence?.archiveDigest,
-                  (try? RepositorySession.digest(archivePath, excludeGit: false)) == expected else {
-                return finishRecord(status: .failed, errorSummary: "归档复制后摘要不符")
-            }
             let appsDir = URL(fileURLWithPath: archivePath).appendingPathComponent("Products/Applications")
             let appItems = (try? fm.contentsOfDirectory(atPath: appsDir.path))?.filter { $0.hasSuffix(".app") } ?? []
             guard !appItems.isEmpty else {
@@ -649,31 +580,15 @@ nonisolated enum BuildEngine {
             callbacks.onStageChange(.archive, "正在执行 xcodebuild archive 编译源码...")
             callbacks.onProgress(0.20)
 
-            let isolated: DeliveryWorkspace?
-            var archiveDirectory = request.iosProjectDirectory
+            let archiveDirectory = request.iosProjectDirectory
             var archiveArgs: [String] = []
-            do {
-                isolated = fresh ? try DeliveryWorkspace(root: URL(fileURLWithPath: request.projectRootPath),
-                                                        directory: workTempDir.appendingPathComponent("Delivery")) : nil
-                if let isolated, let tool = request.approvedToolchain {
-                    archiveDirectory = try isolated.mapped(request.iosProjectDirectory)
-                    archiveArgs += isolated.arguments
-                    buildEnv["DEVELOPER_DIR"] = tool.developer
-                    archiveArgs += ["-sdk", tool.sdk]
-                    emit(.info, "交付核验已使用本轮副本、独立生成目录与全新缓存。仍需核对脚本与资源读取范围")
-                } else {
-                    emit(.warning, "日常增量可能复用过期脚本结果，不可作为自动交付依据")
-                }
-                if let ws = request.workspacePath, !ws.isEmpty {
-                    archiveArgs += ["-workspace", try isolated?.mapped(ws) ?? ws]
-                } else if let proj = request.xcodeprojPath, !proj.isEmpty {
-                    archiveArgs += ["-project", try isolated?.mapped(proj) ?? proj]
-                } else {
-                    emit(.error, "❌ 缺少 .xcworkspace 或 .xcodeproj 路径")
-                    return finishRecord(status: .failed, errorSummary: "缺少有效工程容器")
-                }
-            } catch {
-                return finishRecord(status: .failed, errorSummary: error.localizedDescription)
+            if let ws = request.workspacePath, !ws.isEmpty {
+                archiveArgs += ["-workspace", ws]
+            } else if let proj = request.xcodeprojPath, !proj.isEmpty {
+                archiveArgs += ["-project", proj]
+            } else {
+                emit(.error, "❌ 缺少 .xcworkspace 或 .xcodeproj 路径")
+                return finishRecord(status: .failed, errorSummary: "缺少有效工程容器")
             }
             archiveArgs += [
                 "-scheme", request.scheme,
@@ -763,22 +678,6 @@ nonisolated enum BuildEngine {
             })
 
             emit(.command, "$ xcodebuild \(archiveArgs.joined(separator: " "))")
-            if let expectedInputs, (try? await RepositorySession.buildInputs(request.projectRootPath)) != expectedInputs {
-                return finishRecord(status: .failed, errorSummary: "脚本执行或归档前发生未批准的输入变更，已保留现场")
-            }
-            if let approved = request.approvedToolchain, (try? await DeliveryToolchain.capture(request.customDeveloperDir)) != approved {
-                return finishRecord(status: .failed, errorSummary: "归档前工具链已变化，请重新核对")
-            }
-            let monitor = ArchiveInputMonitor(root: repository?.root ?? request.projectRootPath)
-            evidence = await ArchiveEvidence.capture(request.projectRootPath)
-            evidence?.frozenInputs = isolated?.frozenDigest
-            evidence?.hasGenerators = isolated?.hasGenerators
-            evidence?.toolchain = request.approvedToolchain
-            evidence?.approvedInputs = request.approvedInputs
-            evidence?.effectiveInputs = expectedInputs
-            evidence?.buildSettingsDigest = try? DeliveryState.fingerprint([request.scheme, request.configuration, request.bundleIdentifier,
-                request.extraXcodebuildArgs, request.preBuildScript, request.postBuildScript, request.developmentTeam,
-                request.manualProfile?.uuid ?? "", effectiveBuildNumber, request.buildIncrementStrategy.rawValue])
             var archiveRes = await ShellRunner.stream(
                 executable: "/usr/bin/xcodebuild",
                 arguments: archiveArgs,
@@ -864,24 +763,6 @@ nonisolated enum BuildEngine {
                 return finishRecord(status: .cancelled, errorSummary: "用户已取消编译任务")
             }
 
-            let finalInputs = await ArchiveEvidence.capture(request.projectRootPath)
-            let drift = evidence?.inputs != finalInputs.inputs || evidence?.head != finalInputs.head
-                || evidence?.branch != finalInputs.branch || evidence?.sourceStatusDigest != finalInputs.sourceStatusDigest
-                || evidence?.repositoryIdentity != finalInputs.repositoryIdentity
-            evidence?.drifted = monitor.changed() || drift
-            if let isolated {
-                evidence?.buildReceipts = try? isolated.receipts()
-                let altered = (try? isolated.changed()) != false
-                let actual = try? await DeliveryToolchain.capture(request.customDeveloperDir)
-                evidence?.frozenMonitorComplete = isolated.monitor.complete
-                if altered || actual != request.approvedToolchain {
-                    evidence?.drifted = true
-                    emit(.warning, "冻结输入或工具链发生变化，保留本地归档，请核对脚本、生成区和 Xcode 后重新预检")
-                }
-                emit(.warning, "尚未证明全部脚本、插件、编译链接及资源读取范围。仅本地保留，请核对历史记录中的证据")
-            }
-            evidence?.monitoredPaths = monitor.count
-            evidence?.monitorComplete = monitor.complete
             timingTopTasks = BuildGovernanceService.parseBuildTimingSummary(logText: archiveRes.combinedOutput)
 
             guard archiveRes.succeeded, fm.fileExists(atPath: archivePath) else {
@@ -897,7 +778,7 @@ nonisolated enum BuildEngine {
                     sourcePackagesDir: persistentSPMURL
                 )
             }
-            if !fresh { _ = BuildCacheManager.evictLRUIfExceeding(cacheRoot: request.cacheRootOverride) }
+            _ = BuildCacheManager.evictLRUIfExceeding(cacheRoot: request.cacheRootOverride)
             callbacks.onProgress(0.66)
             emit(.success, "✅ Archive 编译归档成功")
         }
@@ -929,21 +810,17 @@ nonisolated enum BuildEngine {
             return finishRecord(status: .failed, errorSummary: error.localizedDescription)
         }
         delivery.archive = .succeeded
-        if (request.retainLatestXCArchive || fresh || evidence?.drifted == true) && !reusedExistingArchive {
+        if request.retainLatestXCArchive && !reusedExistingArchive {
             let retainedDir = URL(fileURLWithPath: request.managedVaultDirectory).appendingPathComponent("RetainedArchives")
             let destination = retainedDir.appendingPathComponent("\(buildID.uuidString).xcarchive")
             let temporary = retainedDir.appendingPathComponent(".\(UUID().uuidString).tmp")
             defer { try? fm.removeItem(at: temporary) }
             do {
                 try fm.createDirectory(at: retainedDir, withIntermediateDirectories: true)
-                let originalDigest = try RepositorySession.digest(archivePath, excludeGit: false)
                 let copy = await ShellRunner.run(executable: "/bin/cp", arguments: ["-a", archivePath, temporary.path], cancellationBox: cancellationBox)
                 guard copy.succeeded, !cancellationBox.isCancelled,
-                      try RepositorySession.digest(temporary.path, excludeGit: false) == originalDigest,
-                      try RepositorySession.digest(archivePath, excludeGit: false) == originalDigest,
                       archiveIssue(at: temporary.path, expected: expected.identifier) == nil else { throw ArtifactValidationError.malformed }
                 try fm.moveItem(at: temporary, to: destination)
-                evidence?.archiveDigest = originalDigest
                 savedRetainedArchivePath = destination.path
             } catch {
                 packagingWarning = "归档副本保存失败，无法从历史重导"
@@ -951,10 +828,6 @@ nonisolated enum BuildEngine {
             }
         }
 
-        if evidence?.drifted == true {
-            let retained = savedRetainedArchivePath == nil ? "未能保存独立归档副本" : "已保留本地归档供核对"
-            return finishRecord(status: .failed, errorSummary: "检测到输入或工具链漂移，已停止导出。\(retained)，请重新预检")
-        }
         var didStampIconBadge = false
         if let appURL = findAppBundle(inArchive: archivePath) {
             if request.iconBadge.enabled && request.packagingType != .testFlight {
@@ -1111,9 +984,7 @@ nonisolated enum BuildEngine {
         do {
             ipaSize = try await BuildArtifactValidator.validate(stagedIPA, expected: expected, expectedExtensions: embedded, cancellation: cancellationBox)
             guard !cancellationBox.isCancelled else { return finishRecord(status: .cancelled) }
-            let original = try RepositorySession.digest(stagedIPA.path, excludeGit: false)
             finalIPAPath = try ManagedArtifactExport.commit(stagedIPA, in: output, name: baseFileName).path
-            evidence?.ipaDigest = original
         } catch {
             return finishRecord(status: .failed, errorSummary: "未提交 IPA：\(error.localizedDescription)")
         }
@@ -1138,8 +1009,7 @@ nonisolated enum BuildEngine {
                 arguments: ["-qry", temporarySymbols.path, "dSYMs"],
                 workingDirectory: archivePath, cancellationBox: cancellationBox
             )
-            if dsymZipRes.succeeded, !cancellationBox.isCancelled, let symbols = try? RepositorySession.digest(temporarySymbols.path, excludeGit: false), (try? fm.moveItem(atPath: temporarySymbols.path, toPath: targetDSYMZip)) != nil {
-                evidence?.symbolsDigest = symbols
+            if dsymZipRes.succeeded, !cancellationBox.isCancelled, (try? fm.moveItem(atPath: temporarySymbols.path, toPath: targetDSYMZip)) != nil {
                 archivedDSYMPath = targetDSYMZip
                 archivedDSYMSize = (try? fm.attributesOfItem(atPath: targetDSYMZip)[.size] as? Int64) ?? 0
                 let dsymSizeStr = ByteCountFormatter.string(fromByteCount: archivedDSYMSize ?? 0, countStyle: .file)
@@ -1623,7 +1493,7 @@ extension BuildEngine {
         if !cleanFlavor.isEmpty {
             guard !cleanFlavor.hasPrefix("-"),
                   cleanFlavor.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil else {
-                throw RepositoryIssue("Flutter Flavor 包含非法字符，仅允许字母、数字、点、下划线与短横线")
+                throw WorkbenchError("Flutter Flavor 包含非法字符，仅允许字母、数字、点、下划线与短横线")
             }
             args += ["--flavor", cleanFlavor]
         }
@@ -1632,7 +1502,7 @@ extension BuildEngine {
             guard !cleanDefine.hasPrefix("-"),
                   cleanDefine.rangeOfCharacter(from: .controlCharacters) == nil,
                   !cleanDefine.contains("\0") else {
-                throw RepositoryIssue("Flutter Dart Define 文件路径无效")
+                throw WorkbenchError("Flutter Dart Define 文件路径无效")
             }
             let resolvedURL: URL = cleanDefine.hasPrefix("/")
                 ? URL(fileURLWithPath: cleanDefine)
@@ -1644,14 +1514,14 @@ extension BuildEngine {
             guard attrs?.isSymbolicLink == false,
                   attrs?.isRegularFile == true,
                   canonicalFile.hasPrefix(rootPrefix) else {
-                throw RepositoryIssue("Flutter Dart Define 文件必须为工程目录内的普通文件且禁止符号链接或越界路径：\(cleanDefine)")
+                throw WorkbenchError("Flutter Dart Define 文件必须为工程目录内的普通文件且禁止符号链接或越界路径：\(cleanDefine)")
             }
             args += ["--dart-define-from-file", canonicalFile]
         }
         if obfuscate {
             guard let symbolsDir, !symbolsDir.isEmpty,
                   symbolsDir.rangeOfCharacter(from: .controlCharacters) == nil else {
-                throw RepositoryIssue("缺少有效的 Dart 混淆符号输出目录")
+                throw WorkbenchError("缺少有效的 Dart 混淆符号输出目录")
             }
             args += ["--obfuscate", "--split-debug-info=\(symbolsDir)"]
         }

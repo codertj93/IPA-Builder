@@ -1445,7 +1445,7 @@ final class IPABuilderTests: XCTestCase {
         XCTAssertEqual(stillMain.currentBranch, "main")
 
         // 2. 用户显式选择「暂存修改并切换 (stashFirst: true)」时，应安全暂存并成功切换至 feature/pay
-        let stashedSwitch = await GitService.switchBranch(at: repo.path, target: featureBranch, stashFirst: true) { _ in true }
+        let stashedSwitch = await GitService.switchBranch(at: repo.path, target: featureBranch, stashFirst: true)
         XCTAssertTrue(stashedSwitch.succeeded, stashedSwitch.message)
         let afterSwitch = await GitService.inspectWorkingTree(at: repo.path)
         XCTAssertEqual(afterSwitch.currentBranch, "feature/pay")
@@ -1453,7 +1453,7 @@ final class IPABuilderTests: XCTestCase {
 
         // 3. 工作区干净时，可直接切回 main
         let mainBranch = try XCTUnwrap(branches.first(where: { $0.name == "main" }))
-        let cleanSwitch = await GitService.switchBranch(at: repo.path, target: mainBranch, stashFirst: false) { _ in true }
+        let cleanSwitch = await GitService.switchBranch(at: repo.path, target: mainBranch, stashFirst: false)
         XCTAssertTrue(cleanSwitch.succeeded, cleanSwitch.message)
         let backMain = await GitService.inspectWorkingTree(at: repo.path)
         XCTAssertEqual(backMain.currentBranch, "main")
@@ -1496,24 +1496,9 @@ final class IPABuilderTests: XCTestCase {
         await git(at: cloneB, ["commit", "-m", "remote update"])
         await git(at: cloneB, ["push", "origin", "main"])
 
-        let metadata = cloneA.appendingPathComponent(".git/FETCH_HEAD")
-        let marker = Data("preserve".utf8)
-        try marker.write(to: metadata)
-        await git(at: cloneA, ["config", "fetch.prune", "true"])
-        await git(at: cloneA, ["config", "remote.origin.pruneTags", "true"])
-        await git(at: cloneA, ["config", "--add", "remote.origin.fetch", "refs/heads/main:refs/remotes/origin/extra"])
-        await git(at: cloneA, ["tag", "local-only"])
-        await git(at: cloneB, ["tag", "unapproved"])
-        await git(at: cloneB, ["push", "origin", "refs/tags/unapproved"])
-
         // 1. 打包前检查应精准检测到 cloneA 落后远端 1 个未拉取提交
         let preCheck = await GitService.preBuildCheck(at: cloneA.path, fetchTimeout: 5.0)
         XCTAssertTrue(preCheck.fetchSucceeded)
-        XCTAssertEqual(try Data(contentsOf: metadata), marker)
-        let refs = try await RepositorySession.run(cloneA.path, ["for-each-ref", "--format=%(refname)"])
-        XCTAssertTrue(refs.contains("refs/tags/local-only"))
-        XCTAssertFalse(refs.contains("refs/tags/unapproved"))
-        XCTAssertFalse(refs.contains("refs/remotes/origin/extra"))
         XCTAssertEqual(preCheck.behindCount, 1)
         XCTAssertTrue(preCheck.needsPreBuildAttention)
 
@@ -1524,12 +1509,7 @@ final class IPABuilderTests: XCTestCase {
 
         // 3. 清理本地修改后，安全拉取应成功且 behindCount 归零
         await git(at: cloneA, ["checkout", "--", "App.swift"])
-        let drift = await GitService.pullLatest(at: cloneA.path) { _ in
-            FileManager.default.createFile(atPath: cloneA.appendingPathComponent("late").path, contents: Data())
-        }
-        XCTAssertFalse(drift.succeeded)
-        try fm.removeItem(at: cloneA.appendingPathComponent("late"))
-        let cleanPull = await GitService.pullLatest(at: cloneA.path) { details in details.contains("App.swift") }
+        let cleanPull = await GitService.pullLatest(at: cloneA.path)
         XCTAssertTrue(cleanPull.succeeded, cleanPull.message)
         let synced = await GitService.inspectWorkingTree(at: cloneA.path)
         XCTAssertEqual(synced.behindCount, 0)
@@ -1545,7 +1525,7 @@ final class IPABuilderTests: XCTestCase {
     }
 
     @MainActor
-    func testGenerateDocsScreenshotsWhenRequested() throws {
+    func testGenerateDocsScreenshotsWhenRequested() async throws {
         let env = ProcessInfo.processInfo.environment
         let shouldRender = env["GENERATE_DOCS_SCREENSHOTS"] == "1"
             || FileManager.default.fileExists(atPath: "/tmp/ipabuilder_render_docs")
@@ -1922,6 +1902,130 @@ final class IPABuilderTests: XCTestCase {
             appearance: NSAppearance(named: .darkAqua)!,
             outputPath: "\(assetsDir)/screenshot_model_generator_dark.png"
         )
+
+        // 11 & 12. 原生「代码仓库（Git）」工作台（夜间变更与红绿 Diff + 白天提交历史与区间日志）
+        let showcaseRepoURL = URL(fileURLWithPath: "/tmp/CloudNotes")
+        try? FileManager.default.removeItem(at: showcaseRepoURL)
+        try FileManager.default.createDirectory(at: showcaseRepoURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: showcaseRepoURL) }
+
+        _ = await GitService.initRepository(at: showcaseRepoURL.path, defaultBranch: "main")
+        _ = await ShellRunner.run(executable: "/usr/bin/git", arguments: ["config", "user.name", "CloudNotes Dev"], workingDirectory: showcaseRepoURL.path)
+        _ = await ShellRunner.run(executable: "/usr/bin/git", arguments: ["config", "user.email", "dev@cloudnotes.dev"], workingDirectory: showcaseRepoURL.path)
+        _ = await GitService.addRemote(at: showcaseRepoURL.path, name: "origin", url: "https://github.com/cloudnotes/cloudnotes-ios.git")
+        try Data("import SwiftUI\n\nstruct NoteEditorView: View {\n    var body: some View {\n        Text(\"CloudNotes Editor\")\n    }\n}\n".utf8)
+            .write(to: showcaseRepoURL.appendingPathComponent("NoteEditorView.swift"))
+        _ = await GitService.stageAll(at: showcaseRepoURL.path)
+        _ = await GitService.commit(at: showcaseRepoURL.path, summary: "feat: 初始化编辑器与同步模块")
+        try Data("import Foundation\n\nstruct SyncEngine {\n    let timeout: TimeInterval = 15\n}\n".utf8)
+            .write(to: showcaseRepoURL.appendingPathComponent("SyncEngine.swift"))
+        _ = await GitService.stageAll(at: showcaseRepoURL.path)
+        _ = await GitService.commit(at: showcaseRepoURL.path, summary: "perf: 优化离线笔记增量同步耗时")
+        _ = await GitService.createBranch(at: showcaseRepoURL.path, name: "release/2.4", checkout: false)
+        _ = await GitService.createTag(at: showcaseRepoURL.path, name: "v2.4.0", message: "Release v2.4.0")
+
+        // 构造暂存、未暂存与未跟踪文件以呈现丰富 Diff
+        try Data("import SwiftUI\n\nstruct NoteEditorView: View {\n    @State private var isPinned = true\n    var body: some View {\n        VStack(spacing: 12) {\n            Text(\"CloudNotes v2.4.0\")\n            Text(\"支持离线同步与实时协作\")\n        }\n    }\n}\n".utf8)
+            .write(to: showcaseRepoURL.appendingPathComponent("NoteEditorView.swift"))
+        try Data("let buildChannel = \"Ad-Hoc\"\n".utf8)
+            .write(to: showcaseRepoURL.appendingPathComponent("ReleaseConfig.swift"))
+        _ = await GitService.stageFile(at: showcaseRepoURL.path, path: "ReleaseConfig.swift")
+        try Data("struct SyncHelper {}\n".utf8)
+            .write(to: showcaseRepoURL.appendingPathComponent("SyncHelper.swift"))
+
+        if !demoStore.projects.isEmpty {
+            demoStore.projects[0].rootPath = showcaseRepoURL.path
+            demoStore.projects[0].lastScan?.projectRootPath = showcaseRepoURL.path
+            var gitInfo = GitRepositoryInfo(isGitRepo: true, currentBranch: "main")
+            gitInfo.hasUncommittedChanges = true
+            gitInfo.modifiedFileCount = 3
+            gitInfo.aheadCount = 2
+            gitInfo.remoteURL = "https://github.com/cloudnotes/cloudnotes-ios.git"
+            demoStore.projects[0].lastScan?.gitInfo = gitInfo
+            demoStore.selectedProjectID = demoStore.projects[0].id
+        }
+
+        demoStore.selectedTab = .gitRepository
+        demoStore.themeMode = .dark
+        try await renderShowcaseScreenshotAsync(
+            view: ShowcaseWindowFrame(store: demoStore, colorScheme: .dark),
+            appearance: NSAppearance(named: .darkAqua)!,
+            outputPath: "\(assetsDir)/screenshot_git_dark.png"
+        )
+
+        if let proj = demoStore.projects.first {
+            demoStore.themeMode = .light
+            try await renderShowcaseScreenshotAsync(
+                view: ZStack {
+                    WindowBackdropView(
+                        style: demoStore.backdropStyle,
+                        intensity: demoStore.glassIntensity,
+                        accentPalette: demoStore.accentPalette,
+                        customImagePath: demoStore.customBackdropPath,
+                        isFlowAnimated: false,
+                        resolvedColorScheme: .light
+                    )
+                    GitWorkbenchView(store: demoStore, project: proj, initialSubTab: .history)
+                }
+                .environment(\.colorScheme, .light)
+                .preferredColorScheme(.light),
+                appearance: NSAppearance(named: .aqua)!,
+                outputPath: "\(assetsDir)/screenshot_git_history_light.png"
+            )
+        }
+    }
+
+    @MainActor
+    private func renderShowcaseScreenshotAsync<V: View>(
+        view: V,
+        appearance: NSAppearance,
+        outputPath: String,
+        retinaScale: CGFloat = 2.0
+    ) async throws {
+        let size = NSSize(width: 1260, height: 780)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = appearance
+        let hosting = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+        hosting.appearance = appearance
+        hosting.frame = NSRect(origin: .zero, size: size)
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(750))
+        hosting.layoutSubtreeIfNeeded()
+
+        let rep: NSBitmapImageRep
+        if retinaScale > 1.0,
+           let hiDPI = NSBitmapImageRep(
+               bitmapDataPlanes: nil,
+               pixelsWide: Int(round(size.width * retinaScale)),
+               pixelsHigh: Int(round(size.height * retinaScale)),
+               bitsPerSample: 8,
+               samplesPerPixel: 4,
+               hasAlpha: true,
+               isPlanar: false,
+               colorSpaceName: .deviceRGB,
+               bytesPerRow: 0,
+               bitsPerPixel: 0
+           ) {
+            hiDPI.size = size
+            rep = hiDPI
+        } else if let fallback = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+            rep = fallback
+        } else {
+            XCTFail("Failed to allocate bitmapImageRep")
+            return
+        }
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+        guard let pngData = rep.representation(using: .png, properties: [:]) else {
+            XCTFail("Failed to encode PNG")
+            return
+        }
+        try pngData.write(to: URL(fileURLWithPath: outputPath))
     }
 
     @MainActor
@@ -5160,6 +5264,10 @@ private struct ShowcaseWindowFrame: View {
                         case .overview:
                             if let proj = store.selectedProject {
                                 ProjectOverviewView(store: store, project: proj)
+                            }
+                        case .gitRepository:
+                            if let proj = store.selectedProject {
+                                GitWorkbenchView(store: store, project: proj)
                             }
                         case .build:
                             if let proj = store.selectedProject {
