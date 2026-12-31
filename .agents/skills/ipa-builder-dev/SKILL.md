@@ -124,8 +124,8 @@ description: >-
 4. **编写 Release Notes 与同步最新 `README.md` / 截图**：
    - 新增 `docs/release-notes/v<ver>.md` 中文版本发布说明（供 GitHub Actions 自动写入 GitHub Release 正文）：**内容必须正确、精简、直击用户可感知的变更，严禁废话文学与冗余堆砌**。
    - **同步保持 `README.md` 与 `docs/assets/` 截图为最新版本**：
-     - 更新顶部下载徽章与下载链接指向 `v<ver>` 与 `/releases/latest`，更新核心能力描述覆盖新特性；
-     - 在 `## 更新日志` 顶部追加精简准确的一行版本摘要（杜绝长篇流水账与废话）；
+     - 顶部主下载入口固定指向 GitHub `/releases/latest`。准备稳定版时同步版本号、Build 号及 DMG、ZIP 和 SHA-256 链接，发布后逐项核对最新稳定版的实际附件名称与下载地址。预发布版不替换稳定版入口。
+     - `## 更新日志` 只保留最新稳定版。每次整体替换为版本说明链接和 1–3 条用户可感知的变化，保留 GitHub Releases 历史入口。旧版说明保存在 `docs/release-notes/` 和 GitHub Releases，README 不追加或折叠历史条目。
      - 每次发版如涉及界面/视觉/新增核心页面改动，**必须**用 `touch /tmp/ipabuilder_render_docs` 配合 `testGenerateDocsScreenshotsWhenRequested` 刷新 `docs/assets/` 全部等宽截图（统一 `1260×780`）并逐张目视确认后删除临时标记文件。
 5. **提交与推送（须已获用户明确确认）**：
    - 检查 `git status -s` 确认无临时文件、无隐私泄露。
