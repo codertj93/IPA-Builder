@@ -1,26 +1,28 @@
 <div align="center">
 
-<img src="docs/assets/logo.png" width="124" height="124" alt="IPA Builder Logo" />
+<img src="docs/assets/logo.png" width="96" height="96" alt="IPA Builder Logo" />
 
 # IPA Builder
 
 在 Mac 上检查 iOS 工程签名、打包 IPA，并将构建产物分发给测试团队。
 
-[![下载最新稳定版](https://img.shields.io/badge/下载最新稳定版-macOS-0071E3?logo=apple&logoColor=white)](https://github.com/codertj93/IPA-Builder/releases/latest)
-
-**[下载 v1.9.0 DMG（推荐）](https://github.com/codertj93/IPA-Builder/releases/download/v1.9.0/IPABuilder-v1.9.0-macOS.dmg)** · [ZIP 压缩包](https://github.com/codertj93/IPA-Builder/releases/download/v1.9.0/IPABuilder-v1.9.0-macOS.zip) · [SHA-256 校验值](https://github.com/codertj93/IPA-Builder/releases/download/v1.9.0/SHA256SUMS.txt)
+**[下载最新版 IPA Builder v1.9.0（macOS DMG）](https://github.com/codertj93/IPA-Builder/releases/download/v1.9.0/IPABuilder-v1.9.0-macOS.dmg)**
 
 macOS 14 或更高版本 · 支持 Apple Silicon 和 Intel
+
+[下载 ZIP](https://github.com/codertj93/IPA-Builder/releases/download/v1.9.0/IPABuilder-v1.9.0-macOS.zip) · [SHA-256 校验值](https://github.com/codertj93/IPA-Builder/releases/download/v1.9.0/SHA256SUMS.txt) · [最新发布页](https://github.com/codertj93/IPA-Builder/releases/latest)
+
+[快速开始](#快速开始) · [更新日志](#更新日志) · [产品演示](#产品演示) · [界面预览](#界面预览) · [开发者工具](#开发者工具)
 
 </div>
 
 ## 快速开始
 
-1. 打开 DMG 或解压 ZIP，将 IPA Builder 拖入「应用程序」。
-2. 在已安装 Xcode 的 Mac 上启动 IPA Builder，导入原生 iOS、Flutter 或 React Native 工程。
-3. 在打包向导中选择构建方案和导出方式，检查签名后开始打包。需要自动分发时，再配置目标平台和凭据。
+> 安装包未经 Apple 公证。打开前请确认来源。若 DMG 保存在默认下载目录，可在终端运行 `shasum -a 256 ~/Downloads/IPABuilder-v1.9.0-macOS.dmg`，与上方校验文件中对应的值比对。
 
-> 安装包未经 Apple 公证。首次打开前，请确认下载来源，并用 `shasum -a 256 文件路径` 核对上方对应文件的校验值。
+1. **安装应用**　打开 DMG 或解压 ZIP，将 IPA Builder 拖入「应用程序」。
+2. **导入工程**　打包需要 Xcode。启动 IPA Builder，导入原生 iOS、Flutter 或 React Native 工程。
+3. **导出 IPA**　在打包向导中选择构建方案和导出方式，检查签名后开始打包。需要自动分发时，再配置目标平台和凭据。
 
 ## 更新日志
 
@@ -45,78 +47,78 @@ macOS 14 或更高版本 · 支持 Apple Silicon 和 Intel
 
 https://github.com/user-attachments/assets/90930d11-b890-4b6a-bdad-ea338010eefb
 
-<details>
-<summary>展开查看 12 张界面截图</summary>
+## 界面预览
+
+点击截图可查看大图。
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <b>工程概览</b><br/><br/>
+      <b>工程概览</b><br/>
       <img src="docs/assets/screenshot_overview_light.png" alt="工程概览" width="100%" />
     </td>
     <td width="50%" align="center">
-      <b>打包与实时日志</b><br/><br/>
+      <b>打包与实时日志</b><br/>
       <img src="docs/assets/screenshot_build_dark.png" alt="打包与实时日志" width="100%" />
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <b>打包向导</b><br/><br/>
+      <b>打包向导</b><br/>
       <img src="docs/assets/screenshot_wizard_light.png" alt="小白 3 步打包向导" width="100%" />
     </td>
     <td width="50%" align="center">
-      <b>外观主题</b><br/><br/>
-      <img src="docs/assets/screenshot_settings_light.png" alt="外观与主题设置" width="100%" />
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <b>产物库</b><br/><br/>
-      <img src="docs/assets/screenshot_history_dark.png" alt="产物库与构建趋势" width="100%" />
-    </td>
-    <td width="50%" align="center">
-      <b>证书与描述文件</b><br/><br/>
+      <b>证书与描述文件</b><br/>
       <img src="docs/assets/screenshot_signing_dark.png" alt="证书与描述文件管家" width="100%" />
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <b>真机安装与调试</b><br/><br/>
-      <img src="docs/assets/screenshot_devices_dark.png" alt="真机工作台" width="100%" />
+      <b>产物库</b><br/>
+      <img src="docs/assets/screenshot_history_dark.png" alt="产物库与构建趋势" width="100%" />
     </td>
     <td width="50%" align="center">
-      <b>IPA 体检</b><br/><br/>
+      <b>IPA 体检</b><br/>
       <img src="docs/assets/screenshot_inspector_light.png" alt="IPA 体检仪 2.0" width="100%" />
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <b>Git 暂存与差异</b><br/><br/>
+      <b>真机安装与调试</b><br/>
+      <img src="docs/assets/screenshot_devices_dark.png" alt="真机工作台" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <b>外观主题</b><br/>
+      <img src="docs/assets/screenshot_settings_light.png" alt="外观与主题设置" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <b>Git 暂存与差异</b><br/>
       <img src="docs/assets/screenshot_git_dark.png" alt="代码仓库工作台" width="100%" />
     </td>
     <td width="50%" align="center">
-      <b>提交历史</b><br/><br/>
+      <b>提交历史</b><br/>
       <img src="docs/assets/screenshot_git_history_light.png" alt="代码仓库提交历史" width="100%" />
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <b>网络抓包</b><br/><br/>
+      <b>网络抓包</b><br/>
       <img src="docs/assets/screenshot_network_dark.png" alt="网络抓包工作台" width="100%" />
     </td>
     <td width="50%" align="center">
-      <b>模型生成</b><br/><br/>
+      <b>模型生成</b><br/>
       <img src="docs/assets/screenshot_model_generator_dark.png" alt="多语言 JSON 模型生成器" width="100%" />
     </td>
   </tr>
 </table>
 
-</details>
+**[下载 v1.9.0 DMG](https://github.com/codertj93/IPA-Builder/releases/download/v1.9.0/IPABuilder-v1.9.0-macOS.dmg)** · [返回安装步骤](#快速开始)
 
 ## 开发者工具
 
-<details>
-<summary>使用命令行</summary>
+### 使用命令行
 
 在「环境与设置」中安装 `ipabuilder` 后，可在终端使用以下命令。
 
@@ -128,10 +130,7 @@ ipabuilder devices
 ipabuilder theme <system|light|dark>
 ```
 
-</details>
-
-<details>
-<summary>从源码构建</summary>
+### 从源码构建
 
 ```bash
 git clone https://github.com/codertj93/IPA-Builder.git
@@ -140,8 +139,6 @@ open IPABuilder/IPABuilder.xcodeproj
 ```
 
 在 Xcode 中选择 IPABuilder 和 My Mac，按 `⌘R` 构建并运行。
-
-</details>
 
 ## 隐私与许可
 
