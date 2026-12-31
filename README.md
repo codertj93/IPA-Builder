@@ -4,7 +4,10 @@
 
 # IPA Builder
 
-在 Mac 上检查 iOS 工程签名、打包 IPA，并将构建产物分发给测试团队。
+**面向 iOS 开发者的原生 macOS 打包与分发工具**
+
+支持原生 iOS、Flutter 和 React Native 工程，可一键打包并分发 IPA。<br/>
+内置 Git 管理、签名检查、IPA 体检与重签名、真机调试和网络抓包工具。
 
 **[下载最新版 IPA Builder v1.9.0（macOS DMG）](https://github.com/codertj93/IPA-Builder/releases/download/v1.9.0/IPABuilder-v1.9.0-macOS.dmg)**
 
